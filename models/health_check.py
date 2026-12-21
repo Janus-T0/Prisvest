@@ -1,0 +1,439 @@
+# -*- coding: utf-8 -*-
+"""一键全量体检：Python 语法、data.json 不变量、记账不变量、前后端契约、单测与打包一致性。"""
+import copy
+import json
+import os
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+ROOT = Path(__file__).resolve().parent.parent
+MODELS = ROOT / "models"
+LEDGER = ROOT / "记账"
+for p in (MODELS, LEDGER):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import ledger  # noqa: E402
+import safeio  # noqa: E402
+import serve_dashboard as srv  # noqa: E402
+
+
+def check_invariants():
+    issues = []
+
+    # 1. Python syntax
+    with tempfile.TemporaryDirectory() as pyc_dir:
+        for folder in (MODELS, LEDGER):
+            for p in folder.rglob("*.py"):
+                try:
+                    cfile = Path(pyc_dir) / (p.stem + ".pyc")
+                    py_compile.compile(str(p), cfile=str(cfile), doraise=True)
+                except Exception as e:
+                    issues.append(f"[PY_SYNTAX] {p.relative_to(ROOT)}: {e}")
+
+    # 2. data.json <-> config.json invariants
+    data = safeio.load_json_with_example(ROOT / "data.json")
+    cfg = safeio.load_json_with_example(MODELS / "config.json")
+    assets = data.get("assets", [])
+
+    for a in assets:
+        if a.get("fund_code"):
+            if a.get("shares") is not None and a.get("nav") is not None:
+                exp_val = round(float(a.get("shares") or 0) * float(a.get("nav") or 0) + float(a.get("pending") or 0), 2)
+                if abs(exp_val - float(a.get("value") or 0)) > 0.02:
+                    issues.append(f"[ASSET_VAL] {a['name']}: value={a.get('value')} != {exp_val}")
+            if a.get("cost") is not None:
+                exp_pnl = round(float(a["value"]) - float(a["cost"]), 2)
+                if abs(exp_pnl - float(a.get("hold_pnl") or 0)) > 0.02:
+                    issues.append(f"[ASSET_PNL] {a['name']}: hold_pnl={a.get('hold_pnl')} != {exp_pnl}")
+            if a.get("pending_orders"):
+                sp = round(sum(float(o["amount"]) for o in a["pending_orders"]), 2)
+                if abs(sp - float(a.get("pending") or 0)) > 0.01:
+                    issues.append(f"[PENDING_ORDERS] {a['name']}: pending={a.get('pending')} != {sp}")
+
+    tot_a = sum(float(a["value"]) for a in assets)
+    fi_base = round(sum(float(a["value"]) for a in assets if safeio.asset_category(a) != "cash"))
+    nw = round(tot_a + float(data["hero"]["gjj"]) - float(data["hero"]["debt"]))
+    pend_tot = round(sum(float(a.get("pending") or 0) for a in assets), 2)
+    if fi_base != data["hero"]["fi_base"]:
+        issues.append(f"[HERO_FI_BASE] {data['hero']['fi_base']} != {fi_base}")
+    if nw != data["hero"]["net_worth"]:
+        issues.append(f"[HERO_NW] {data['hero']['net_worth']} != {nw}")
+    if abs(pend_tot - float(data["hero"].get("pending_total") or 0)) > 0.01:
+        issues.append(f"[HERO_PENDING] {data['hero'].get('pending_total')} != {pend_tot}")
+
+    d_copy = copy.deepcopy(data)
+    c_copy = copy.deepcopy(cfg)
+    safeio.recompute_fi_derived(d_copy, c_copy)
+    for fld in ("spend_fi", "fi_target", "fi_target_40", "fi_target_nominal"):
+        if d_copy["hero"].get(fld) != data["hero"].get(fld):
+            issues.append(f"[FI_DERIVED] hero.{fld}: {data['hero'].get(fld)} != {d_copy['hero'].get(fld)}")
+    if d_copy["cashflow"] != data["cashflow"]:
+        issues.append("[FI_DERIVED] cashflow mismatch")
+    if d_copy["milestones"] != data["milestones"]:
+        issues.append("[FI_DERIVED] milestones mismatch")
+
+    sig = data.get("signal", {})
+    eq = sum(float(a["value"]) for a in assets if safeio.asset_category(a) == "equity")
+    bd = sum(float(a["value"]) for a in assets if safeio.asset_category(a) == "bond")
+    if eq + bd > 0:
+        exp_eqp = round(eq / (eq + bd) * 100, 1)
+        if exp_eqp != sig.get("equity_pct"):
+            issues.append(f"[SIG_EQ_PCT] {sig.get('equity_pct')} != {exp_eqp}")
+    sig_copy = copy.deepcopy(sig)
+    safeio.format_signal_note(sig_copy)
+    if sig_copy.get("note") != sig.get("note"):
+        issues.append("[SIG_NOTE] stale signal.note in data.json")
+
+    dca_sum = sum(it["amount"] for it in data.get("dca", {}).get("items", []))
+    cfg_dca = cfg["monthly"]["base_equity"] + cfg["monthly"]["bond"]
+    if dca_sum != cfg_dca:
+        issues.append(f"[DCA_SUM] data.json dca={dca_sum} != config={cfg_dca}")
+
+    end_age = data["projection"]["end_age"]
+    mc = data.get("fi_mc") or {}
+    for k in ("age_p25", "age_p50", "age_p75"):
+        if mc.get(k) is not None and mc[k] > end_age:
+            issues.append(f"[MC_SENTINEL] fi_mc.{k}={mc[k]} > {end_age}")
+
+    if (ROOT / "data.json").exists() and ledger.all_months():
+        if ledger.dashboard_cashflow(12) != data.get("cashflow_actual"):
+            issues.append("[CF_SYNC] data.json cashflow_actual != ledger.dashboard_cashflow(12)")
+
+    # 3. Ledger invariants
+    months = ledger.load_all()
+    all_txns = {}
+    dup_targets = Counter()
+    for m, md in sorted(months.items()):
+        for c in ledger.summary(m)["categories"]:
+            if c["amount"] < 0:
+                issues.append(f"[LEDGER_NEG_CAT] {m} {c}")
+        for t in md["transactions"]:
+            if t["id"] in all_txns:
+                issues.append(f"[LEDGER_DUP_ID] {t['id']}")
+            all_txns[t["id"]] = (m, t)
+            if t.get("dup_of"):
+                dup_targets[t["dup_of"]] += 1
+                if not ledger.is_bank_platform(t["platform"]):
+                    issues.append(f"[LEDGER_NONBANK_DUP] {m} {t['id']} plat={t['platform']}")
+
+    for tid, (m, t) in all_txns.items():
+        dof = t.get("dup_of")
+        if dof:
+            if dof not in all_txns:
+                issues.append(f"[LEDGER_BROKEN_DUP] {m} {tid} -> {dof}")
+            elif all_txns[dof][1].get("dup_of"):
+                issues.append(f"[LEDGER_CHAIN_DUP] {m} {tid} -> {dof}")
+    for dof, cnt in dup_targets.items():
+        if cnt > 1:
+            issues.append(f"[LEDGER_MULTI_DUP] {cnt} txns -> {dof}")
+
+    plat_all = [t for _, t in all_txns.values() if not ledger.is_bank_platform(t["platform"]) and not t.get("dup_of")]
+    consumed = set(dup_targets.keys())
+    for _, (m, t) in all_txns.items():
+        if ledger.is_bank_platform(t["platform"]) and not t.get("dup_of") and t["type"] != "income":
+            if ledger._match_bank(t, plat_all, consumed):
+                issues.append(f"[LEDGER_MISSED_BANK] {m} {t['date']} {t['raw_cat']} ¥{t['amount']}")
+            else:
+                d0 = datetime.strptime(t["date"], "%Y-%m-%d")
+                for p in plat_all:
+                    if p["id"] in consumed or p["type"] == "income":
+                        continue
+                    if abs(p["amount"] - t["amount"]) <= 0.005 and ledger._pay_is_card(p.get("pay")):
+                        if abs((datetime.strptime(p["date"], "%Y-%m-%d") - d0).days) <= 2:
+                            issues.append(
+                                f"[LEDGER_POTENTIAL_DUP] bank({m} {t['date']} {t['type']}/{t['raw_cat']} ¥{t['amount']}) "
+                                f"vs {p['platform']}({p['date']} {p['type']}/{p['raw_cat']})"
+                            )
+
+    closed_bases = {
+        t["id"].split("_")[0]
+        for _, t in all_txns.values()
+        if t["platform"] == "支付宝" and t.get("status") == "交易关闭" and t["type"] == "neutral"
+    }
+    for tid, (m, t) in all_txns.items():
+        if t["platform"] != "支付宝" or t.get("dup_of"):
+            continue
+        b = tid.split("_")[0]
+        if b in closed_bases and t["type"] == "refund":
+            issues.append(f"[ALIPAY_CLOSED_REF] {m} {tid} ¥{t['amount']}")
+        if b not in closed_bases and t.get("status") == "退款成功" and t["type"] == "neutral":
+            issues.append(f"[ALIPAY_DROPPED_REF] {m} {tid} ¥{t['amount']}")
+
+    # 4. Frontend <-> Backend DOM/API/JS/Bundle checks
+    srv_src = (MODELS / "serve_dashboard.py").read_text(encoding="utf-8")
+    app_src = (MODELS / "app.py").read_text(encoding="utf-8")
+    has_node = shutil.which("node") is not None
+
+    for tpl_name in ("dashboard.template.html", "books.template.html"):
+        html = (ROOT / tpl_name).read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'\bid=["\']([^"\']+)["\']', html))
+        js = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
+        js_ids = set(re.findall(r"getElementById\(['\"]([^'\"]+)['\"]\)", js)) | set(
+            re.findall(r"\$\(['\"]#([A-Za-z0-9_-]+)['\"]\)", js)
+        )
+        dyn_ids = set(re.findall(r'\bid=["\']([^"\'${}]+)["\']', js)) | set(
+            re.findall(r"\.id\s*=\s*['\"]([^'\"]+)['\"]", js)
+        )
+        for ref_id in sorted(js_ids):
+            if ref_id not in (html_ids | dyn_ids):
+                issues.append(f"[DOM_MISSING_ID] {tpl_name}: #{ref_id}")
+        for ep in set(re.findall(r"fetch\(['\"`](/api/[a-zA-Z0-9_/-]+)", js)):
+            if f'"{ep}"' not in srv_src and f"'{ep}'" not in srv_src:
+                issues.append(f"[API_MISSING] {tpl_name}: {ep}")
+        for fn in set(re.findall(r"pywebview\.api\.([a-zA-Z0-9_]+)", js)):
+            if f"def {fn}(" not in app_src:
+                issues.append(f"[PYWEBVIEW_API_MISSING] {tpl_name}: {fn}")
+
+        if has_node:
+            src_html = srv.render() if tpl_name == "dashboard.template.html" else html
+            scripts = re.findall(r"<script>(.*?)</script>", src_html, re.S)
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
+                f.write(scripts[-1])
+                tmp_js = Path(f.name)
+            try:
+                r = subprocess.run(["node", "--check", str(tmp_js)], capture_output=True, text=True)
+                if r.returncode != 0:
+                    issues.append(f"[JS_SYNTAX] {tpl_name}: {r.stderr.strip()}")
+            finally:
+                tmp_js.unlink(missing_ok=True)
+
+    if has_node:
+        issues.extend(_check_rendered_ui(data))
+
+    internal_dir = ROOT / "app" / "FinanceBoard" / "_internal"
+    if internal_dir.exists():
+        for rel in ("dashboard.template.html", "books.template.html", "记账/rules.json"):
+            a, b = ROOT / rel, internal_dir / rel
+            if a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
+                issues.append(f"[BUNDLE_DRIFT] {rel} != _internal/{rel}")
+
+    return issues
+
+
+def _check_rendered_ui(data):
+    """用 Node.js DOM 桩实跑渲染后的投资页与记账页，核验关键数值不变量与文案一致性。"""
+    issues = []
+    ms = ledger.all_months()
+    books_payload = ledger.range_summary(ms[0], ms[-1]) if ms else None
+    dash_html = srv.render()
+    books_html = (ROOT / "books.template.html").read_text(encoding="utf-8")
+
+    node_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const strip = s => String(s || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+const parseMoney = s => {
+  const m = String(s || "").replace(/,/g, "").match(/[+\-−]?\d+(?:\.\d+)?/);
+  return m ? parseFloat(m[0].replace("−", "-")) : NaN;
+};
+const errs = [];
+
+function makeDom(extraBtns) {
+  const els = new Map();
+  function mkEl(id = "") {
+    const attrs = {}, classes = new Set(), listeners = {};
+    let _innerHTML = "", _textContent = "";
+    const el = {
+      id, tagName: "DIV", className: "", style: {}, dataset: {},
+      clientWidth: 640, checked: false,
+      classList: {
+        add: c => classes.add(c), remove: c => classes.delete(c),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (f ? classes.add(c) : classes.delete(c))),
+        contains: c => classes.has(c),
+      },
+      setAttribute: (k, v) => { attrs[k] = String(v); }, getAttribute: k => attrs[k] || "",
+      addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+      dispatchEvent: (ev, data = {}) => { (listeners[ev] || []).forEach(fn => fn(data)); },
+      insertAdjacentHTML: (_pos, h) => { _innerHTML = h + _innerHTML; },
+      querySelector: sel => sel && sel.startsWith("#") ? getEl(sel.slice(1)) : mkEl("sub"),
+      querySelectorAll: sel => (extraBtns && extraBtns(id, sel)) || [],
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 820, height: 470 }),
+      appendChild: () => {}, remove: () => {}, replaceWith: () => {},
+      get innerHTML() { return _innerHTML; }, set innerHTML(v) { _innerHTML = String(v); },
+      get textContent() { return _textContent; }, set textContent(v) { _textContent = String(v); },
+      value: "", hidden: false, disabled: false, focus: () => {}, closest: () => null,
+      parentElement: { getBoundingClientRect: () => ({ width: 820, height: 300 }) },
+    };
+    return el;
+  }
+  const getEl = id => (els.has(id) || els.set(id, mkEl(id)), els.get(id));
+  return { els, mkEl, getEl };
+}
+
+(async () => {
+  // 1. Dashboard rendered checks
+  try {
+    const dashHtml = fs.readFileSync(process.env.HC_DASH, "utf-8");
+    const m = dashHtml.match(/<script>([\s\S]*?)<\/script>/);
+    const data = JSON.parse(fs.readFileSync(process.env.HC_DATA, "utf-8"));
+    let btnA, btnB;
+    const { els, mkEl, getEl } = makeDom((id, sel) => id === "sankeyTabs" && sel === "button" ? [btnA, btnB] : []);
+    btnA = mkEl("btnA"); btnA.dataset = { m: "actual" };
+    btnB = mkEl("btnB"); btnB.dataset = { m: "budget" };
+    const sb = {
+      console, Math, Date, Number, String, Boolean, Array, Object, JSON, Map, Set, RegExp, Error,
+      parseFloat, parseInt, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+      setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: () => 0, addEventListener: () => {},
+      fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      navigator: { clipboard: { writeText: () => Promise.resolve() } },
+      document: {
+        documentElement: mkEl("html"), body: mkEl("body"), activeElement: { tagName: "BODY" },
+        getElementById: id => getEl(id),
+        querySelector: sel => sel && sel.startsWith("#") ? getEl(sel.slice(1)) : mkEl("q"),
+        querySelectorAll: () => [], createElement: tag => mkEl(tag), createElementNS: (_ns, tag) => mkEl(tag),
+        addEventListener: () => {},
+      },
+      window: null, matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    };
+    sb.window = sb; sb.location = { href: "http://127.0.0.1:8765/", search: "", pathname: "/" };
+    vm.runInNewContext(m[1], sb);
+
+    for (const [id, el] of els.entries()) {
+      const txt = strip(el.textContent || el.innerHTML);
+      if (/\b(?:NaN|undefined|Infinity)\b/.test(txt)) errs.push(`dashboard #${id} contains NaN/undefined/Infinity`);
+    }
+    const endAge = (data.projection && data.projection.end_age) || 55;
+    const scenTxt = strip(getEl("scenarios").innerHTML);
+    if (endAge > 55 && scenTxt.includes("55+")) errs.push(`dashboard #scenarios hardcoded 55+ when end_age=${endAge}`);
+
+    const ca = data.cashflow_actual;
+    if (ca && ca.income_total >= ca.expense_total) {
+      const sn = getEl("sankeyNote").textContent;
+      if (sn.includes("月均超支")) errs.push(`dashboard #sankeyNote falsely says 月均超支: ${sn}`);
+      if ((ca.inv_net_total || 0) > 0 && !getEl("sankey").innerHTML.includes("投资净买入")) {
+        errs.push("dashboard #sankey missing 投资净买入");
+      }
+    }
+    if ((data.hero && data.hero.debt || 0) > 0 && !getEl("allocLegend").innerHTML.includes("扣负债净覆盖")) {
+      errs.push("dashboard #allocLegend missing 扣负债净覆盖 when debt > 0");
+    }
+    btnB.dispatchEvent("click");
+    if (/\b(?:NaN|undefined|Infinity)\b/.test(getEl("sankey").innerHTML)) {
+      errs.push("dashboard budget #sankey contains NaN/undefined");
+    }
+  } catch (e) {
+    errs.push("dashboard render exception: " + e.message);
+  }
+
+  // 2. Books rendered checks (range mode)
+  if (process.env.HC_BOOKS_DATA) {
+    try {
+      const booksHtml = fs.readFileSync(process.env.HC_BOOKS, "utf-8");
+      const m = booksHtml.match(/<script>([\s\S]*?)<\/script>/);
+      const payload = JSON.parse(fs.readFileSync(process.env.HC_BOOKS_DATA, "utf-8"));
+      const { els, mkEl, getEl } = makeDom();
+      getEl("typeFilter").value = "spend";
+      getEl("sortSel").value = "time_desc";
+      const sb = {
+        console, Math, Date, Number, String, Boolean, Array, Object, JSON, Map, Set, RegExp, Error,
+        parseFloat, parseInt, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+        setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: () => 0, addEventListener: () => {},
+        fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(payload) }),
+        localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        document: {
+          documentElement: mkEl("html"), body: mkEl("body"), activeElement: { tagName: "BODY" },
+          getElementById: id => getEl(id),
+          querySelector: sel => sel && sel.startsWith("#") ? getEl(sel.slice(1)) : mkEl("q"),
+          querySelectorAll: () => [], createElement: tag => mkEl(tag), createElementNS: (_ns, tag) => mkEl(tag),
+          addEventListener: () => {},
+        },
+        window: null, matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      };
+      sb.window = sb; sb.location = { href: "http://127.0.0.1:8765/books", search: "", pathname: "/books" };
+      vm.runInNewContext(m[1], sb);
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+
+      for (const id of ["kIncome", "kExpense", "kBalance", "kDaily", "kExpenseSub", "kDailySub", "listInfo", "trendTable"]) {
+        const txt = strip(getEl(id).textContent || getEl(id).innerHTML);
+        if (/\b(?:NaN|undefined|Infinity)\b/.test(txt)) errs.push(`books #${id} contains NaN/undefined/Infinity`);
+      }
+      const t = payload.totals || {};
+      if (payload.is_range && (t.reimbursement || 0) > 0 && (t.expense_net_reimb || 0) > 0) {
+        const inc = parseMoney(getEl("kIncome").textContent);
+        const exp = parseMoney(getEl("kExpense").textContent);
+        const bal = parseMoney(getEl("kBalance").textContent);
+        if (isNaN(inc) || isNaN(exp) || isNaN(bal) || Math.abs((inc - exp) - bal) > 2) {
+          errs.push(`books range KPI mismatch: inc=${inc} exp=${exp} bal=${bal}`);
+        }
+        getEl("typeFilter").value = "income";
+        getEl("typeFilter").dispatchEvent("input");
+        const li = strip(getEl("listInfo").innerHTML);
+        if (!li.includes("差旅报销")) errs.push(`books #listInfo missing 差旅报销 split: ${li}`);
+      }
+    } catch (e) {
+      errs.push("books render exception: " + e.message);
+    }
+  }
+
+  console.log(JSON.stringify(errs));
+})();
+"""
+    tmps = []
+    try:
+        def _write_tmp(content, suffix):
+            f = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8")
+            f.write(content)
+            f.close()
+            p = Path(f.name)
+            tmps.append(p)
+            return str(p)
+
+        env = os.environ.copy()
+        env["HC_DASH"] = _write_tmp(dash_html, ".html")
+        env["HC_DATA"] = _write_tmp(json.dumps(data, ensure_ascii=False), ".json")
+        env["HC_BOOKS"] = str(ROOT / "books.template.html")
+        if books_payload is not None:
+            env["HC_BOOKS_DATA"] = _write_tmp(json.dumps(books_payload, ensure_ascii=False), ".json")
+        else:
+            env.pop("HC_BOOKS_DATA", None)
+        r = subprocess.run(["node", "-"], input=node_script, capture_output=True, text=True, encoding="utf-8", env=env, timeout=20)
+        if r.returncode != 0:
+            issues.append(f"[UI_SEMANTIC] node runner failed: {(r.stderr or r.stdout).strip()[:300]}")
+        else:
+            for msg in json.loads(r.stdout.strip() or "[]"):
+                issues.append(f"[UI_SEMANTIC] {msg}")
+    except Exception as e:
+        issues.append(f"[UI_SEMANTIC] {e}")
+    finally:
+        for p in tmps:
+            p.unlink(missing_ok=True)
+    return issues
+
+
+def run_tests():
+    ok_all = True
+    for name, test_dir in (("models", MODELS / "tests"), ("记账", LEDGER / "tests")):
+        suite = unittest.defaultTestLoader.discover(str(test_dir))
+        print(f"=== unittest: {name} ===")
+        res = unittest.TextTestRunner(verbosity=1).run(suite)
+        if not res.wasSuccessful():
+            ok_all = False
+    return ok_all
+
+
+def main():
+    issues = check_invariants()
+    print(f"=== invariants: {len(issues)} issue(s) ===")
+    for x in issues:
+        print(" ", x)
+    tests_ok = True if "--no-tests" in sys.argv else run_tests()
+    if issues or not tests_ok:
+        sys.exit(1)
+    print("HEALTH_CHECK_OK")
+
+
+if __name__ == "__main__":
+    main()

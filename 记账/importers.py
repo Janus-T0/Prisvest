@@ -1,0 +1,689 @@
+# -*- coding: utf-8 -*-
+"""账单解析：微信支付 / 支付宝 / 通用银行卡流水（CSV / XLSX / PDF / ZIP）。
+
+对外只暴露 parse_file(path) -> (platform, [raw_txn, ...])。
+raw_txn 字段：platform, time, date, type, amount, merchant, desc,
+             raw_cat, pay, status, trade_no, note
+type 取值：expense / income / refund / investment / repayment / transfer / neutral
+"""
+import csv
+import hashlib
+import io
+import re
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+WEIGHT_RE = re.compile(r"[¥￥,\s]")
+
+PLATFORM_WECHAT = "微信支付"
+PLATFORM_ALIPAY = "支付宝"
+PLATFORM_BANK = "银行卡"
+BANK_PLATFORMS = (PLATFORM_BANK, "建设银行")
+
+BANK_NAMES = (
+    "工商银行", "农业银行", "中国银行", "建设银行", "交通银行", "招商银行",
+    "邮储银行", "平安银行", "兴业银行", "浦发银行", "中信银行", "光大银行",
+    "民生银行", "广发银行", "华夏银行", "北京银行", "上海银行", "宁波银行",
+)
+
+
+def is_bank_platform(p):
+    return p in BANK_PLATFORMS
+
+
+def _detect_bank_name(text):
+    head = (text or "")[:1200]
+    for name in BANK_NAMES:
+        if name in head:
+            return f"{name}储蓄卡"
+    return "银行卡"
+
+
+def parse_amount(s):
+    if s is None:
+        return 0.0
+    t = WEIGHT_RE.sub("", str(s))
+    if t in ("", "/", "nan"):
+        return 0.0
+    try:
+        return float(t)
+    except ValueError:
+        return 0.0
+
+
+def norm_time(s):
+    s = str(s).strip().strip("\t").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y%m%d", "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def decode_bytes(raw):
+    for enc in ("utf-8-sig", "gb18030", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def find_header(rows, must_have):
+    """rows: list[list[str]]，返回 (index, header_row)。"""
+    for i, row in enumerate(rows):
+        cells = [str(c).strip() for c in row if c is not None]
+        if all(any(m == c or m in c for c in cells) for m in must_have):
+            return i, [str(c).strip() for c in row]
+    raise ValueError("找不到表头行：" + ", ".join(must_have))
+
+
+# ---------------- 微信 ----------------
+
+def _wechat_from_rows(rows):
+    hi, header = find_header(rows, ["交易时间", "收/支", "金额(元)"])
+    idx = {name: i for i, name in enumerate(header) if name}
+    out = []
+    for row in rows[hi + 1:]:
+        if not row or not str(row[0] or "").strip():
+            continue
+        get = lambda key: (str(row[idx[key]]).strip() if key in idx and idx[key] < len(row) and row[idx[key]] is not None else "")
+        t = norm_time(get("交易时间"))
+        if not t:
+            continue
+        io_ = get("收/支")
+        ttype = get("交易类型")
+        if io_ == "/":
+            typ = "neutral"
+        elif io_ == "收入":
+            typ = "refund" if "退款" in ttype else "income"
+        elif io_ == "支出":
+            typ = "expense"
+        else:
+            typ = "neutral"
+        out.append({
+            "platform": PLATFORM_WECHAT,
+            "time": t.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": t.strftime("%Y-%m-%d"),
+            "type": typ,
+            "amount": abs(parse_amount(get("金额(元)"))),
+            "merchant": get("交易对方"),
+            "desc": get("商品"),
+            "raw_cat": ttype,
+            "pay": get("支付方式"),
+            "status": get("当前状态"),
+            "trade_no": get("交易单号"),
+            "note": get("备注"),
+        })
+    return out
+
+
+def parse_wechat_xlsx(path):
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()   # read_only 模式必须显式关闭，否则 Windows 上文件句柄不释放
+    return _wechat_from_rows(rows)
+
+
+def parse_wechat_csv(path):
+    text = decode_bytes(Path(path).read_bytes())
+    rows = list(csv.reader(io.StringIO(text)))
+    return _wechat_from_rows(rows)
+
+
+# ---------------- 支付宝 ----------------
+
+def _alipay_from_text(text):
+    lines = text.splitlines()
+    hi = next((i for i, l in enumerate(lines) if l.startswith("交易时间,")), None)
+    if hi is None:
+        for i, l in enumerate(lines):
+            if "交易时间" in l and "收/支" in l and "交易订单号" in l:
+                hi = i
+                break
+    if hi is None:
+        raise ValueError("支付宝账单找不到表头")
+    reader = csv.reader(io.StringIO("\n".join(lines[hi:])))
+    rows = list(reader)
+    header = [c.strip() for c in rows[0]]
+    idx = {name: i for i, name in enumerate(header)}
+
+    out = []
+    for row in rows[1:]:
+        if not row or not str(row[0] or "").strip():
+            continue
+        get = lambda key: (str(row[idx[key]]).strip() if key in idx and idx[key] < len(row) and row[idx[key]] is not None else "")
+        t = norm_time(get("交易时间"))
+        if not t:
+            continue
+        io_ = get("收/支")
+        cat = get("交易分类")
+        status = get("交易状态")
+        if io_ == "支出":
+            typ = "neutral" if status == "交易关闭" else "expense"
+        elif io_ == "收入":
+            if status == "交易关闭":
+                typ = "neutral"
+            elif "退款" in cat or "退款" in get("商品说明") or "退款" in status:
+                typ = "refund"
+            else:
+                typ = "income"
+        else:  # 不计收支
+            if cat == "投资理财":
+                typ = "investment"
+            elif cat == "信用借还":
+                typ = "repayment"
+            elif cat == "退款" or status == "退款成功":
+                typ = "refund"
+            else:
+                typ = "neutral"
+        trade_no = get("交易订单号").strip().replace("\t", "")
+        out.append({
+            "platform": PLATFORM_ALIPAY,
+            "time": t.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": t.strftime("%Y-%m-%d"),
+            "type": typ,
+            "amount": abs(parse_amount(get("金额"))),
+            "merchant": get("交易对方"),
+            "desc": get("商品说明"),
+            "raw_cat": cat,
+            "pay": get("收/付款方式"),
+            "status": status,
+            "trade_no": trade_no,
+            "note": get("备注"),
+        })
+    return out
+
+
+def parse_alipay_csv(path):
+    return _alipay_from_text(decode_bytes(Path(path).read_bytes()))
+
+
+MAX_ZIP_MEMBERS = 50
+MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+
+def _check_zip_limits(z):
+    infos = [i for i in z.infolist() if not i.is_dir()]
+    if len(infos) > MAX_ZIP_MEMBERS:
+        raise ValueError(f"压缩包成员数量超过上限 ({MAX_ZIP_MEMBERS})")
+    total = sum(int(i.file_size or 0) for i in infos)
+    if total > MAX_ZIP_UNCOMPRESSED_BYTES:
+        raise ValueError("压缩包解压后总大小超过 50MB 上限")
+    return infos
+
+
+def _read_zip_member(z, info, remaining):
+    if int(info.file_size or 0) > remaining:
+        raise ValueError("压缩包解压后总大小超过 50MB 上限")
+    chunks = []
+    got = 0
+    with z.open(info, "r") as f:
+        while True:
+            buf = f.read(65536)
+            if not buf:
+                break
+            got += len(buf)
+            if got > remaining:
+                raise ValueError("压缩包解压后总大小超过 50MB 上限")
+            chunks.append(buf)
+    return b"".join(chunks), remaining - got
+
+
+def parse_alipay_zip(path):
+    rows, _ = _parse_alipay_zip_meta(path)
+    return rows
+
+
+def _parse_alipay_zip_meta(path):
+    out = []
+    skipped_zip = 0
+    remaining = MAX_ZIP_UNCOMPRESSED_BYTES
+    with zipfile.ZipFile(path) as z:
+        infos = _check_zip_limits(z)
+        csv_infos = [i for i in infos if i.filename.lower().endswith(".csv")]
+        skipped_zip = len(infos) - len(csv_infos)
+        if not csv_infos:
+            raise ValueError("压缩包里没有 CSV")
+        for info in csv_infos:
+            raw, remaining = _read_zip_member(z, info, remaining)
+            out.extend(_alipay_from_text(decode_bytes(raw)))
+    return out, skipped_zip
+
+
+# ---------------- 通用银行卡（PDF / CSV / XLSX） ----------------
+
+BANK_ROW_RE = re.compile(
+    r"^\s*(\d+)\s+(\S+)\s+(\d{8})\s+(-?[\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*(.*)$"
+)
+CMB_ROW_RE = re.compile(
+    r"^\s*(\d{4}-\d{2}-\d{2})\s+(?:CNY|RMB)\s+([+-]?[\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+(\S+)\s*(.*)$"
+)
+GENERIC_BANK_ROW_RE = re.compile(
+    r"^\s*(\d{4}[-/]\d{2}[-/]\d{2}|\d{8})\s+([+-][\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*(.*)$"
+)
+
+
+def _classify_bank_txn(summary, amount, counterparty):
+    s = (summary or "").strip()
+    cp = (counterparty or "").strip()
+    if s == "银联入账" and any(k in cp for k in ("支付宝", "蚂蚁", "基金", "余额宝", "财付通", "微信")):
+        return "transfer"
+    if s in ("薪金报酬", "其他款项", "银联入账"):
+        return "income"
+    if s == "消费退货":
+        return "refund"
+    if s in ("基金申购", "基金赎回"):
+        return "investment"
+    if s == "还款":
+        return "expense" if "白条" in cp else "repayment"
+    if s in ("充值", "支付机构提现"):
+        return "transfer"
+    if s in ("消费", "有卡自助消费"):
+        if amount < 0 and "***账户" in cp:
+            return "repayment"
+        return "expense" if amount < 0 else "refund"
+    if s == "其他":
+        return "neutral"
+    # 通用银行摘要兜底
+    if any(k in s for k in ("工资", "代发", "薪资", "奖金", "利息", "结息", "分红")) and amount > 0:
+        return "income"
+    if any(k in s for k in ("退款", "退货", "冲正", "退费")):
+        return "refund"
+    if any(k in s for k in ("理财", "申购", "赎回", "银证")):
+        return "investment"
+    if any(k in s for k in ("转账", "汇款", "跨行转", "行内转", "提现", "快捷转")):
+        return "transfer"
+    if any(k in s for k in ("快捷支付", "网上支付", "银联支付", "财付通", "支付宝", "微信", "美团")):
+        return "expense" if amount < 0 else "refund"
+    if amount < 0:
+        return "expense"
+    if amount > 0:
+        return "income"
+    return "neutral"
+
+
+def _make_bank_txn(ymd, summary, amount, amount_s, balance_s, counterparty, place="", pay="银行卡", occ_map=None):
+    t = norm_time(ymd)
+    if not t:
+        return None
+    summary = (summary or "").strip() or "交易"
+    counterparty = (counterparty or "").strip()
+    typ = _classify_bank_txn(summary, amount, counterparty)
+    base_key = f"{summary}|{ymd}|{amount_s}|{balance_s}|{counterparty}"
+    if occ_map is not None:
+        occ = occ_map.get(base_key, 0)
+        occ_map[base_key] = occ + 1
+        # 同文件出现序号：保证同一份文件内容重复导入幂等，同时保留同日同额多笔真实消费
+        fp_src = f"{base_key}#{occ}"
+    else:
+        fp_src = base_key
+    key = hashlib.sha1(fp_src.encode("utf-8")).hexdigest()[:16]
+    note = counterparty
+    if "白条" in counterparty:
+        note = "京东白条"
+    elif "抖音月付" in counterparty:
+        note = "抖音月付"
+    elif "月付" in counterparty:
+        note = "美团月付"
+    return {
+        "platform": PLATFORM_BANK,
+        "time": t.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": t.strftime("%Y-%m-%d"),
+        "type": typ,
+        "amount": abs(amount),
+        "merchant": counterparty or place,
+        "desc": summary,
+        "raw_cat": summary,
+        "pay": pay,
+        "status": "",
+        "trade_no": "B" + key,
+        "note": note,
+        "_signed": amount,
+    }
+
+
+def _bank_from_text(text):
+    bank_hint = _detect_bank_name(text)
+    out_ccb, out_cmb, out_gen = [], [], []
+    occ_ccb, occ_cmb, occ_gen = {}, {}, {}
+    for line in text.splitlines():
+        m = BANK_ROW_RE.match(line)
+        if m:
+            _, summary, ymd, amount_s, balance_s, tail = m.groups()
+            tail = tail.strip()
+            place, counterparty = tail.split(" ", 1) if " " in tail else (tail, "")
+            pay = bank_hint if bank_hint != "银行卡" else "建设银行储蓄卡"
+            row = _make_bank_txn(ymd, summary, parse_amount(amount_s), amount_s, balance_s, counterparty, place, pay=pay, occ_map=occ_ccb)
+            if row:
+                out_ccb.append(row)
+            continue
+        m = CMB_ROW_RE.match(line)
+        if m:
+            ymd_s, amount_s, balance_s, summary, counterparty = m.groups()
+            pay = bank_hint if bank_hint != "银行卡" else "招商银行储蓄卡"
+            row = _make_bank_txn(ymd_s.replace("-", ""), summary, parse_amount(amount_s), amount_s, balance_s, counterparty, pay=pay, occ_map=occ_cmb)
+            if row:
+                out_cmb.append(row)
+            continue
+        m = GENERIC_BANK_ROW_RE.match(line)
+        if m:
+            ymd_s, amount_s, balance_s, tail = m.groups()
+            tail = tail.strip()
+            summary, counterparty = tail.split(" ", 1) if " " in tail else (tail, "")
+            row = _make_bank_txn(re.sub(r"[-/]", "", ymd_s), summary, parse_amount(amount_s), amount_s, balance_s, counterparty, pay=bank_hint, occ_map=occ_gen)
+            if row:
+                out_gen.append(row)
+    out = out_ccb or out_cmb or out_gen
+    if not out:
+        raise ValueError("未识别到银行流水明细（PDF 可能是扫描件，或该银行 PDF 版式暂未适配；建议改导银行 CSV/XLSX 账单）")
+    return out
+
+
+_BANK_DATE_KEYS = ("交易日期", "记账日期", "交易时间", "发生日期", "日期")
+_BANK_AMT_KEYS = ("发生额", "交易金额", "金额", "收支金额", "记账金额")
+_BANK_DIR_KEYS = ("借贷标志", "借/贷", "收/支", "收支标志", "收支", "交易方向")
+_BANK_IN_KEYS = ("收入", "收入金额", "贷方发生额", "存入", "转入金额", "贷方金额", "贷方")
+_BANK_OUT_KEYS = ("支出", "支出金额", "借方发生额", "支取", "转出金额", "借方金额", "借方")
+_BANK_SUM_KEYS = ("摘要", "交易摘要", "业务摘要", "交易类型", "交易说明", "用途", "附言", "备注")
+_BANK_CP_KEYS = ("对方户名", "交易对方", "对方账号名称", "对方名称", "对手信息", "对方单位", "商户名称", "对方")
+_BANK_BAL_KEYS = ("余额", "账户余额", "本次余额", "联机余额")
+
+
+def _find_col(header, candidates):
+    for key in candidates:
+        for i, h in enumerate(header):
+            if h == key:
+                return i
+    for key in candidates:
+        for i, h in enumerate(header):
+            if key in h:
+                return i
+    return None
+
+
+def _bank_header_from_rows(rows):
+    for i, row in enumerate(rows[:40]):
+        header = [str(c).strip() if c is not None else "" for c in row]
+        if not any(header):
+            continue
+        c_date = _find_col(header, _BANK_DATE_KEYS)
+        c_amt = _find_col(header, _BANK_AMT_KEYS)
+        c_in = _find_col(header, _BANK_IN_KEYS)
+        c_out = _find_col(header, _BANK_OUT_KEYS)
+        if c_date is not None and (c_amt is not None or (c_in is not None and c_out is not None)):
+            return i, header, c_date, c_amt, c_in, c_out
+    return None
+
+
+def _bank_from_rows_with_meta(rows, bank_hint="银行卡"):
+    head_text = "\n".join(" ".join(str(c) for c in r if c is not None) for r in rows[:15])
+    if bank_hint == "银行卡":
+        bank_hint = _detect_bank_name(head_text)
+    hit = _bank_header_from_rows(rows)
+    if not hit:
+        raise ValueError("未识别到银行账单表头（需包含日期列与金额/收入/支出列）")
+    hi, header, c_date, c_amt, c_in, c_out = hit
+    c_dir = _find_col(header, _BANK_DIR_KEYS)
+    c_sum = _find_col(header, _BANK_SUM_KEYS)
+    c_cp = _find_col(header, _BANK_CP_KEYS)
+    c_bal = _find_col(header, _BANK_BAL_KEYS)
+    cell = lambda row, idx: (str(row[idx]).strip() if idx is not None and idx < len(row) and row[idx] is not None else "")
+    out = []
+    occ_map = {}
+    skipped_invalid = 0
+    for row in rows[hi + 1:]:
+        if not row or not any(str(c).strip() for c in row if c is not None):
+            continue
+        dt = norm_time(cell(row, c_date))
+        if not dt:
+            skipped_invalid += 1
+            continue
+        if c_in is not None and c_out is not None:
+            in_val = abs(parse_amount(cell(row, c_in)))
+            out_val = abs(parse_amount(cell(row, c_out)))
+            if in_val == 0 and out_val == 0:
+                skipped_invalid += 1
+                continue
+            amount = in_val if in_val > 0 and out_val == 0 else (-out_val if out_val > 0 else in_val)
+            amount_s = f"{amount:.2f}"
+        else:
+            raw_amt = cell(row, c_amt)
+            val = parse_amount(raw_amt)
+            if val == 0:
+                skipped_invalid += 1
+                continue
+            d_flag = cell(row, c_dir)
+            if d_flag in ("借", "支", "支出", "转出", "D"):
+                amount = -abs(val)
+            elif d_flag in ("贷", "收", "收入", "转入", "C"):
+                amount = abs(val)
+            else:
+                amount = val
+            amount_s = f"{amount:.2f}"
+        summary = cell(row, c_sum) or "交易"
+        counterparty = cell(row, c_cp)
+        balance_s = cell(row, c_bal)
+        rec = _make_bank_txn(dt.strftime("%Y%m%d"), summary, amount, amount_s, balance_s, counterparty, pay=bank_hint, occ_map=occ_map)
+        if rec:
+            out.append(rec)
+    if not out:
+        raise ValueError("未解析到银行流水明细行")
+    return out, skipped_invalid
+
+
+def _bank_from_rows(rows, bank_hint="银行卡"):
+    out, _ = _bank_from_rows_with_meta(rows, bank_hint=bank_hint)
+    return out
+
+
+def parse_bank_csv(path):
+    text = decode_bytes(Path(path).read_bytes())
+    rows = list(csv.reader(io.StringIO(text)))
+    return _bank_from_rows(rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + text[:800]))
+
+
+def parse_bank_xlsx(path):
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
+    return _bank_from_rows(rows, bank_hint=_detect_bank_name(Path(path).name))
+
+
+def parse_bank_pdf(path):
+    from pypdf import PdfReader
+    reader = PdfReader(str(path))
+    if reader.is_encrypted:
+        raise ValueError("银行账单 PDF 已加密，请先解密后再导入")
+    text = "\n".join((p.extract_text() or "") for p in reader.pages)
+    return _bank_from_text(text)
+
+
+def parse_bank_zip(path):
+    rows, _ = _parse_bank_zip_meta(path)
+    return rows
+
+
+def _parse_bank_zip_meta(path):
+    from pypdf import PdfReader
+    out = []
+    skipped_invalid = 0
+    skipped_zip = 0
+    remaining = MAX_ZIP_UNCOMPRESSED_BYTES
+    try:
+        with zipfile.ZipFile(path) as z:
+            infos = _check_zip_limits(z)
+            supported = [i for i in infos if i.filename.lower().endswith((".pdf", ".csv", ".xlsx"))]
+            skipped_zip = len(infos) - len(supported)
+            if not supported:
+                raise ValueError("压缩包里没有 PDF / CSV / XLSX")
+            for info in supported:
+                raw, remaining = _read_zip_member(z, info, remaining)
+                low = info.filename.lower()
+                if low.endswith(".pdf"):
+                    reader = PdfReader(io.BytesIO(raw))
+                    if reader.is_encrypted:
+                        raise ValueError("银行账单 PDF 已加密，请先解密后再导入")
+                    text = "\n".join((p.extract_text() or "") for p in reader.pages)
+                    out.extend(_bank_from_text(text))
+                elif low.endswith(".csv"):
+                    text = decode_bytes(raw)
+                    rows = list(csv.reader(io.StringIO(text)))
+                    parsed_rows, sk = _bank_from_rows_with_meta(
+                        rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + info.filename + "\n" + text[:800])
+                    )
+                    out.extend(parsed_rows)
+                    skipped_invalid += sk
+                elif low.endswith(".xlsx"):
+                    import openpyxl
+                    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+                    try:
+                        ws = wb[wb.sheetnames[0]]
+                        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                    finally:
+                        wb.close()
+                    parsed_rows, sk = _bank_from_rows_with_meta(
+                        rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + info.filename)
+                    )
+                    out.extend(parsed_rows)
+                    skipped_invalid += sk
+            if not out:
+                raise ValueError("未解析到银行流水明细行")
+            return out, {"skipped_invalid": skipped_invalid, "skipped_zip_entries": skipped_zip}
+    except RuntimeError as e:
+        raise ValueError(f"银行账单压缩包已加密，请先解压后再导入: {e}") from e
+
+
+# ---------------- 入口 ----------------
+
+def _is_bank_csv_head(head):
+    try:
+        rows = list(csv.reader(io.StringIO(head)))
+        return _bank_header_from_rows(rows) is not None
+    except Exception:
+        return False
+
+
+def _detect_xlsx_platform(path_or_bytes):
+    import openpyxl
+    src = io.BytesIO(path_or_bytes) if isinstance(path_or_bytes, (bytes, bytearray)) else path_or_bytes
+    wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        rows = []
+        for i, r in enumerate(ws.iter_rows(values_only=True)):
+            rows.append(list(r))
+            if i >= 30:
+                break
+    finally:
+        wb.close()
+    for row in rows:
+        cells = [str(c).strip() for c in row if c is not None]
+        if all(any(m == c or m in c for c in cells) for m in ("交易时间", "收/支", "金额(元)")):
+            return PLATFORM_WECHAT
+    if _bank_header_from_rows(rows) is not None:
+        return PLATFORM_BANK
+    return PLATFORM_WECHAT
+
+
+def detect_platform(path):
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix == ".pdf":
+        return PLATFORM_BANK
+    if suffix == ".xlsx":
+        if p.exists():
+            try:
+                return _detect_xlsx_platform(p)
+            except Exception:
+                pass
+        return PLATFORM_WECHAT
+    if suffix == ".zip":
+        if p.exists():
+            try:
+                with zipfile.ZipFile(p) as z:
+                    raw_names = z.namelist()
+                    names = [n.lower() for n in raw_names]
+                    has_pdf = any(n.endswith(".pdf") for n in names)
+                    csv_names = [n for n in raw_names if n.lower().endswith(".csv")]
+                    xlsx_names = [n for n in raw_names if n.lower().endswith(".xlsx")]
+                    if has_pdf and not csv_names and not xlsx_names:
+                        return PLATFORM_BANK
+                    if csv_names:
+                        head = decode_bytes(z.read(csv_names[0])[:4000])
+                        if "交易分类" in head and "收/支" in head:
+                            return PLATFORM_ALIPAY
+                        if "交易类型" in head and "收/支" in head:
+                            return PLATFORM_WECHAT
+                        if _is_bank_csv_head(head):
+                            return PLATFORM_BANK
+                    if xlsx_names:
+                        return _detect_xlsx_platform(z.read(xlsx_names[0]))
+            except Exception:
+                pass
+        return PLATFORM_ALIPAY
+    if suffix == ".csv":
+        head = decode_bytes(p.read_bytes()[:4000])
+        if "交易分类" in head and "收/支" in head:
+            return PLATFORM_ALIPAY
+        if "交易类型" in head and "收/支" in head:
+            return PLATFORM_WECHAT
+        if _is_bank_csv_head(head):
+            return PLATFORM_BANK
+    return None
+
+
+def parse_file_with_meta(path):
+    platform = detect_platform(path)
+    meta = {"skipped_invalid": 0, "skipped_zip_entries": 0}
+    suffix = Path(path).suffix.lower()
+    if platform == PLATFORM_WECHAT:
+        rows = parse_wechat_xlsx(path) if suffix == ".xlsx" else parse_wechat_csv(path)
+    elif platform == PLATFORM_ALIPAY:
+        if suffix == ".zip":
+            rows, meta["skipped_zip_entries"] = _parse_alipay_zip_meta(path)
+        else:
+            rows = parse_alipay_csv(path)
+    elif platform == PLATFORM_BANK:
+        if suffix == ".zip":
+            rows, zm = _parse_bank_zip_meta(path)
+            meta.update(zm)
+        elif suffix == ".csv":
+            text = decode_bytes(Path(path).read_bytes())
+            raw_rows = list(csv.reader(io.StringIO(text)))
+            rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
+                raw_rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + text[:800])
+            )
+        elif suffix == ".xlsx":
+            import openpyxl
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            try:
+                ws = wb[wb.sheetnames[0]]
+                raw_rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            finally:
+                wb.close()
+            rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
+                raw_rows, bank_hint=_detect_bank_name(Path(path).name)
+            )
+        else:
+            rows = parse_bank_pdf(path)
+    else:
+        raise ValueError("无法识别的账单格式：" + Path(path).name)
+    for r in rows:
+        r["source_file"] = Path(path).name
+    return platform, rows, meta
+
+
+def parse_file(path):
+    platform, rows, _ = parse_file_with_meta(path)
+    return platform, rows

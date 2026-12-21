@@ -1,0 +1,33 @@
+# 个人数据（绝不提交）
+data.json
+data-*.json
+models/config.json
+记账/rules.json
+记账/data/
+记账/原始账单/
+models/reports/
+
+# 本地打包与缓存
+app/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+*.bak
+*.orig
+*.swp
+.env*
+*.db
+*.sqlite*
+Prisvest_账单_*.csv
+.venv/
+venv/
+dist/
+build/
+*.spec
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

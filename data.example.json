@@ -1,0 +1,356 @@
+{
+  "_note": "演示数据（虚构）。复制到 data.json 后可按个人真实持仓修改，或运行 models/update_market.py 拉取真实行情。",
+  "meta": {
+    "as_of": "2026-12-01",
+    "version": "演示数据"
+  },
+  "hero": {
+    "net_worth": 120000,
+    "gjj": 0,
+    "debt": 0,
+    "fi_target": 1714286,
+    "fi_target_40": 1500000,
+    "fi_target_nominal": 2673701,
+    "fi_base": 100000,
+    "pending_total": 0,
+    "daily_pnl": 180,
+    "daily_pnl_date": "2026-12-01",
+    "daily_pnl_pending": [],
+    "total_cost": 94100,
+    "xirr": 0.062,
+    "spend_fi": 60000,
+    "medical_annual": 0,
+    "inflation": 0.025
+  },
+  "assets": [
+    {
+      "name": "沪深300联接（示例）",
+      "key": "hs300",
+      "category": "equity",
+      "slot": 1,
+      "value": 35000,
+      "cost": 33000,
+      "fund_code": "000311",
+      "shares": 20000.0,
+      "nav": 1.75,
+      "hold_pnl": 2000,
+      "est_value": 35000,
+      "nav_date": "2026-12-01",
+      "yesterday_pnl": 85
+    },
+    {
+      "name": "纳指100联接（示例）",
+      "key": "nasdaq100",
+      "category": "equity",
+      "slot": 5,
+      "value": 25000,
+      "cost": 22500,
+      "fund_code": "270042",
+      "shares": 10000.0,
+      "nav": 2.5,
+      "hold_pnl": 2500,
+      "est_value": 25000,
+      "nav_date": "2026-12-01",
+      "yesterday_pnl": 60
+    },
+    {
+      "name": "短债基金（示例）",
+      "key": "bond",
+      "category": "bond",
+      "slot": 3,
+      "value": 20000,
+      "cost": 19600,
+      "fund_code": "000084",
+      "shares": 16000.0,
+      "nav": 1.25,
+      "hold_pnl": 400,
+      "est_value": 20000,
+      "nav_date": "2026-12-01",
+      "yesterday_pnl": 10
+    },
+    {
+      "name": "黄金ETF联接（示例）",
+      "key": "gold",
+      "category": "gold",
+      "slot": 2,
+      "value": 10000,
+      "cost": 9200,
+      "fund_code": "000216",
+      "shares": 5000.0,
+      "nav": 2.0,
+      "hold_pnl": 800,
+      "est_value": 10000,
+      "nav_date": "2026-12-01",
+      "yesterday_pnl": 20
+    },
+    {
+      "name": "公募REITs（示例）",
+      "key": "reits",
+      "category": "other",
+      "slot": 6,
+      "value": 10000,
+      "cost": 9800,
+      "fund_code": "508000",
+      "shares": 2000.0,
+      "nav": 5.0,
+      "hold_pnl": 200,
+      "est_value": 10000,
+      "nav_date": "2026-12-01",
+      "yesterday_pnl": 5
+    },
+    {
+      "name": "现金/货币基金",
+      "key": "cash",
+      "category": "cash",
+      "slot": 8,
+      "value": 20000,
+      "hold_pnl": null,
+      "est_value": 20000
+    }
+  ],
+  "signal": {
+    "as_of": "2026-12-01",
+    "hs300_pe": 13.0,
+    "hs300_pct": 50.0,
+    "hs300_amt": 1500,
+    "div_yield": 4.5,
+    "div_pct": 45.0,
+    "div_amt": 0,
+    "equity_pct": 75.0,
+    "target_pct": 60,
+    "exit_on": false,
+    "note": "沪深300 与红利均按固定金额定投。权益超配 15.0pp，后续新增资金优先补债券。",
+    "l4_as_of": "2026-11-20",
+    "l4_pct": 50.0,
+    "hs300_as_of": "2026-11-20",
+    "hs300_basis": "决策日",
+    "l4_guard_blocked": false
+  },
+  "cashflow": {
+    "income": 120000,
+    "spend": 60000,
+    "save": 60000,
+    "source": "budget",
+    "label": "预算基线 · 年度",
+    "reimbursement": 0.0,
+    "repay_offset": 0.0
+  },
+  "expenses": [
+    {
+      "name": "房租",
+      "value": 24000
+    },
+    {
+      "name": "餐饮",
+      "value": 15000
+    },
+    {
+      "name": "日用购物",
+      "value": 12000
+    },
+    {
+      "name": "交通通讯",
+      "value": 4000
+    },
+    {
+      "name": "娱乐其他",
+      "value": 5000
+    }
+  ],
+  "milestones": [
+    {
+      "name": "灯塔一 · 25×年储蓄",
+      "target": 1500000
+    },
+    {
+      "name": "灯塔二 · 4% 动态提款",
+      "target": 1500000
+    },
+    {
+      "name": "灯塔三 · 3.5% 主目标",
+      "target": 1714286
+    }
+  ],
+  "projection": {
+    "start_age": 25,
+    "balance": 100000,
+    "annual_save": 60000,
+    "repay_first_year": 0,
+    "rate": 0.036,
+    "end_age": 55
+  },
+  "history": [
+    {
+      "month": "2026-10",
+      "fi_base": 93000,
+      "net_worth": 112000,
+      "equity_pct": 73.8,
+      "cost": 87100
+    },
+    {
+      "month": "2026-11",
+      "fi_base": 96500,
+      "net_worth": 116000,
+      "equity_pct": 74.4,
+      "cost": 90600
+    },
+    {
+      "month": "2026-12",
+      "fi_base": 100000,
+      "net_worth": 120000,
+      "equity_pct": 75.0,
+      "cost": 94100
+    }
+  ],
+  "checklist": [
+    {
+      "text": "在 data.json 填入真实持仓（可参考 data.example.json）",
+      "status": "pending",
+      "todo": true,
+      "short": "配置仓位"
+    },
+    {
+      "text": "在 记账/rules.json 设置自动分类与报销公司关键词",
+      "status": "pending",
+      "todo": true,
+      "short": "配置规则"
+    }
+  ],
+  "dca": {
+    "day": 27,
+    "start": "2026-12-27",
+    "note": "示例：每月 27 日固定定投",
+    "items": [
+      {
+        "key": "hs300",
+        "name": "沪深300联接（示例）",
+        "fund_code": "000311",
+        "amount": 1500
+      },
+      {
+        "key": "nasdaq100",
+        "name": "纳指100联接（示例）",
+        "fund_code": "270042",
+        "amount": 1000
+      },
+      {
+        "key": "bond",
+        "name": "短债基金（示例）",
+        "fund_code": "000084",
+        "amount": 500
+      }
+    ]
+  },
+  "market": {
+    "updated": "2026-12-01 15:00",
+    "l4": {
+      "pe": 13.0,
+      "pct": 50.0,
+      "pe_p80": 14.6,
+      "trigger_close": 4450.0,
+      "upside_pct": 11.2,
+      "window": "近10年"
+    },
+    "l4_decision": {
+      "as_of": "2026-11-20",
+      "pe": 13.0,
+      "pct": 50.0
+    },
+    "cape_guard": {
+      "pe_pct": 50.0,
+      "cape": 12.8,
+      "cape_pct": 33.0,
+      "eps_yoy": 1.2,
+      "warn": false
+    },
+    "groups": [
+      {
+        "title": "A股（演示）",
+        "rows": [
+          {
+            "name": "沪深300",
+            "code": "sh000300",
+            "close": 4000.0,
+            "chg": 0.35,
+            "pe": 13.0,
+            "pct": 50.0
+          },
+          {
+            "name": "中证红利",
+            "code": "sh000922",
+            "close": 5500.0,
+            "chg": 0.21,
+            "pe": 8.9,
+            "pct": 80.0,
+            "div": 4.5,
+            "div_pct": 45.0
+          }
+        ]
+      }
+    ]
+  },
+  "fi_mc": {
+    "ages": [
+      25,
+      30,
+      35,
+      40,
+      45,
+      50,
+      55
+    ],
+    "p25": [
+      100000,
+      420000,
+      810000,
+      1280000,
+      1790000,
+      2360000,
+      3050000
+    ],
+    "p50": [
+      100000,
+      460000,
+      910000,
+      1480000,
+      2150000,
+      2940000,
+      3920000
+    ],
+    "p75": [
+      100000,
+      500000,
+      1020000,
+      1710000,
+      2580000,
+      3680000,
+      5050000
+    ],
+    "age_p25": 41,
+    "age_p50": 44,
+    "age_p75": 47,
+    "survival_35": 91.0,
+    "survival_40": 82.0,
+    "survival_40_dyn": 86.0,
+    "survival_60_12": 94.0,
+    "survival_35_glide": 93.0,
+    "survival_40_dyn_glide": 87.0,
+    "ret_weights": "60/40",
+    "basis": "演示数据",
+    "block_months": 24,
+    "weights": "90/10",
+    "bond_rate": 0.02,
+    "spend_fi": 66000,
+    "full": {
+      "age_p25": 39,
+      "age_p50": 42,
+      "age_p75": 46,
+      "survival_35": 88.0,
+      "survival_40": 79.0,
+      "survival_40_dyn": 84.0,
+      "survival_60_12": 91.0,
+      "survival_35_glide": 89.0,
+      "survival_40_dyn_glide": 85.0
+    }
+  }
+}

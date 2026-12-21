@@ -1,0 +1,66 @@
+{
+  "_note": "只存规则/参数；仓位数据在 ../data.json 的 assets。按需修改 primary_writer_host 或留空。",
+  "primary_writer_host": "",
+  "targets": {
+    "equity_ratio": 0.6,
+    "hs300_share_of_equity": 0.5,
+    "dividend_share_of_equity": 0.5
+  },
+  "monthly": {
+    "base_equity": 2500,
+    "bond": 500,
+    "normal_bond": 500,
+    "_note": "示例：每月定投 3,000（权益 2,500 + 债券 500），可按个人目标调整"
+  },
+  "constraints": {
+    "bond_locked": false,
+    "bond_unlock_date": "",
+    "bond_lock_note": ""
+  },
+  "params": {
+    "enable_l4": false,
+    "rebalance_band_pp": 5,
+    "rebalance_strong_pp": 10,
+    "exit_high_pct": 80,
+    "exit_low_pct": 50,
+    "exit_hs300_scale": 0.5,
+    "bond_annual_rate": 0.02,
+    "core_spend_alert_monthly": 5000,
+    "core_spend_alert_months": 3,
+    "pe_window_label": "近10年",
+    "pe_window_months": 120,
+    "div_yield_percentile_bands": [[10, 0.0], [30, 0.5], [70, 1.0], [90, 1.5], [100, 2.0]],
+    "erp_percentile_bands": [[20, 0.65], [40, 0.75], [70, 0.8], [90, 0.85], [100, 0.9]]
+  },
+  "overseas": {
+    "radars": [],
+    "target_share_of_equity": 0.2,
+    "otc_min_daily_limit": 300,
+    "etf_max_premium_pct": 1.0,
+    "etf_min_order_if_min5": 5000,
+    "note": "示例：占权益20%；场外QDII≥300元/天，或场内免五/单笔≥5000且IOPV溢价≤1%限价单"
+  },
+  "fi": {
+    "baseline_mode": "actual_12m",
+    "annual_income": 120000,
+    "base_spend": 60000,
+    "medical_annual": 0,
+    "inflation": 0.025,
+    "primary_wr": 0.035,
+    "dynamic_wr": 0.04,
+    "dynamic_bad_year_cut": 0.1,
+    "real_return_rate": 0.036,
+    "ratchet_ratio": 0.75,
+    "repay_first_year": 0,
+    "pension_min_years": 0,
+    "medical_retire_years": 0
+  },
+  "post_fi": {
+    "switch_age": 60,
+    "end_age": 85,
+    "early_rate": 0.035,
+    "late_rate": 0.12
+  },
+  "scenario_nominal_rates": [0.05, 0.058, 0.062, 0.07, 0.08],
+  "_scenario_note": "实际收益率 = 名义收益率 ÷ (1 + 通胀) − 1；由 config.fi.inflation 实时折算"
+}

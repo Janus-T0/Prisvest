@@ -1,0 +1,1440 @@
+# -*- coding: utf-8 -*-
+"""核心财务逻辑离线单测：不联网，全部用 mock 净值。"""
+import copy
+import datetime
+import sys
+import unittest
+from pathlib import Path
+
+import pandas as pd
+
+MODELS = Path(__file__).resolve().parent.parent
+if str(MODELS) not in sys.path:
+    sys.path.insert(0, str(MODELS))
+
+import market_data as md  # noqa: E402
+import update_market as um  # noqa: E402
+
+
+def fund(name, key, code, shares, nav, cost, pending=0, **extra):
+    a = {
+        "name": name,
+        "key": key,
+        "fund_code": code,
+        "shares": shares,
+        "nav": nav,
+        "nav_date": "2026-12-04",
+        "nav_index": 4000.0,
+        "cost": cost,
+        "pending": pending,
+        "value": round(shares * nav + pending, 2),
+        "index": "sh000300",
+    }
+    a.update(extra)
+    return a
+
+
+class FinanceCoreTest(unittest.TestCase):
+    def test_settle_pending_uses_order_nav_and_keeps_cost(self):
+        data = {"assets": [fund("沪深300", "hs300", "110020", 1000, 1.66, 2000,
+                                pending=900, pending_until="2026-12-08")]}
+        old_nav, old_prev = um.nav_since, um.prev_trading_day
+        um.nav_since = lambda code, day: (1.65, datetime.date(2026, 12, 7))
+        um.prev_trading_day = lambda a, d: "2026-12-07"
+        try:
+            out = um.settle_pending(data, today=datetime.date(2026, 12, 8))
+        finally:
+            um.nav_since, um.prev_trading_day = old_nav, old_prev
+        a = data["assets"][0]
+        self.assertAlmostEqual(a["shares"], 1000 + round(900 / 1.001 / 1.65, 2), places=4)
+        self.assertEqual(a["cost"], 2000)          # 在途本金已含在 cost，不重复加
+        self.assertEqual(a["pending"], 0)
+        self.assertNotIn("pending_until", a)
+        self.assertEqual(out[0][0], "沪深300")
+
+    def test_apply_dca_ignores_signal_and_is_idempotent(self):
+        data = {
+            "assets": [
+                fund("沪深300", "hs300", "110020", 1000, 1.66, 2000),
+                fund("中证红利", "dividend", "009051", 500, 1.20, 600),
+            ],
+            "dca": {
+                "day": 27, "start": "2026-12-27",
+                "items": [
+                    {"name": "沪深300", "amount": 2450, "fund_code": "110020"},
+                    {"name": "中证红利", "amount": 1050, "fund_code": "009051"},
+                ],
+            },
+            "signal": {"hs300_amt": 4900, "div_amt": 0, "exit_on": True},
+        }
+        old = um.nav_since
+        um.nav_since = lambda code, day: (1.5, datetime.date(2026, 12, 28))
+        try:
+            first = um.apply_dca(data, today=datetime.date(2026, 12, 28))
+            second = um.apply_dca(data, today=datetime.date(2026, 12, 29))
+        finally:
+            um.nav_since = old
+        self.assertEqual(len(first), 2)
+        self.assertEqual(second, [])
+        hs = data["assets"][0]
+        self.assertAlmostEqual(hs["shares"], 1000 + round(2450 / 1.001 / 1.5, 2), places=4)
+        self.assertAlmostEqual(hs["cost"], 4450, places=2)
+        self.assertEqual(hs["last_dca_month"], "2026-12")
+        self.assertNotIn("dca_check_note", hs)
+
+    def test_l4_hysteresis_hs300_half_and_cape_guardrail(self):
+        data = {"signal": {}}
+        market = {
+            "updated": "2026-12-07 21:00",
+            "l4": {"pe": 14.0, "pct": 85.0},
+            "l4_decision": {"as_of": "2026-11-20", "pe": 14.0, "pct": 85.0},
+            "cape_guard": {"warn": True, "cape_pct": 45.0},
+            "groups": [{"title": "A股", "rows": []}],
+        }
+        old_l4 = um.CFG.get("params", {}).get("enable_l4")
+        um.CFG.setdefault("params", {})["enable_l4"] = True
+        try:
+            base_r = int(um.CFG["targets"]["equity_ratio"] * 100 + 0.5)
+            exit_r = int(um.CFG["targets"]["equity_ratio"] * (um.CFG["targets"]["hs300_share_of_equity"] * um.CFG["params"]["exit_hs300_scale"] + (1 - um.CFG["targets"]["hs300_share_of_equity"])) * 100 + 0.5)
+            um.update_signal(data, market, today=datetime.date(2026, 12, 7))
+            self.assertEqual(data["signal"]["target_pct"], base_r)
+            self.assertFalse(data["signal"]["exit_on"])
+            self.assertTrue(data["signal"]["l4_guard_blocked"])
+
+            market["l4_decision"] = {"as_of": "2026-12-20", "pe": 15.0, "pct": 85.0}
+            market["cape_guard"] = {"warn": False, "cape_pct": 75.0}
+            um.update_signal(data, market, today=datetime.date(2026, 12, 20))
+            self.assertEqual(data["signal"]["target_pct"], exit_r)
+            self.assertTrue(data["signal"]["exit_on"])
+            self.assertFalse(data["signal"]["l4_guard_blocked"])
+
+            market["l4_decision"] = {"as_of": "2027-01-20", "pe": 14.0, "pct": 60.0}
+            um.update_signal(data, market, today=datetime.date(2027, 1, 20))
+            self.assertEqual(data["signal"]["target_pct"], exit_r)
+
+            market["l4_decision"] = {"as_of": "2027-02-20", "pe": 13.0, "pct": 40.0}
+            um.update_signal(data, market, today=datetime.date(2027, 2, 20))
+            self.assertEqual(data["signal"]["target_pct"], base_r)
+            self.assertFalse(data["signal"]["exit_on"])
+        finally:
+            if old_l4 is None:
+                um.CFG["params"].pop("enable_l4", None)
+            else:
+                um.CFG["params"]["enable_l4"] = old_l4
+
+    def test_decision_signal_uses_20th_anchor(self):
+        idx = pd.bdate_range("2015-01-01", "2026-12-31")
+        pe = pd.Series(range(len(idx)), index=idx, dtype=float)
+        s = um.decision_signal(pe, day=20, today="2026-12-07")
+        self.assertEqual(s["as_of"], "2026-11-20")
+        s2 = um.decision_signal(pe, day=20, today="2026-12-21")
+        self.assertEqual(s2["as_of"], "2026-12-18")  # 12-20 是周日
+
+    def test_compute_values(self):
+        data = {
+            "assets": [
+                fund("沪深300", "hs300", "110020", 1000, 1.66, 1600, pending=500),
+                fund("债券基金", "bond", "013579", 1000, 1.20, 1200),
+                {"name": "现金/余额宝", "key": "cash", "value": 100, "cost": None},
+            ]
+        }
+        states = {
+            # 沪深300 已出 12-08 净值：1000 × 0.04 = 40
+            "hs300": (1.70, 1.66, "2026-12-08", "2026-12-07"),
+            # 债券只到 12-07：10 不应计入 12-08 的 daily_pnl
+            "bond": (1.21, 1.20, "2026-12-07", "2026-12-04"),
+        }
+        old = um.nav_index_for
+        um.nav_index_for = lambda a, d: 4000.0
+        try:
+            out = um.compute_values(data, states, {"sh000300": 4200.0})
+        finally:
+            um.nav_index_for = old
+        a = data["assets"][0]
+        self.assertAlmostEqual(a["value"], 1000 * 1.70 + 500, places=2)
+        self.assertAlmostEqual(a["est_value"], 1000 * 1.70 * 4200 / 4000 + 500, places=2)
+        self.assertEqual(out["pnl"], 40.0)              # 只加总 12-08
+        self.assertEqual(out["date"], "2026-12-08")
+        self.assertEqual(
+            out["pending"], [{"name": "债券基金", "nav_date": "2026-12-07"}]
+        )
+        self.assertAlmostEqual(data["assets"][1]["yesterday_pnl"], 10.0, places=2)
+        self.assertEqual(data["assets"][2]["est_value"], 100)
+
+    def test_shared_math_helpers(self):
+        self.assertAlmostEqual(md.pct_of([1, 2, 3], 2), 100 / 3, places=4)
+        self.assertEqual(md.k_multiple(15, [(20, 2.0), (40, 1.0)]), 2.0)
+        self.assertEqual(md.k_multiple(None, [(20, 2.0)]), 1.0)
+        r = md.irr([(datetime.date(2020, 1, 1), -1000),
+                    (datetime.date(2021, 1, 1), 1100)])
+        self.assertAlmostEqual(r, 0.1, places=2)
+
+    def test_update_signal_note_fixed_dca_and_l4(self):
+        data = {"signal": {"equity_pct": 74.0, "target_pct": 80, "exit_on": False}}
+        um.update_signal_note(data)
+        self.assertIn("固定金额定投", data["signal"]["note"])
+        data["signal"]["exit_on"] = True
+        data["signal"]["target_pct"] = 52
+        um.update_signal_note(data)
+        self.assertIn("沪深300 目标降半", data["signal"]["note"])
+
+    def test_backtest_exit_sell_no_double_fee_or_negative_shares(self):
+        import backtest_exit as be
+        hs_s, dv_s, bond = be.apply_sell(100.0, 50.0, 0.0, 1500.0, 10.0, 10.0, fee_sell=0.005)
+        self.assertEqual(hs_s, 0.0)
+        self.assertEqual(dv_s, 0.0)
+        self.assertAlmostEqual(bond, 1500.0 * 0.995, places=6)
+
+    def test_settle_pending_fee_rate_and_first_day_pnl_matches_alipay(self):
+        data = {
+            "assets": [
+                fund("沪深300", "hs300", "110020", 6464.0919, 1.6576, 20203.0,
+                     pending=9003.0, pending_until="2026-12-08", fee_rate=0.0012),
+                fund("中证红利", "dividend", "009051", 0.0, 1.2279, 8547.0,
+                     pending=8547.0, pending_until="2026-12-08", fee_rate=0.0006, index="sh000922"),
+            ]
+        }
+        old_nav, old_prev = um.nav_since, um.prev_trading_day
+        um.nav_since = lambda code, day: (1.6576 if code == "110020" else 1.2279, datetime.date(2026, 12, 7))
+        um.prev_trading_day = lambda a, d: "2026-12-07"
+        try:
+            um.settle_pending(data, today=datetime.date(2026, 12, 8))
+        finally:
+            um.nav_since, um.prev_trading_day = old_nav, old_prev
+
+        states_1208 = {
+            "hs300": (1.6657, 1.6576, "2026-12-08", "2026-12-07"),
+            "dividend": (1.2349, 1.2279, "2026-12-08", "2026-12-07"),
+        }
+        old_idx = um.nav_index_for
+        um.nav_index_for = lambda a, d: 4000.0
+        try:
+            out = um.compute_values(data, states_1208, {})
+        finally:
+            um.nav_index_for = old_idx
+
+        hs, dv = data["assets"][0], data["assets"][1]
+        self.assertAlmostEqual(hs["value"], 19803.39, places=2)
+        self.assertAlmostEqual(hs["yesterday_pnl"], 85.52, places=2)
+        self.assertAlmostEqual(hs["value"] - hs["cost"], -399.61, places=2)
+        self.assertAlmostEqual(dv["value"], 8590.57, places=2)
+        self.assertAlmostEqual(dv["yesterday_pnl"], 43.57, places=2)
+        self.assertAlmostEqual(out["pnl"], 129.08, places=2)
+        self.assertEqual(len(hs["lots"]), 1)
+
+        states_1209 = {
+            "hs300": (1.6700, 1.6657, "2026-12-09", "2026-12-08"),
+            "dividend": (1.2400, 1.2349, "2026-12-09", "2026-12-08"),
+        }
+        um.nav_index_for = lambda a, d: 4000.0
+        try:
+            um.compute_values(data, states_1209, {})
+        finally:
+            um.nav_index_for = old_idx
+        self.assertNotIn("lots", data["assets"][0])
+
+    def test_next_confirm_date_before_and_after_1500(self):
+        import serve_dashboard as srv
+        od1, ud1 = srv._next_confirm_date("2026-12-08 14:30")
+        self.assertEqual(od1, "2026-12-08")
+        self.assertEqual(ud1, "2026-12-09")
+        od2, ud2 = srv._next_confirm_date("2026-12-04 17:00")  # 周五 17:00 -> 周一申购，周二起计
+        self.assertEqual(od2, "2026-12-07")
+        self.assertEqual(ud2, "2026-12-08")
+
+    def test_calibrate_balances_trade_and_reconcile(self):
+        import json
+        import tempfile
+        import serve_dashboard as srv
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 10000, "debt": 2000, "fi_base": 1000, "net_worth": 9500},
+                "assets": [
+                    {"name": "沪深300", "key": "hs300", "fund_code": "110020", "shares": 1000.0, "nav": 1.5, "value": 1500.0, "cost": 1400.0, "pending": 0},
+                    {"name": "现金/余额宝", "key": "cash", "value": 500.0, "est_value": 500.0},
+                ],
+                "projection": {"balance": 1500},
+                "signal": {},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = srv.DATA
+            srv.DATA = p
+            try:
+                r1 = srv.calibrate({"mode": "balances", "cash": 2000, "debt": 1000, "gjj": 12000})
+                self.assertEqual(r1["hero"]["net_worth"], 14500)
+                r2 = srv.calibrate({"mode": "trade", "fund_code": "110020", "action": "buy", "amount": 500, "order_time": "2026-12-08 14:00"})
+                self.assertEqual(r2["hero"]["pending_total"], 500.0)
+                r3 = srv.calibrate({"mode": "reconcile", "fund_code": "110020", "shares": 1200.0, "cost": 1800.0})
+                self.assertEqual(r3["hero"]["fi_base"], 2300)
+            finally:
+                srv.DATA = old_data
+
+    def test_cape_guardrail_detects_earnings_collapse(self):
+        idx = pd.bdate_range("2015-01-01", periods=1000)
+        close = pd.Series([4500.0] * 999 + [3200.0], index=idx)
+        pe = pd.Series([15.0] * 999 + [25.0], index=idx)  # 价格跌而盈利骤降推高 TTM PE
+        df = pd.DataFrame({"close": close, "pe": pe})
+        cg = md.cape_guardrail(df, window=2430, smooth_days=750)
+        self.assertIsNotNone(cg)
+        self.assertTrue(cg["warn"])
+
+    def test_bootstrap_reproducible_and_monotonic(self):
+        import backtest_combined as bc
+        idx = pd.bdate_range("2010-01-01", "2020-12-31")
+        hs = pd.DataFrame({"close": pd.Series(range(1000, 1000 + len(idx)), index=idx, dtype=float)})
+        dv = pd.DataFrame({"close": pd.Series(range(1000, 1000 + len(idx)), index=idx, dtype=float)})
+        mc1 = bc.compute_fi_bootstrap(hs, dv, 40000, 50000, 1379450, n_sim=50, seed=42)
+        mc2 = bc.compute_fi_bootstrap(hs, dv, 40000, 50000, 1379450, n_sim=50, seed=42)
+        self.assertEqual(mc1, mc2)
+        for a, b, c in zip(mc1["p25"], mc1["p50"], mc1["p75"]):
+            self.assertLessEqual(a, b)
+            self.assertLessEqual(b, c)
+        self.assertTrue(0 <= mc1["survival_40"] <= 100)
+        self.assertEqual(mc1["ret_weights"], "60/40")
+        self.assertIn("survival_35_glide", mc1)
+        self.assertIn("survival_40_dyn_glide", mc1)
+        self.assertIn("survival_35_glide", mc1["full"])
+        self.assertIn("full", mc1)
+        self.assertEqual(mc1["block_months"], 24)
+        self.assertIn("2009+", mc1["basis"])
+
+        # 2009+ cutoff excludes 2006-2008 extreme boom/crash from primary regime
+        idx_long = pd.bdate_range("2005-01-01", "2015-12-31")
+        rets = [1.003 if d < pd.Timestamp("2008-01-01") else 0.995 if d < pd.Timestamp("2009-01-01") else 1.00025
+                for d in idx_long]
+        s_long = pd.DataFrame({"close": pd.Series(rets, index=idx_long).cumprod() * 1000.0})
+        mc_split = bc.compute_fi_bootstrap(s_long, s_long, 40000, 50000, 1761029, n_sim=30, seed=42)
+        self.assertNotEqual(mc_split["p50"], [])
+        self.assertNotEqual(mc_split["p50"][-1], mc_split["full"]["survival_35"])
+        self.assertNotEqual(mc_split["survival_35"], mc_split["full"]["survival_35"])
+
+        # Flat/zero-return series must fail fixed real spending survival (< 100%)
+        idx_flat = pd.bdate_range("2010-01-01", "2015-12-31")
+        flat = pd.DataFrame({"close": pd.Series([1000.0] * len(idx_flat), index=idx_flat)})
+        mc_flat = bc.compute_fi_bootstrap(flat, flat, 40000, 50000, 1761029, n_sim=20, seed=42)
+        self.assertLess(mc_flat["survival_35"], 100.0)
+
+    def test_recompute_fi_derived_uses_actual_12m_baseline(self):
+        import safeio
+        data = {
+            "hero": {"fi_base": 40000},
+            "projection": {"start_age": 23, "end_age": 55},
+            "cashflow_actual": {
+                "months": 12,
+                "annualized_salary": 100000.0,
+                "annualized_expense": 60000.0,
+                "reimbursement_total": 30000.0,
+            },
+        }
+        cfg = {
+            "fi": {
+                "baseline_mode": "actual_12m",
+                "annual_income": 120000,
+                "base_spend": 50000,
+                "medical_annual": 6000,
+                "inflation": 0.025,
+                "primary_wr": 0.035,
+                "dynamic_wr": 0.04,
+                "real_return_rate": 0.036,
+                "repay_2027": 4000,
+            },
+            "post_fi": {"switch_age": 60, "end_age": 85},
+            "scenario_nominal_rates": [0.06],
+        }
+        safeio.recompute_fi_derived(data, cfg)
+        self.assertEqual(data["cashflow"]["source"], "actual_12m")
+        self.assertEqual(data["cashflow"]["income"], 100000)
+        self.assertEqual(data["cashflow"]["spend"], 60000)
+        self.assertEqual(data["cashflow"]["save"], 40000)
+        self.assertEqual(data["hero"]["spend_fi"], 66000)
+        self.assertEqual(data["cashflow"]["reimbursement"], 30000.0)
+
+        data["cashflow_actual"]["months"] = 3
+        safeio.recompute_fi_derived(data, cfg)
+        self.assertEqual(data["cashflow"]["source"], "budget")
+        self.assertEqual(data["cashflow"]["income"], 120000)
+
+    def test_sp500_window_includes_all_otc_and_etf_lists(self):
+        res = um.evaluate_sp500_window(
+            [
+                {"code": "050025", "name": "博时", "status": "暂停申购", "limit": 0},
+                {"code": "017641", "name": "摩根", "status": "限大额", "limit": 10},
+            ],
+            [
+                {"code": "513650", "name": "南方", "price": 1.9, "nav": 1.7, "premium_pct": 11.76},
+                {"code": "513500", "name": "博时", "price": 1.8, "nav": 1.7, "premium_pct": 5.88},
+            ],
+        )
+        self.assertEqual(len(res["otc_all"]), 2)
+        self.assertEqual(res["otc_all"][0]["code"], "017641")
+        self.assertEqual(res["etf_all"][0]["code"], "513500")
+
+    def test_sp500_window_paused_vs_open(self):
+        otc = [
+            {"code": "017028", "name": "国泰标普500联接A", "status": "暂停申购", "limit": 10000.0},
+            {"code": "017641", "name": "摩根标普500A", "status": "限大额", "limit": 10.0},
+        ]
+        etf = [
+            {"code": "513500", "name": "博时标普500ETF", "premium_pct": 8.68},
+            {"code": "513650", "name": "南方标普500ETF", "premium_pct": 6.56},
+        ]
+        closed = um.evaluate_sp500_window(otc, etf, min_daily=300, max_premium_pct=1.0)
+        self.assertFalse(closed["open"])
+        self.assertEqual(closed["otc_hits"], [])
+        self.assertEqual(closed["etf_hits"], [])
+        self.assertEqual(closed["best_otc"]["code"], "017641")
+        self.assertEqual(closed["best_etf"]["code"], "513650")
+
+        otc_open = otc + [{"code": "050025", "name": "博时标普500联接A", "status": "限大额", "limit": 500.0}]
+        r_otc = um.evaluate_sp500_window(otc_open, etf, min_daily=300, max_premium_pct=1.0)
+        self.assertTrue(r_otc["open"])
+        self.assertEqual([x["code"] for x in r_otc["otc_hits"]], ["050025"])
+
+        etf_open = etf + [{"code": "159655", "name": "华夏标普500ETF", "premium_pct": 0.85}]
+        r_etf = um.evaluate_sp500_window(otc, etf_open, min_daily=300, max_premium_pct=1.0)
+        self.assertTrue(r_etf["open"])
+        self.assertEqual([x["code"] for x in r_etf["etf_hits"]], ["159655"])
+        self.assertIn("IOPV", r_etf["summary"])
+
+    def test_recompute_hero_sums_multiple_bonds_and_overseas(self):
+        import serve_dashboard as srv
+        data = {
+            "assets": [
+                {"name": "沪深300", "key": "hs300", "value": 20000, "fund_code": "110020", "cost": 20000},
+                {"name": "中证红利", "key": "dividend", "value": 10000, "fund_code": "009051", "cost": 10000},
+                {"name": "标普500", "key": "overseas", "value": 10000, "fund_code": "050025", "cost": 10000},
+                {"name": "短债A", "key": "bond", "value": 5000, "fund_code": "013579", "cost": 5000},
+                {"name": "新短债", "key": "bond", "value": 5000, "fund_code": "000084", "cost": 5000},
+                {"name": "现金/余额宝", "key": "cash", "value": 10000},
+            ],
+            "hero": {"gjj": 0, "debt": 0},
+            "signal": {},
+        }
+        srv._recompute_hero(data)
+        self.assertEqual(data["hero"]["fi_base"], 50000)
+        self.assertEqual(data["signal"]["equity_pct"], 80.0)
+        self.assertIsInstance(srv.get_sidebar_badges()["invest_todos"], int)
+
+    def test_recompute_fi_derived_single_source_of_truth(self):
+        import safeio
+        data = {"hero": {"fi_base": 40000}, "projection": {"start_age": 23, "end_age": 55}}
+        cfg = {
+            "fi": {
+                "annual_income": 120000,
+                "base_spend": 60000,
+                "medical_annual": 6000,
+                "inflation": 0.03,
+                "primary_wr": 0.035,
+                "dynamic_wr": 0.04,
+                "real_return_rate": 0.04,
+                "repay_2027": 4000,
+            },
+            "post_fi": {"switch_age": 60, "end_age": 85},
+            "scenario_nominal_rates": [0.06],
+        }
+        safeio.recompute_fi_derived(data, cfg)
+        self.assertEqual(data["cashflow"]["save"], 60000)
+        self.assertEqual(data["hero"]["spend_fi"], 66000)
+        self.assertEqual(data["hero"]["fi_target"], round(66000 / 0.035))
+        self.assertEqual(data["hero"]["fi_target_40"], round(66000 / 0.04))
+        self.assertEqual(data["milestones"][0]["target"], 60000 * 25)
+        self.assertEqual(data["projection"]["rate"], 0.04)
+        self.assertAlmostEqual(cfg["scenario_rates"][0], round(1.06 / 1.03 - 1, 4))
+        self.assertGreater(cfg["post_fi"]["start_age"], 23)
+
+    def test_dashboard_template_no_hardcoded_stale_rules(self):
+        tpl = (um.BASE.parent / "dashboard.template.html").read_text(encoding="utf-8")
+        for stale in ("名义 5.8%", "名义 6.2%", "总权益目标 52%", "恢复 80%", "<20% 可多买", "Math.round(PF.early_rate*100)", "FI 基数 × 4%"):
+            self.assertNotIn(stale, tpl)
+
+    def test_sell_preserves_pending_cost_and_checks_confirmed_value(self):
+        import json
+        import tempfile
+        import serve_dashboard as srv
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0, "fi_base": 2000, "net_worth": 2000},
+                "assets": [
+                    {"name": "沪深300", "key": "hs300", "fund_code": "110020", "shares": 1000.0, "nav": 1.0, "value": 2000.0, "est_value": 2000.0, "cost": 2000.0, "pending": 1000.0},
+                ],
+                "projection": {"balance": 2000},
+                "signal": {"target_pct": 90, "exit_on": False},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = srv.DATA
+            srv.DATA = p
+            try:
+                with self.assertRaises(ValueError):
+                    srv.calibrate({"mode": "trade", "fund_code": "110020", "action": "sell", "amount": 1500})
+                srv.calibrate({"mode": "trade", "fund_code": "110020", "action": "sell", "amount": 500})
+                d = json.loads(p.read_text(encoding="utf-8"))
+                hs = d["assets"][0]
+                self.assertEqual(hs["shares"], 500.0)
+                self.assertEqual(hs["cost"], 1500.0)
+            finally:
+                srv.DATA = old_data
+
+    def test_l4_hysteresis_survives_config_change_and_clears_guard_flag(self):
+        data = {"signal": {"exit_on": True, "target_pct": 52, "l4_as_of": "2026-11-20", "l4_guard_blocked": True}}
+        market = {
+            "updated": "2026-12-20 21:00",
+            "l4": {"pe": 14.0, "pct": 65.0},
+            "l4_decision": {"as_of": "2026-12-20", "pe": 14.0, "pct": 65.0},
+            "cape_guard": {"warn": False, "cape_pct": 70.0},
+            "groups": [{"title": "A股", "rows": []}],
+        }
+        old_l4 = um.CFG.get("params", {}).get("enable_l4")
+        um.CFG.setdefault("params", {})["enable_l4"] = True
+        try:
+            exit_r = int(um.CFG["targets"]["equity_ratio"] * (um.CFG["targets"]["hs300_share_of_equity"] * um.CFG["params"]["exit_hs300_scale"] + (1 - um.CFG["targets"]["hs300_share_of_equity"])) * 100 + 0.5)
+            um.update_signal(data, market, today=datetime.date(2026, 12, 20))
+            self.assertTrue(data["signal"]["exit_on"])
+            self.assertEqual(data["signal"]["target_pct"], exit_r)
+            self.assertFalse(data["signal"]["l4_guard_blocked"])
+        finally:
+            if old_l4 is None:
+                um.CFG["params"].pop("enable_l4", None)
+            else:
+                um.CFG["params"]["enable_l4"] = old_l4
+
+    def test_bond_10y_latest_and_sp500_cache_and_auto_refresh_tpl(self):
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = md.CACHE_DIR
+            md.CACHE_DIR = Path(td)
+            try:
+                md.save_cache("bond_10y_latest", 1.525)
+                self.assertAlmostEqual(md.bond_10y_latest(), 1.525, places=4)
+
+                payload = json.dumps({"result": {"data": [{"SOLAR_DATE": "2026-12-15", "EMM00166466": 1.531}]}}).encode("utf-8")
+                resp = mock.MagicMock()
+                resp.read.return_value = payload
+                with mock.patch("urllib.request.urlopen", return_value=resp):
+                    self.assertAlmostEqual(md.bond_10y_latest(force=True), 1.531, places=4)
+
+                md.save_cache("sp500_window", {"open": False, "summary": "cached"})
+                with mock.patch.object(um, "_quote", side_effect=AssertionError("must use sp500 cache")):
+                    res = um.check_sp500_window()
+                    self.assertEqual(res["summary"], "cached")
+            finally:
+                md.CACHE_DIR = old_dir
+
+        tpl = (um.BASE.parent / "dashboard.template.html").read_text(encoding="utf-8")
+        self.assertIn("maybeAutoRefresh", tpl)
+        self.assertIn("fplan-auto-refresh-ts", tpl)
+
+    def test_pure_json_nav_concurrent_and_fast_in_process_refresh(self):
+        import json
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        import safeio
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = md.CACHE_DIR
+            md.CACHE_DIR = Path(td)
+            try:
+                lsjz_rows = [("2026-12-14", 1.65), ("2026-12-15", 1.66)]
+                with mock.patch("safeio.fetch_fund_lsjz", return_value=lsjz_rows), \
+                     mock.patch.object(md, "fund_nav_series", side_effect=AssertionError("must not call akshare")):
+                    with ThreadPoolExecutor(max_workers=3) as ex:
+                        res = list(ex.map(lambda c: md.fund_nav_pair(c, force=True), ("110020", "009051", "013579")))
+                    self.assertEqual(len(res), 3)
+                    self.assertEqual(res[0], (1.66, 1.65, "2026-12-15", "2026-12-14"))
+            finally:
+                md.CACHE_DIR = old_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            today_iso = datetime.date.today().isoformat()
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0, "fi_base": 1650, "net_worth": 1650},
+                "assets": [
+                    {"name": "沪深300", "key": "hs300", "fund_code": "110020", "index": "sh000300",
+                     "shares": 1000.0, "nav": 1.65, "nav_date": "2026-12-14", "nav_index": 4000.0,
+                     "value": 1650.0, "est_value": 1650.0, "cost": 1600.0, "pending": 0},
+                ],
+                "market": {
+                    "updated": f"{today_iso} 10:00",
+                    "l4": {"pe": 13.0, "pe_p80": 14.62},
+                    "groups": [
+                        {"title": "A股", "rows": [{"name": "沪深300", "code": "sh000300", "close": 4000.0, "chg": 0.0}]},
+                        {"title": "利率", "rows": [{"name": "10Y 国债", "value": 1.50}, {"name": "股债性价比", "value": 6.0}]},
+                    ],
+                },
+                "signal": {"target_pct": 90, "exit_on": False},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = sd.DATA
+            sd.DATA = p
+            try:
+                with mock.patch("serve_dashboard.fetch_tencent_quotes", return_value={"sh000300": (4040.0, 1.0)}), \
+                     mock.patch("serve_dashboard.fetch_fund_lsjz", return_value=[("2026-12-13", 1.64), ("2026-12-14", 1.65)]), \
+                     mock.patch("serve_dashboard.fetch_bond_10y_latest", return_value=1.52):
+                    out = sd._fast_refresh_in_process()
+                    self.assertEqual(out, (True, "", False))
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    self.assertAlmostEqual(d["assets"][0]["est_value"], 1650.0 * 4040.0 / 4000.0, places=2)
+
+                    d["market"]["updated"] = "2020-01-01 10:00"
+                    p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+                    self.assertIsNone(sd._fast_refresh_in_process())
+            finally:
+                sd.DATA = old_data
+
+    def test_calibrate_add_fund_validates_and_inserts_before_cash(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0, "fi_base": 1650, "net_worth": 2650},
+                "assets": [
+                    {"name": "沪深300", "key": "hs300", "fund_code": "110020", "slot": 1, "shares": 1000.0, "nav": 1.65, "value": 1650.0, "cost": 1600.0, "pending": 0},
+                    {"name": "现金/余额宝", "key": "cash", "slot": 4, "value": 1000.0, "est_value": 1000.0},
+                ],
+                "market": {"groups": [{"title": "海外", "rows": [{"name": "标普500", "code": "usINX", "close": 6000.0}]}]},
+                "projection": {"balance": 1650},
+                "signal": {"target_pct": 90, "exit_on": False},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = sd.DATA
+            sd.DATA = p
+            try:
+                with self.assertRaises(ValueError):
+                    sd.calibrate({"mode": "add_fund", "fund_code": "123", "name": "标普", "key": "overseas"})
+                with self.assertRaises(ValueError):
+                    sd.calibrate({"mode": "add_fund", "fund_code": "110020", "name": "重复", "key": "hs300"})
+
+                with mock.patch("serve_dashboard.fetch_fund_lsjz", return_value=[("2026-12-14", 2.0), ("2026-12-15", 2.05)]):
+                    sd.calibrate({
+                        "mode": "add_fund", "fund_code": "050025", "name": "标普500",
+                        "key": "overseas", "index": "usINX", "shares": 100, "cost": 200, "pending": 300,
+                    })
+                d = json.loads(p.read_text(encoding="utf-8"))
+                names = [a["name"] for a in d["assets"]]
+                self.assertEqual(names, ["沪深300", "标普500", "现金/余额宝"])
+                sp = d["assets"][1]
+                self.assertEqual(sp["slot"], 5)
+                self.assertEqual(sp["settlement_days"], 2)
+                self.assertAlmostEqual(sp["value"], 100 * 2.05 + 300, places=2)
+            finally:
+                sd.DATA = old_data
+
+    def test_multi_day_pending_buys_and_calibrate_sync(self):
+        import json
+        import tempfile
+        import serve_dashboard as srv
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0, "fi_base": 1500, "net_worth": 1500},
+                "assets": [
+                    {"name": "沪深300", "key": "hs300", "fund_code": "110020", "shares": 1000.0, "nav": 1.5, "value": 1500.0, "est_value": 1500.0, "cost": 1500.0, "pending": 0, "fee_rate": 0.0012},
+                    {"name": "债券基金", "key": "bond", "fund_code": "013579", "shares": 1000.0, "nav": 1.0, "value": 1000.0, "est_value": 1000.0, "cost": 1000.0, "pending": 0},
+                ],
+                "projection": {"balance": 1500},
+                "signal": {"target_pct": 90, "exit_on": False},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = srv.DATA
+            srv.DATA = p
+            try:
+                srv.calibrate({"mode": "trade", "fund_code": "110020", "action": "buy", "amount": 500, "order_time": "2026-12-08 14:00"})
+                srv.calibrate({"mode": "trade", "fund_code": "110020", "action": "buy", "amount": 300, "order_time": "2026-12-09 14:00"})
+                d = json.loads(p.read_text(encoding="utf-8"))
+                hs = d["assets"][0]
+                self.assertEqual(len(hs["pending_orders"]), 2)
+                self.assertEqual(hs["pending"], 800.0)
+                self.assertEqual(hs["est_value"], hs["value"])
+                self.assertTrue(d["signal"].get("note"))
+            finally:
+                srv.DATA = old_data
+
+            old_nav = um.nav_since
+            um.nav_since = lambda code, day: (2.0 if day == "2026-12-08" else 1.5, datetime.date.fromisoformat(day))
+            try:
+                out1 = um.settle_pending(d, today=datetime.date(2026, 12, 9))
+                self.assertEqual(len(out1), 1)
+                self.assertEqual(d["assets"][0]["pending"], 300.0)
+                out2 = um.settle_pending(d, today=datetime.date(2026, 12, 10))
+                self.assertEqual(len(out2), 1)
+                self.assertEqual(d["assets"][0]["pending"], 0)
+                self.assertNotIn("pending_orders", d["assets"][0])
+            finally:
+                um.nav_since = old_nav
+
+    def test_daily_update_log_outside_onedrive_and_valuation_sums_all(self):
+        import daily_update as du
+        import valuation as val
+        self.assertNotEqual(du.LOG.parent, MODELS / "reports")
+        self.assertEqual(du.LOG.parent.name, "FinanceModel")
+
+        old_data = val.DATA
+        val.DATA = {
+            "assets": [
+                {"name": "沪深300", "key": "hs300", "value": 100},
+                {"name": "标普500", "key": "overseas", "value": 50},
+                {"name": "短债A", "key": "bond", "value": 20},
+                {"name": "短债", "key": "bond", "value": 30},
+            ]
+        }
+        try:
+            self.assertEqual(val._sum_asset_values(("hs300", "dividend", "overseas")), 150.0)
+            self.assertEqual(val._sum_asset_values(("bond",)), 50.0)
+        finally:
+            val.DATA = old_data
+
+    def test_local_server_skips_getfqdn(self):
+        import socket
+        from unittest import mock
+        import serve_dashboard as sd
+
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("must not call getfqdn")):
+            srv = sd.create_server(0)
+            try:
+                self.assertEqual(srv.server_name, "127.0.0.1")
+            finally:
+                srv.server_close()
+
+    def test_app_webview_args_and_bg_color(self):
+        import app
+
+        self.assertIn("--disable-backgrounding-occluded-windows", app.WEBVIEW2_ARGS)
+        self.assertIn("--disable-renderer-backgrounding", app.WEBVIEW2_ARGS)
+        self.assertIn("--proxy-bypass-list=<-loopback>;localhost;127.0.0.1", app.WEBVIEW2_ARGS)
+        self.assertNotIn("qt.gtimg.cn", app.WEBVIEW2_ARGS)
+        self.assertIn(app._default_bg_color(), ("#000000", "#EFEFEF"))
+
+    def test_app_high_dpi_manifest_and_geometry(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import app
+
+        manifest = (MODELS / "FinanceBoard.manifest").read_text(encoding="utf-8")
+        self.assertIn("PerMonitorV2", manifest)
+        app._enable_high_dpi()
+
+        with tempfile.TemporaryDirectory() as td:
+            old_state = app.STATE
+            app.STATE = Path(td) / "window.json"
+            try:
+                app.STATE.write_text(json.dumps({"x": -2244, "y": -72, "width": 1460, "height": 940, "physical": True}), encoding="utf-8")
+                with mock.patch.object(app, "_on_screen", return_value=True):
+                    geo = app.load_geometry()
+                self.assertGreaterEqual(geo["width"], 900)
+                self.assertEqual(geo.get("_phys"), (-2244, -72, 1460, 940))
+
+                app.STATE.write_text(json.dumps({"x": 0, "y": 0, "width": 500, "height": 400, "physical": True}), encoding="utf-8")
+                self.assertEqual(app.load_geometry(), {})
+            finally:
+                app.STATE = old_state
+
+    def test_index_history_incremental_migration_and_fallback(self):
+        import tempfile
+        import time
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            old_cache = md.CACHE_DIR
+            md.CACHE_DIR = Path(td)
+            try:
+                idx = pd.bdate_range("2026-06-01", periods=120)
+                base_df = pd.DataFrame(
+                    {"close": [4000.0 + i for i in range(120)], "chg": [0.1] * 120, "pe": [13.0] * 120},
+                    index=idx,
+                )
+                last_d = idx[-1].date()
+                yest_ts = (datetime.date.today() - datetime.timedelta(days=1)).isoformat() + "T18:00:00"
+                legacy_p = md.CACHE_DIR / f"index_000300_20040101_{last_d.strftime('%Y%m%d')}.pkl"
+                pd.to_pickle({"fetched_at": yest_ts, "data": base_df}, legacy_p)
+
+                calls = []
+                d_prev = (last_d - datetime.timedelta(days=1)).isoformat()
+                d_last = last_d.isoformat()
+                d_next = (last_d + datetime.timedelta(days=1)).isoformat()
+
+                def fake_csindex(symbol, start_date, end_date):
+                    calls.append((symbol, start_date, end_date))
+                    raw = pd.DataFrame({
+                        "日期": [d_prev, d_last, d_next],
+                        "收盘": [4118.0, 4119.5, 4125.0],
+                        "涨跌幅": [0.1, 0.2, 0.3],
+                        "滚动市盈率": [13.1, 13.2, 13.3],
+                    })
+                    # pad columns so _pick fallback indices aren't needed (named cols match)
+                    return raw
+
+                fake_ak = mock.MagicMock()
+                fake_ak.index_hist_csindex.side_effect = fake_csindex
+                with mock.patch.dict(sys.modules, {"akshare": fake_ak}):
+                    res = md.index_history("000300")
+                    self.assertEqual(len(calls), 1)
+                    expected_start = (last_d - datetime.timedelta(days=14)).strftime("%Y%m%d")
+                    self.assertEqual(calls[0][1], expected_start)
+                    self.assertEqual(len(res), 121)
+                    self.assertTrue(res.index.is_monotonic_increasing)
+                    self.assertFalse(res.index.has_duplicates)
+                    self.assertAlmostEqual(float(res.loc[pd.Timestamp(d_last), "close"]), 4119.5)
+                    self.assertAlmostEqual(float(res.loc[pd.Timestamp(d_next), "close"]), 4125.0)
+                    self.assertTrue((md.CACHE_DIR / "index_000300.pkl").exists())
+                    self.assertFalse(legacy_p.exists())
+
+                    res2 = md.index_history("000300")
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(res2), 121)
+
+                    # Stale cache + network error -> fallback to cached 121 rows
+                    pd.to_pickle({"fetched_at": "2020-01-01T00:00:00", "data": res}, md.CACHE_DIR / "index_000300.pkl")
+                    fake_ak.index_hist_csindex.side_effect = RuntimeError("net")
+                    with mock.patch.object(time, "sleep"):
+                        res3 = md.index_history("000300")
+                    self.assertEqual(len(res3), 121)
+            finally:
+                md.CACHE_DIR = old_cache
+
+    def test_fast_refresh_allows_bond_new_nav_and_keeps_overseas_fallback(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+
+        today_d = datetime.date.today()
+        today_iso = today_d.isoformat()
+        yest_iso = (today_d - datetime.timedelta(days=1)).isoformat()
+
+        def _make_data(with_overseas=False):
+            assets = [
+                {"name": "沪深300", "key": "hs300", "fund_code": "110020", "index": "sh000300",
+                 "shares": 1000.0, "nav": 1.65, "nav_date": yest_iso, "nav_index": 4000.0, "cost": 1650.0, "value": 1650.0},
+                {"name": "债券基金", "key": "bond", "fund_code": "013579", "index": "H11001",
+                 "shares": 1000.0, "nav": 1.20, "nav_date": yest_iso, "nav_index": 270.0, "cost": 1200.0, "value": 1200.0},
+                {"name": "现金/余额宝", "key": "cash", "value": 5000.0},
+            ]
+            if with_overseas:
+                assets.append(
+                    {"name": "标普500", "key": "overseas", "fund_code": "050025", "index": "usINX",
+                     "shares": 100.0, "nav": 2.00, "nav_date": "2026-12-10", "nav_index": 6000.0, "cost": 200.0, "value": 200.0}
+                )
+            return {
+                "market": {
+                    "updated": f"{today_iso} 17:30",
+                    "l4": {"pe": 13.0, "pe_p80": 14.6},
+                    "groups": [
+                        {"title": "A股", "rows": [{"code": "sh000300", "close": 4000.0, "chg": 0.0}]},
+                        {"title": "海外", "rows": [{"code": "usINX", "close": 6000.0, "chg": 0.0}]},
+                        {"title": "利率", "rows": [{"name": "10Y 国债", "value": 1.5}, {"name": "股债性价比", "value": 6.0}]},
+                        {"title": "债券", "rows": [{"code": "H11001", "close": 270.0}]},
+                    ],
+                },
+                "assets": assets,
+                "hero": {"gjj": 0.0, "debt": 0.0},
+                "signal": {},
+                "dca": {"day": 27, "start": (today_d + datetime.timedelta(days=30)).isoformat(), "items": [{"name": "沪深300", "amount": 2450}]},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            data_p = Path(td) / "data.json"
+            data_p.write_text(json.dumps(_make_data(False), ensure_ascii=False), encoding="utf-8")
+            old_data = sd.DATA
+            sd.DATA = data_p
+            try:
+                fake_dt = mock.MagicMock()
+                fake_dt.now.return_value = datetime.datetime(today_d.year, today_d.month, today_d.day, 19, 10)
+                with mock.patch.object(sd, "fetch_tencent_quotes", return_value={"sh000300": (4040.0, 1.0), "usINX": (6010.0, 0.2)}), \
+                     mock.patch.object(sd, "fetch_fund_lsjz", side_effect=lambda code, *a, **kw: [(yest_iso, 1.65), (today_iso, 1.67)] if code == "110020" else ([(yest_iso, 1.20), (today_iso, 1.21)] if code == "013579" else [("2026-12-10", 2.00), ("2026-12-11", 2.01)])), \
+                     mock.patch.object(sd, "fetch_bond_10y_latest", return_value=1.55), \
+                     mock.patch.object(sd, "datetime", fake_dt):
+                    res = sd._fast_refresh_in_process(auto=False)
+                    self.assertEqual(res, (True, "", False))
+                    out = json.loads(data_p.read_text(encoding="utf-8"))
+                    bond = next(a for a in out["assets"] if a["key"] == "bond")
+                    self.assertEqual(bond["nav_date"], today_iso)
+                    self.assertEqual(bond["est_value"], bond["value"])
+                    self.assertEqual(out["hero"]["daily_pnl_date"], today_iso)
+
+                    data_p.write_text(json.dumps(_make_data(True), ensure_ascii=False), encoding="utf-8")
+                    res2 = sd._fast_refresh_in_process(auto=False)
+                    self.assertIsNone(res2)
+            finally:
+                sd.DATA = old_data
+
+    def test_wake_api_and_instance_helper(self):
+        import tempfile
+        import threading
+        import app
+        import serve_dashboard as sd
+
+        woke = [0]
+        old_wake = sd.ON_WAKE
+        old_inst = app.INSTANCE_FILE
+        sd.ON_WAKE = lambda: woke.__setitem__(0, woke[0] + 1)
+        srv = sd.create_server(0)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                app.INSTANCE_FILE = Path(td) / "instance.json"
+                app._write_instance(port)
+                self.assertEqual(app._try_wake_existing(timeout=2.0), ("woke", port))
+                self.assertEqual(woke[0], 1)
+
+                srv.shutdown()
+                srv.server_close()
+                self.assertEqual(app._try_wake_existing(timeout=0.5), ("unresponsive", port))
+
+                app._clear_instance()
+                self.assertFalse(app.INSTANCE_FILE.exists())
+                self.assertEqual(app._try_wake_existing(timeout=0.5), ("missing", None))
+        finally:
+            sd.ON_WAKE = old_wake
+            app.INSTANCE_FILE = old_inst
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
+    def test_app_frameless_api_methods(self):
+        from unittest import mock
+        import app
+
+        api = app.Api(mock.MagicMock(), mock.MagicMock(), mock.MagicMock())
+        for fn in ("win_minimize", "win_toggle_max", "win_close", "win_drag", "win_resize_begin", "win_resize_move"):
+            self.assertTrue(callable(getattr(api, fn, None)))
+        win = mock.MagicMock()
+        win._custom_maximized = True
+        with mock.patch.object(app, "_get_window_hwnd", side_effect=AssertionError("must skip when maximized")):
+            app.write_geometry(win)
+
+    def test_irr_hardening_unsorted_single_and_long_horizon(self):
+        self.assertIsNone(md.irr([]))
+        self.assertIsNone(md.irr([(datetime.date(2025, 1, 1), -1000)]))
+        self.assertIsNone(md.irr([(datetime.date(2025, 1, 1), -1000), (datetime.date(2025, 1, 1), 1000)]))
+        # Unsorted cashflows produce same result as sorted
+        r_unsorted = md.irr([(datetime.date(2021, 1, 1), 1100), (datetime.date(2020, 1, 1), -1000)])
+        self.assertIsNotNone(r_unsorted)
+        self.assertAlmostEqual(r_unsorted, 0.1, places=2)
+        # Long horizon (30 years) should not overflow
+        r_long = md.irr([(datetime.date(2000, 1, 1), -1000), (datetime.date(2030, 1, 1), 5743)])
+        self.assertIsNotNone(r_long)
+        self.assertAlmostEqual(r_long, 0.06, places=2)
+
+    def test_safeio_rolling_backup_and_prune(self):
+        import tempfile
+        import safeio
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "sample.json"
+            bdir = Path(td) / "backups"
+            bdir.mkdir()
+            src.write_text('{"a": 1}', encoding="utf-8")
+            # Create 15 stale backups to verify pruning keeps 14
+            for i in range(1, 16):
+                (bdir / f"sample_202501{i:02d}.json").write_text("{}", encoding="utf-8")
+            safeio._backup_existing(src, backup_dir=bdir, keep=14)
+            files = sorted(bdir.glob("sample_*.json"))
+            self.assertEqual(len(files), 14)
+            self.assertEqual(files[-1].name, f"sample_{datetime.date.today().strftime('%Y%m%d')}.json")
+
+    def test_server_security_headers_and_local_guard(self):
+        import threading
+        import urllib.request
+        import urllib.error
+        import serve_dashboard as sd
+        srv = sd.create_server(0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ping",
+                headers={"Host": "evil.example.com"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_l4_disabled_by_default_keeps_base_target(self):
+        data = {"signal": {"exit_on": True, "l4_as_of": "2026-11-20"}}
+        market = {
+            "updated": "2026-12-20 21:00",
+            "l4": {"pe": 16.0, "pct": 95.0},
+            "l4_decision": {"as_of": "2026-12-20", "pe": 16.0, "pct": 95.0},
+            "cape_guard": {"warn": False, "cape_pct": 85.0},
+            "groups": [{"title": "A股", "rows": []}],
+        }
+        old_l4 = um.CFG.get("params", {}).get("enable_l4")
+        um.CFG.setdefault("params", {})["enable_l4"] = False
+        try:
+            base_r = int(um.CFG["targets"]["equity_ratio"] * 100 + 0.5)
+            um.update_signal(data, market, today=datetime.date(2026, 12, 20))
+            self.assertFalse(data["signal"]["exit_on"])
+            self.assertFalse(data["signal"]["l4_guard_blocked"])
+            self.assertEqual(data["signal"]["target_pct"], base_r)
+        finally:
+            if old_l4 is None:
+                um.CFG["params"].pop("enable_l4", None)
+            else:
+                um.CFG["params"]["enable_l4"] = old_l4
+
+    def test_render_escapes_script_tag_in_json(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0, "fi_base": 1000, "net_worth": 1000, "fi_target": 100000},
+                "assets": [{"name": "A</script><script>alert(1)</script>", "key": "equity_core", "category": "equity", "value": 1000}],
+                "signal": {"equity_pct": 100, "target_pct": 60},
+                "cashflow": {"income": 1000, "spend": 500, "save": 500},
+                "expenses": [],
+                "milestones": [],
+                "projection": {"start_age": 25, "balance": 1000, "annual_save": 500, "rate": 0.036, "end_age": 55},
+                "history": [],
+                "checklist": [],
+                "dca": {"day": 27, "items": []},
+                "market": {"groups": []},
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = sd.DATA
+            sd.DATA = p
+            try:
+                html = sd.render()
+                self.assertNotIn("A</script><script>alert(1)</script>", html)
+                self.assertIn(r"\u003c/script>", html)
+            finally:
+                sd.DATA = old_data
+
+    def test_api_quotes_endpoint_validates_and_proxies(self):
+        import json
+        import threading
+        import urllib.request
+        from unittest import mock
+        import serve_dashboard as sd
+
+        srv = sd.create_server(0)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(sd, "fetch_tencent_quotes", return_value={"sh000300": (4000.0, 0.5)}) as m:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/quotes?codes=sh000300,bad!code", timeout=3) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["quotes"]["sh000300"], {"close": 4000.0, "chg": 0.5})
+                m.assert_called_once_with(["sh000300"], timeout=6)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_calibrate_balances_supports_custom_cash_key_via_category(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0, "fi_base": 1000, "net_worth": 1500},
+                "assets": [
+                    {"name": "权益资产", "key": "equity_core", "category": "equity", "value": 1000.0, "est_value": 1000.0},
+                    {"name": "现金/应急金", "key": "cash_core", "category": "cash", "value": 500.0, "est_value": 500.0},
+                ],
+                "projection": {"balance": 1000},
+                "signal": {},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_data = sd.DATA
+            sd.DATA = p
+            try:
+                res = sd.calibrate({"mode": "balances", "cash": 2000, "debt": 0, "gjj": 0})
+                self.assertEqual(res["hero"]["net_worth"], 3000)
+                self.assertEqual(res["hero"]["fi_base"], 1000)
+            finally:
+                sd.DATA = old_data
+
+    def test_apply_dca_handles_ym_start_and_missing_fund_code(self):
+        data = {
+            "assets": [
+                {"name": "权益资产", "key": "equity_core", "category": "equity", "value": 1000},
+            ],
+            "dca": {
+                "day": 27,
+                "start": "2026-12",
+                "items": [{"key": "equity_core", "name": "权益资产", "amount": 500}],
+            },
+            "signal": {},
+        }
+        self.assertEqual(um.apply_dca(data, today=datetime.date(2026, 12, 28)), [])
+
+    def test_frozen_root_resolution_repo_vs_standalone(self):
+        import app
+        self.assertEqual(
+            app._resolve_frozen_root(r"C:\Proj\app\FinanceBoard\FinanceBoard.exe"),
+            Path(r"C:\Proj").resolve(),
+        )
+        self.assertEqual(
+            app._resolve_frozen_root(r"D:\Tools\Prisvest\Prisvest.exe"),
+            Path(r"D:\Tools\Prisvest").resolve(),
+        )
+
+    def test_run_refresh_uses_embedded_cli_when_frozen(self):
+        from unittest import mock
+        import serve_dashboard as sd
+
+        fake_proc = mock.MagicMock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(sd, "FROZEN", True), \
+             mock.patch.object(sd, "_fast_refresh_in_process", return_value=None), \
+             mock.patch.object(sd, "_can_run_embedded_update", return_value=True), \
+             mock.patch("serve_dashboard.subprocess.run", return_value=fake_proc) as m_run:
+            ok, err, skipped = sd.run_refresh(auto=False)
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        self.assertFalse(skipped)
+        called_args = m_run.call_args[0][0]
+        self.assertEqual(called_args, [sys.executable, "--update-market", "--force-nav"])
+        self.assertEqual(m_run.call_args[1]["env"]["FINANCE_ROOT"], str(sd.ROOT))
+
+    def test_resolve_with_example_frozen_meipass_fallback(self):
+        import tempfile
+        from unittest import mock
+        import safeio
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "dist"
+            meipass = Path(td) / "meipass"
+            (meipass / "models").mkdir(parents=True)
+            cfg_ex = meipass / "models" / "config.example.json"
+            cfg_ex.write_text('{"ok": true}', encoding="utf-8")
+            target = root / "models" / "config.json"
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch.object(sys, "_MEIPASS", str(meipass), create=True):
+                self.assertEqual(safeio.resolve_with_example(target), cfg_ex)
+
+    def test_save_radars_persists_config_and_fetches_only_enabled(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "config.json"
+            data_p = Path(td) / "data.json"
+            cfg_p.write_text(json.dumps({"overseas": {"radars": []}}, ensure_ascii=False), encoding="utf-8")
+            data_p.write_text(json.dumps({"hero": {}, "assets": [], "sp500_window": {"open": True}}, ensure_ascii=False), encoding="utf-8")
+            old_cfg, old_data = sd.CFG, sd.DATA
+            sd.CFG, sd.DATA = cfg_p, data_p
+            try:
+                fake_fn = lambda rid, **kw: {"id": rid, "name": rid, "open": False, "summary": f"{rid} ok"}
+                with mock.patch.object(sd, "fetch_qdii_radar", side_effect=fake_fn) as m:
+                    r1 = sd.save_radars({"radars": ["sp500", "nasdaq100", "invalid_id"], "min_daily": 500, "max_premium_pct": 1.5})
+                self.assertEqual(r1["radars"], ["sp500", "nasdaq100"])
+                self.assertEqual(m.call_count, 2)
+                cfg_out = json.loads(cfg_p.read_text(encoding="utf-8"))
+                data_out = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_out["overseas"]["radars"], ["sp500", "nasdaq100"])
+                self.assertEqual(cfg_out["overseas"]["otc_min_daily_limit"], 500.0)
+                self.assertEqual(cfg_out["overseas"]["etf_max_premium_pct"], 1.5)
+                self.assertNotIn("sp500_window", data_out)
+                self.assertEqual(len(data_out["qdii_radars"]), 2)
+
+                r2 = sd.save_radars({"radars": []})
+                self.assertEqual(r2["radars"], [])
+                data_out2 = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertNotIn("qdii_radars", data_out2)
+            finally:
+                sd.CFG, sd.DATA = old_cfg, old_data
+
+    def test_evaluate_qdii_radar_etf_only_preset(self):
+        import safeio
+        res = safeio.evaluate_qdii_radar(
+            "德国DAX", [], [{"code": "513030", "name": "华安德国ETF", "premium_pct": 2.1}],
+            min_daily=300, max_premium_pct=1.0, has_otc=False,
+        )
+        self.assertFalse(res["open"])
+        self.assertNotIn("场外全暂停", res["summary"])
+        self.assertIn("德国DAX", res["summary"])
+
+    def test_ensure_shares_uses_value_when_base_value_missing(self):
+        from unittest import mock
+        import update_market as um
+
+        data = {"assets": [
+            {"name": "沪深300联接（示例）", "key": "hs300", "fund_code": "000311", "value": 49280.0},
+            {"name": "现金", "key": "cash", "value": 20000.0},
+        ]}
+        with mock.patch.object(um, "nav_pair", return_value=(2.464, 2.45, "2026-12-18", "2026-12-17")), \
+             mock.patch.object(um, "nav_index_for", return_value=4000.0):
+            changed = um.ensure_shares(data)
+        self.assertEqual(len(changed), 1)
+        self.assertAlmostEqual(data["assets"][0]["shares"], 20000.0, places=4)
+        self.assertEqual(data["assets"][0]["nav"], 2.464)
+        self.assertNotIn("shares", data["assets"][1])
+
+    def test_setup_init_preserves_state_and_rejects_duplicates(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            data_p = Path(td) / "data.json"
+            cfg_p = Path(td) / "config.json"
+            data_p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0},
+                "assets": [
+                    {"name": "旧基金", "key": "f1", "category": "equity", "fund_code": "000311",
+                     "value": 35000.0, "cost": 33000.0, "shares": 10000.0, "pending": 500.0,
+                     "lots": [{"shares": 1000.0, "nav": 3.5, "date": "2026-12-10", "amount": 3500.0}],
+                     "fee_rate": 0.0015},
+                    {"name": "现金", "key": "cash", "category": "cash", "value": 10000.0},
+                ],
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                with self.assertRaises(ValueError):
+                    sd.setup_init({"assets": [
+                        {"key": "a1", "name": "重名", "category": "equity", "value": 100},
+                        {"key": "a2", "name": "重名", "category": "bond", "value": 100},
+                    ]})
+                with self.assertRaises(ValueError):
+                    sd.setup_init({"assets": [
+                        {"key": "a1", "name": "一", "category": "equity", "fund_code": "000311", "value": 100},
+                        {"key": "a2", "name": "二", "category": "bond", "fund_code": "000311", "value": 100},
+                    ]})
+
+                sd.setup_init({"assets": [
+                    {"key": "f1", "name": "改名基金", "category": "equity", "fund_code": "000311", "value": 35000.0},
+                    {"key": "f2", "name": "新基金", "category": "bond", "fund_code": "000084", "value": 12000.0, "cost": 10000.0},
+                    {"key": "cash", "name": "现金", "category": "cash", "value": 10000.0},
+                ]})
+                out = json.loads(data_p.read_text(encoding="utf-8"))
+                f1, f2 = out["assets"][0], out["assets"][1]
+                self.assertEqual(f1["cost"], 33000.0)
+                self.assertEqual(f1["shares"], 10000.0)
+                self.assertEqual(f1["pending"], 500.0)
+                self.assertEqual(f1["fee_rate"], 0.0015)
+                self.assertEqual(len(f1["lots"]), 1)
+                self.assertEqual(f2["cost"], 10000.0)
+                self.assertEqual(f2["hold_pnl"], 2000.0)
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_same_name_assets_isolated_by_key(self):
+        from unittest import mock
+        import update_market as um
+
+        data = {"assets": [
+            {"name": "宽基", "key": "a1", "fund_code": "000311", "shares": 100.0, "value": 100.0},
+            {"name": "宽基", "key": "a2", "fund_code": "270042", "shares": 50.0, "value": 100.0},
+        ]}
+        nav_map = {
+            "000311": (2.0, 1.9, "2026-12-18", "2026-12-17"),
+            "270042": (5.0, 4.9, "2026-12-18", "2026-12-17"),
+        }
+        with mock.patch.object(um, "nav_pair", side_effect=lambda code, force=False: nav_map[code]), \
+             mock.patch.object(um, "nav_index_for", return_value=None):
+            states = um.refresh_nav_states(data)
+            um.compute_values(data, states, {})
+        self.assertAlmostEqual(data["assets"][0]["value"], 200.0, places=2)
+        self.assertAlmostEqual(data["assets"][1]["value"], 250.0, places=2)
+
+    def test_sell_fifo_updates_lots_shares_and_amount(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0},
+                "assets": [{
+                    "name": "沪深300", "key": "hs300", "category": "equity", "fund_code": "000311",
+                    "shares": 100.0, "nav": 2.0, "value": 200.0, "cost": 205.0, "pending": 0.0,
+                    "lots": [
+                        {"shares": 60.0, "nav": 2.0, "date": "2026-12-17", "amount": 123.0},
+                        {"shares": 40.0, "nav": 2.0, "date": "2026-12-18", "amount": 82.0},
+                    ],
+                }],
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d = sd.DATA
+            sd.DATA = p
+            try:
+                sd.calibrate({"mode": "trade", "action": "sell", "fund_code": "000311", "amount": 100.0})
+                a = json.loads(p.read_text(encoding="utf-8"))["assets"][0]
+                self.assertAlmostEqual(a["shares"], 50.0, places=4)
+                self.assertEqual(len(a["lots"]), 2)
+                self.assertAlmostEqual(a["lots"][0]["shares"], 10.0, places=4)
+                self.assertAlmostEqual(a["lots"][0]["amount"], 20.5, places=2)
+                self.assertAlmostEqual(sum(l["shares"] for l in a["lots"]), 50.0, places=4)
+
+                sd.calibrate({"mode": "trade", "action": "sell", "fund_code": "000311", "amount": 100.0})
+                a2 = json.loads(p.read_text(encoding="utf-8"))["assets"][0]
+                self.assertEqual(a2["shares"], 0.0)
+                self.assertNotIn("lots", a2)
+            finally:
+                sd.DATA = old_d
+
+    def test_fast_refresh_rejects_empty_or_partial_quotes_and_nav_ready_empty(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+        import daily_update as du
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.json"
+            p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0},
+                "assets": [
+                    {"name": "沪深300", "key": "hs300", "fund_code": "000311", "index": "sh000300",
+                     "shares": 100.0, "nav": 2.0, "nav_date": "2026-12-18", "nav_index": 4000.0, "value": 200.0},
+                ],
+                "market": {"updated": "2026-12-18 15:00", "groups": [{"title": "A股", "rows": [{"name": "沪深300", "code": "sh000300", "close": 4000.0, "chg": 0.0}]}]},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_du_d = sd.DATA, du.DATA
+            sd.DATA, du.DATA = p, p
+            try:
+                with mock.patch("serve_dashboard.fetch_tencent_quotes", return_value={}), \
+                     mock.patch("serve_dashboard.fetch_fund_lsjz", return_value=[("2026-12-17", 1.98), ("2026-12-18", 2.0)]), \
+                     mock.patch("serve_dashboard.fetch_bond_10y_latest", return_value=1.5):
+                    self.assertIsNone(sd._fast_refresh_in_process())
+                self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["market"]["updated"], "2026-12-18 15:00")
+
+                p.write_text(json.dumps({"assets": [{"name": "现金", "key": "cash", "value": 1000}]}, ensure_ascii=False), encoding="utf-8")
+                self.assertTrue(du.nav_ready("2026-12-18"))
+            finally:
+                sd.DATA, du.DATA = old_d, old_du_d
+
+    def test_post_requires_csrf_token_and_exact_origin_port(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+        import serve_dashboard as sd
+
+        srv = HTTPServer(("127.0.0.1", 0), sd.Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}/api/checklist"
+            # 无 token -> 403
+            req = urllib.request.Request(url, data=b"{}", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+            # Origin: null -> 403
+            req2 = urllib.request.Request(url, data=b"{}", method="POST",
+                                          headers={"X-Prisvest-Token": sd.SESSION_TOKEN, "Origin": "null"})
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(req2, timeout=3)
+            self.assertEqual(ctx2.exception.code, 403)
+            # 跨端口 Origin -> 403
+            req3 = urllib.request.Request(url, data=b"{}", method="POST",
+                                          headers={"X-Prisvest-Token": sd.SESSION_TOKEN, "Origin": f"http://127.0.0.1:{port + 1}"})
+            with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                urllib.request.urlopen(req3, timeout=3)
+            self.assertEqual(ctx3.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_updater_version_url_check_and_stage(self):
+        import hashlib
+        import io
+        import json
+        import tempfile
+        import urllib.error
+        import zipfile
+        from unittest import mock
+        import updater
+
+        self.assertEqual(updater.parse_version("v1.2.3-beta"), (1, 2, 3))
+        self.assertTrue(updater.is_newer("v1.0.1", "1.0.0"))
+        self.assertTrue(updater.is_newer("v1.10.0", "1.2.0"))
+        self.assertFalse(updater.is_newer("v1.0.0", "1.0.0"))
+        self.assertFalse(updater.is_newer("v0.9.9", "1.0.0"))
+
+        self.assertTrue(updater._is_allowed_github_url("https://github.com/Janus-T0/Prisvest/releases/download/v1.0.1/Prisvest-win64.zip"))
+        self.assertTrue(updater._is_allowed_github_url("https://objects.githubusercontent.com/abc/xyz"))
+        self.assertFalse(updater._is_allowed_github_url("http://github.com/Janus-T0/Prisvest"))
+        self.assertFalse(updater._is_allowed_github_url("https://evil.example.com/Prisvest-win64.zip"))
+
+        class _FakeResp:
+            def __init__(self, body):
+                self._b = body
+            def read(self):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        rel_json = json.dumps({
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/Janus-T0/Prisvest/releases/tag/v1.1.0",
+            "body": "fix bugs",
+            "assets": [
+                {"name": updater.ASSET_NAME, "browser_download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v1.1.0/Prisvest-win64.zip"},
+                {"name": updater.SHA_ASSET_NAME, "browser_download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v1.1.0/Prisvest-win64.zip.sha256"},
+            ],
+        }).encode("utf-8")
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp(rel_json)):
+            info = updater.check_update(repo="Janus-T0/Prisvest", force=True)
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["has_update"])
+        self.assertEqual(info["latest"], "1.1.0")
+        self.assertTrue(info["download_url"].startswith("https://github.com/"))
+
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {}, io.BytesIO(b""))):
+            info404 = updater.check_update(repo="Janus-T0/Prisvest", force=True)
+        self.assertTrue(info404["ok"])
+        self.assertFalse(info404["has_update"])
+        self.assertEqual(info404["status"], "no_release")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            zp = td_p / "upd.zip"
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("Prisvest/Prisvest.exe", b"EXE")
+                z.writestr("Prisvest/data.json", b"{}")
+                z.writestr("Prisvest/记账/rules.json", b"{}")
+            good_sha = hashlib.sha256(zp.read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):
+                updater.stage_update_zip(zp, "0" * 64, td_p / "s_bad")
+            app_root = updater.stage_update_zip(zp, good_sha, td_p / "s_ok")
+            self.assertTrue((app_root / "Prisvest.exe").exists())
+            self.assertFalse((app_root / "data.json").exists())
+            self.assertFalse((app_root / "记账" / "rules.json").exists())
+
+            zp_slip = td_p / "slip.zip"
+            with zipfile.ZipFile(zp_slip, "w") as z:
+                z.writestr("../evil.txt", b"BAD")
+            slip_sha = hashlib.sha256(zp_slip.read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):
+                updater.stage_update_zip(zp_slip, slip_sha, td_p / "s_slip")
+
+
+if __name__ == "__main__":
+    unittest.main()
