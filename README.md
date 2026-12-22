@@ -15,8 +15,10 @@
 - **桌面看板（`pywebview` + Edge WebView2）**：无边框圆角窗口，支持任务栏最小化/还原与 DWM 动画。
 - **记账与对账（`记账/`）**：
   - 导入微信账单（XLSX/CSV）、支付宝账单（CSV/ZIP）、银行卡活期流水（主流银行 CSV/XLSX 及建行/招行等 PDF/ZIP）。
+  - **邮箱自动同步账单（`记账/mail_sync.py`）**：支持 QQ / 163 / 126 / Gmail 等多账号 IMAP 自动拉取账单附件，支持已绑定账号编辑，邮箱授权码与发件人加密账单密码均使用 Windows DPAPI 本机加密保存，下次拉取自动解密导入。
   - 自动去重、银行与平台流水交叉核对、退款冲减、差旅报销与代付回款对冲。
-  - 自定义关键词/人物/商家分类规则（`记账/rules.json`）。
+  - 自定义关键词/人物/商家分类规则（`记账/rules.json`），支持在记账页「分类规则」弹窗中直接增删改查商家覆盖规则并可选批量回溯历史账单。
+  - **本地数据一键备份与恢复**：支持导出脱敏备份 ZIP（自动排除邮箱授权码与账单密码）及一键恢复备份（覆盖前自动备份现有文件到 `backups/`，保留本机邮箱凭据）。
 - **投资估值与 FI 测算（`models/`）**：
   - 沪深300 PE 分位、中证红利股息率、L4 高估降半信号与 CAPE 护栏。
   - 组合回测脚本（`backtest*.py`）与 Bootstrap 退休存活率模拟。
@@ -45,23 +47,25 @@
    - `记账/rules.example.json` → `记账/rules.json`（配置自动分类与报销公司关键词 `reimb_merchants`）
 3. （可选）打包 exe：
    - 完整免 venv 版：`models\build_exe.bat --standalone`（输出到 `dist\Prisvest\Prisvest.exe`；推送 `v*` 标签也会由 GitHub Actions 自动打包发布到 Releases）。
-   - 轻量本地版：`models\build_exe.bat`（输出到 `app\FinanceBoard\FinanceBoard.exe`，依赖本机 venv 跨天刷新）。
+   - 轻量本地版：`models\build_exe.bat`（输出到 `app\Prisvest\Prisvest.exe`，依赖本机 venv 跨天刷新）。
    - 重新生成图标需额外安装 `Pillow`（`pip install pillow` 后运行 `python icon_gen.py`）。
 
 ## 目录结构
 
-- `models/`：桌面入口 `app.py`、本地服务 `serve_dashboard.py`、行情更新与回测脚本
-- `记账/`：账单解析器 `importers.py`、账本逻辑 `ledger.py` 与分类规则
+- `models/`：桌面入口 `app.py`、本地服务 `serve_dashboard.py`、路由模块（`routes_invest.py` / `routes_books.py` / `routes_mail.py`）、并发文件锁 `safeio.py`、自检脚本 `health_check.py`、行情更新与回测脚本
+- `记账/`：账单解析器 `importers.py`、账本核心 `ledger.py`（分类引擎 `ledger_classify.py`、统计分析 `ledger_analytics.py`）、邮箱同步 `mail_sync.py` 与分类规则
+- `static/`：公共与页面样式（`css/common.css`、`css/dash.css`、`css/books.css`）及前端脚本（`js/common.js`、`js/dash_*.js`、`js/books_*.js`）
 - `dashboard.template.html` / `books.template.html`：投资页与记账页模板
 - `icon_gen.py` / `icon.ico`：应用图标生成脚本与图标文件
 
 ## 测试
 
 ```powershell
-# 投资核心测试
-& "$env:LOCALAPPDATA\FinanceModel\venv\Scripts\python.exe" -m unittest discover -s models/tests
+# 一键静态不变量检查 + 全部单元测试（推荐）
+python models\health_check.py
 
-# 记账解析与汇总测试
+# 或分别运行单元测试
+& "$env:LOCALAPPDATA\FinanceModel\venv\Scripts\python.exe" -m unittest discover -s models/tests
 & "$env:LOCALAPPDATA\FinanceModel\venv\Scripts\python.exe" -m unittest discover -s 记账/tests
 ```
 

@@ -8,9 +8,12 @@ type 取值：expense / income / refund / investment / repayment / transfer / ne
 """
 import csv
 import hashlib
+import hmac
 import io
 import re
+import struct
 import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -38,6 +41,36 @@ def _detect_bank_name(text):
         if name in head:
             return f"{name}储蓄卡"
     return "银行卡"
+
+
+_SELF_WALLET_MERCHANTS = (
+    "支付宝小荷包", "余额宝", "余利宝", "蚂蚁星愿", "笔笔攒", "零钱通", "微信零钱通",
+    "京东小金库", "朝朝宝", "活期+", "腾讯理财通", "理财通",
+    "银证转账", "定期存款", "大额存单", "通知存款", "零存整取",
+)
+_SELF_WALLET_INCOME_HINTS = ("收益", "利息", "分红")
+
+
+def _is_self_wallet_transfer(merchant, desc="", raw_cat="", io_=""):
+    m = (merchant or "").strip()
+    d = (desc or "").strip()
+    c = (raw_cat or "").strip()
+    # 收益/利息发放仍算收入，不算划转
+    if io_ == "收入" and any(k in d or k in c for k in _SELF_WALLET_INCOME_HINTS):
+        return False
+    if any(k in m for k in _SELF_WALLET_MERCHANTS):
+        return True
+    if c == "账户存取":
+        return True
+    return False
+
+
+class PasswordRequiredError(ValueError):
+    """压缩包或 PDF 已加密，需要用户输入密码或密码错误。"""
+
+    def __init__(self, message, wrong_password=False):
+        super().__init__(message)
+        self.wrong_password = wrong_password
 
 
 def parse_amount(s):
@@ -95,12 +128,19 @@ def _wechat_from_rows(rows):
             continue
         io_ = get("收/支")
         ttype = get("交易类型")
+        merchant = get("交易对方")
+        desc = get("商品")
         if io_ == "/":
             typ = "neutral"
         elif io_ == "收入":
-            typ = "refund" if "退款" in ttype else "income"
+            if "退款" in ttype:
+                typ = "refund"
+            elif _is_self_wallet_transfer(merchant, desc, ttype, io_):
+                typ = "transfer"
+            else:
+                typ = "income"
         elif io_ == "支出":
-            typ = "expense"
+            typ = "transfer" if _is_self_wallet_transfer(merchant, desc, ttype, io_) else "expense"
         else:
             typ = "neutral"
         out.append({
@@ -109,8 +149,8 @@ def _wechat_from_rows(rows):
             "date": t.strftime("%Y-%m-%d"),
             "type": typ,
             "amount": abs(parse_amount(get("金额(元)"))),
-            "merchant": get("交易对方"),
-            "desc": get("商品"),
+            "merchant": merchant,
+            "desc": desc,
             "raw_cat": ttype,
             "pay": get("支付方式"),
             "status": get("当前状态"),
@@ -165,13 +205,22 @@ def _alipay_from_text(text):
         io_ = get("收/支")
         cat = get("交易分类")
         status = get("交易状态")
+        merchant = get("交易对方")
+        desc = get("商品说明")
         if io_ == "支出":
-            typ = "neutral" if status == "交易关闭" else "expense"
+            if status == "交易关闭":
+                typ = "neutral"
+            elif _is_self_wallet_transfer(merchant, desc, cat, io_):
+                typ = "transfer"
+            else:
+                typ = "expense"
         elif io_ == "收入":
             if status == "交易关闭":
                 typ = "neutral"
-            elif "退款" in cat or "退款" in get("商品说明") or "退款" in status:
+            elif "退款" in cat or "退款" in desc or "退款" in status:
                 typ = "refund"
+            elif _is_self_wallet_transfer(merchant, desc, cat, io_):
+                typ = "transfer"
             else:
                 typ = "income"
         else:  # 不计收支
@@ -190,8 +239,8 @@ def _alipay_from_text(text):
             "date": t.strftime("%Y-%m-%d"),
             "type": typ,
             "amount": abs(parse_amount(get("金额"))),
-            "merchant": get("交易对方"),
-            "desc": get("商品说明"),
+            "merchant": merchant,
+            "desc": desc,
             "raw_cat": cat,
             "pay": get("收/付款方式"),
             "status": status,
@@ -219,42 +268,285 @@ def _check_zip_limits(z):
     return infos
 
 
-def _read_zip_member(z, info, remaining):
+def _decode_zip_name(info):
+    if info.flag_bits & 0x800:
+        return info.filename
+    try:
+        return info.filename.encode("cp437").decode("gb18030")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return info.filename
+
+
+def _parse_aes_extra(extra):
+    pos = 0
+    n = len(extra or b"")
+    while pos + 4 <= n:
+        tag, size = struct.unpack_from("<HH", extra, pos)
+        pos += 4
+        if pos + size > n:
+            break
+        if tag == 0x9901 and size >= 7:
+            vendor_ver, _vendor_id, strength, actual_comp = struct.unpack_from("<H2sBH", extra, pos)
+            return vendor_ver, strength, actual_comp
+        pos += size
+    return None
+
+
+def _aes_ctr_xor_le(enc_key, data):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    cipher = Cipher(algorithms.AES(enc_key), modes.ECB()).encryptor()
+    out = bytearray()
+    n = len(data)
+    counter = 1
+    chunk_blocks = 4096
+    pos = 0
+    while pos < n:
+        end = min(pos + chunk_blocks * 16, n)
+        seg = data[pos:end]
+        blocks = (len(seg) + 15) // 16
+        ctr_buf = b"".join((counter + i).to_bytes(16, "little") for i in range(blocks))
+        counter += blocks
+        ks = cipher.update(ctr_buf)[:len(seg)]
+        x = (int.from_bytes(seg, "big") ^ int.from_bytes(ks, "big")).to_bytes(len(seg), "big")
+        out.extend(x)
+        pos = end
+    return bytes(out)
+
+
+def _read_aes_zip_member(zip_path, info, remaining, password):
+    if not password:
+        raise PasswordRequiredError("该压缩包已加密，请输入解压密码", wrong_password=False)
+    aes = _parse_aes_extra(info.extra)
+    if not aes:
+        raise ValueError("不支持的压缩包 AES 扩展格式")
+    _vendor_ver, strength, actual_comp = aes
+    key_len = {1: 16, 2: 24, 3: 32}.get(strength)
+    if not key_len:
+        raise ValueError(f"不支持的压缩包 AES 强度: {strength}")
+    salt_len = key_len // 2
+    if int(info.compress_size or 0) > MAX_ZIP_UNCOMPRESSED_BYTES + 1024:
+        raise ValueError("压缩包解压后总大小超过 50MB 上限")
+    with open(zip_path, "rb") as f:
+        f.seek(info.header_offset)
+        lh = f.read(30)
+        if len(lh) < 30 or struct.unpack_from("<I", lh, 0)[0] != 0x04034B50:
+            raise ValueError("压缩包文件头损坏")
+        fname_len, extra_len = struct.unpack_from("<HH", lh, 26)
+        f.seek(fname_len + extra_len, 1)
+        payload = f.read(info.compress_size)
+    min_len = salt_len + 2 + 10
+    if len(payload) < min_len:
+        raise ValueError("压缩包加密数据不完整")
+    salt = payload[:salt_len]
+    pw_verify = payload[salt_len:salt_len + 2]
+    ciphertext = payload[salt_len + 2:-10]
+    auth_code = payload[-10:]
+
+    pwd_candidates = [password.encode("utf-8")]
+    if not password.isascii():
+        try:
+            g = password.encode("gb18030")
+            if g not in pwd_candidates:
+                pwd_candidates.append(g)
+        except UnicodeEncodeError:
+            pass
+
+    enc_key = None
+    for pwd_bytes in pwd_candidates:
+        dk = hashlib.pbkdf2_hmac("sha1", pwd_bytes, salt, 1000, 2 * key_len + 2)
+        cand_enc = dk[:key_len]
+        cand_auth = dk[key_len:2 * key_len]
+        cand_verify = dk[2 * key_len:]
+        if not hmac.compare_digest(pw_verify, cand_verify):
+            continue
+        mac = hmac.new(cand_auth, ciphertext, hashlib.sha1).digest()[:10]
+        if hmac.compare_digest(mac, auth_code):
+            enc_key = cand_enc
+            break
+    if enc_key is None:
+        raise PasswordRequiredError("解压密码错误，请重新输入", wrong_password=True)
+
+    try:
+        plaintext = _aes_ctr_xor_le(enc_key, ciphertext)
+    except ImportError as e:
+        raise ValueError("缺少 AES 解密组件 cryptography，无法解压该加密账单") from e
+
+    if actual_comp == 0:
+        if len(plaintext) > remaining:
+            raise ValueError("压缩包解压后总大小超过 50MB 上限")
+        return plaintext, remaining - len(plaintext)
+    if actual_comp == 8:
+        dec = zlib.decompressobj(-15)
+        out = dec.decompress(plaintext, remaining + 1)
+        if len(out) > remaining or dec.unconsumed_tail:
+            raise ValueError("压缩包解压后总大小超过 50MB 上限")
+        tail = dec.flush()
+        if len(out) + len(tail) > remaining:
+            raise ValueError("压缩包解压后总大小超过 50MB 上限")
+        data = out + tail
+        return data, remaining - len(data)
+    raise ValueError(f"不支持的压缩包内压缩方式: {actual_comp}")
+
+
+def _read_zip_member(z, info, remaining, password=None, zip_path=None):
     if int(info.file_size or 0) > remaining:
         raise ValueError("压缩包解压后总大小超过 50MB 上限")
-    chunks = []
-    got = 0
-    with z.open(info, "r") as f:
-        while True:
-            buf = f.read(65536)
-            if not buf:
-                break
-            got += len(buf)
-            if got > remaining:
-                raise ValueError("压缩包解压后总大小超过 50MB 上限")
-            chunks.append(buf)
-    return b"".join(chunks), remaining - got
+    is_enc = bool(info.flag_bits & 0x1)
+    if is_enc and not password:
+        raise PasswordRequiredError("该压缩包已加密，请输入解压密码", wrong_password=False)
+    if info.compress_type == 99:
+        if not zip_path:
+            raise ValueError("缺少压缩包路径，无法解压 AES 加密文件")
+        return _read_aes_zip_member(zip_path, info, remaining, password)
+
+    pwd_candidates = [None]
+    if is_enc:
+        pwd_candidates = [password.encode("utf-8")]
+        if not password.isascii():
+            try:
+                g = password.encode("gb18030")
+                if g not in pwd_candidates:
+                    pwd_candidates.append(g)
+            except UnicodeEncodeError:
+                pass
+
+    last_err = None
+    for pwd in pwd_candidates:
+        chunks = []
+        got = 0
+        try:
+            with z.open(info, "r", pwd=pwd) as f:
+                while True:
+                    buf = f.read(65536)
+                    if not buf:
+                        break
+                    got += len(buf)
+                    if got > remaining:
+                        raise ValueError("压缩包解压后总大小超过 50MB 上限")
+                    chunks.append(buf)
+            return b"".join(chunks), remaining - got
+        except (RuntimeError, zlib.error, zipfile.BadZipFile) as e:
+            if not is_enc:
+                raise
+            last_err = e
+    raise PasswordRequiredError("解压密码错误，请重新输入", wrong_password=True) from last_err
 
 
-def parse_alipay_zip(path):
-    rows, _ = _parse_alipay_zip_meta(path)
+_WIN_BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_archive_name(name, fallback="bill"):
+    base = Path(str(name or "").replace("\\", "/")).name
+    base = _WIN_BAD_CHARS_RE.sub("_", base).strip().strip(".")
+    if not base:
+        return fallback
+    return base
+
+
+def _write_decrypted_pdf_bytes(reader):
+    try:
+        from pypdf import PdfWriter
+        writer = PdfWriter()
+        for page in reader.pages:
+            writer.add_page(page)
+        buf = io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _parse_zip_with_meta(path, password=None):
+    out = []
+    archive_files = []
+    skipped_invalid = 0
+    skipped_zip = 0
+    remaining = MAX_ZIP_UNCOMPRESSED_BYTES
+    detected = None
+    zip_stem = Path(path).name
+    with zipfile.ZipFile(path) as z:
+        infos = _check_zip_limits(z)
+        supported = []
+        for info in infos:
+            member_name = _decode_zip_name(info)
+            if member_name.startswith("__MACOSX/") or "/__MACOSX/" in member_name:
+                skipped_zip += 1
+                continue
+            low = member_name.lower()
+            if low.endswith((".csv", ".xlsx", ".pdf")):
+                supported.append((info, member_name))
+            else:
+                skipped_zip += 1
+        if not supported:
+            raise ValueError("压缩包里没有 CSV / XLSX / PDF 账单文件")
+        for info, member_name in supported:
+            raw, remaining = _read_zip_member(z, info, remaining, password=password, zip_path=path)
+            low = member_name.lower()
+            suffix_m = Path(member_name).suffix
+            safe_name = _safe_archive_name(member_name, fallback=f"bill{suffix_m}")
+            if low.endswith(".csv"):
+                text = decode_bytes(raw)
+                head = text[:4000]
+                if "交易分类" in head and "收/支" in head:
+                    out.extend(_alipay_from_text(text))
+                    detected = detected or PLATFORM_ALIPAY
+                elif "交易类型" in head and "收/支" in head:
+                    rows = list(csv.reader(io.StringIO(text)))
+                    out.extend(_wechat_from_rows(rows))
+                    detected = detected or PLATFORM_WECHAT
+                elif _is_bank_csv_head(head):
+                    rows = list(csv.reader(io.StringIO(text)))
+                    parsed_rows, sk = _bank_from_rows_with_meta(
+                        rows, bank_hint=_detect_bank_name(zip_stem + "\n" + member_name + "\n" + text[:800])
+                    )
+                    out.extend(parsed_rows)
+                    skipped_invalid += sk
+                    detected = detected or PLATFORM_BANK
+                else:
+                    raise ValueError(f"无法识别压缩包内的 CSV 格式：{member_name}")
+                archive_files.append((safe_name, raw))
+            elif low.endswith(".xlsx"):
+                import openpyxl
+                plat_x = _detect_xlsx_platform(raw)
+                wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+                try:
+                    ws = wb[wb.sheetnames[0]]
+                    rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                finally:
+                    wb.close()
+                if plat_x == PLATFORM_WECHAT:
+                    out.extend(_wechat_from_rows(rows))
+                    detected = detected or PLATFORM_WECHAT
+                else:
+                    parsed_rows, sk = _bank_from_rows_with_meta(
+                        rows, bank_hint=_detect_bank_name(zip_stem + "\n" + member_name)
+                    )
+                    out.extend(parsed_rows)
+                    skipped_invalid += sk
+                    detected = detected or PLATFORM_BANK
+                archive_files.append((safe_name, raw))
+            elif low.endswith(".pdf"):
+                pdf_rows, plain_bytes = _parse_bank_pdf_bytes(raw, password=password, return_plain=True)
+                out.extend(pdf_rows)
+                detected = detected or PLATFORM_BANK
+                archive_files.append((safe_name, plain_bytes if plain_bytes is not None else raw))
+    if not out:
+        raise ValueError("未解析到账单明细行")
+    return detected or PLATFORM_ALIPAY, out, {
+        "skipped_invalid": skipped_invalid,
+        "skipped_zip_entries": skipped_zip,
+        "archive_files": archive_files,
+    }
+
+
+def parse_alipay_zip(path, password=None):
+    _, rows, _ = _parse_zip_with_meta(path, password=password)
     return rows
 
 
-def _parse_alipay_zip_meta(path):
-    out = []
-    skipped_zip = 0
-    remaining = MAX_ZIP_UNCOMPRESSED_BYTES
-    with zipfile.ZipFile(path) as z:
-        infos = _check_zip_limits(z)
-        csv_infos = [i for i in infos if i.filename.lower().endswith(".csv")]
-        skipped_zip = len(infos) - len(csv_infos)
-        if not csv_infos:
-            raise ValueError("压缩包里没有 CSV")
-        for info in csv_infos:
-            raw, remaining = _read_zip_member(z, info, remaining)
-            out.extend(_alipay_from_text(decode_bytes(raw)))
-    return out, skipped_zip
+def _parse_alipay_zip_meta(path, password=None):
+    _, rows, meta = _parse_zip_with_meta(path, password=password)
+    return rows, meta["skipped_zip_entries"]
 
 
 # ---------------- 通用银行卡（PDF / CSV / XLSX） ----------------
@@ -291,6 +583,8 @@ def _classify_bank_txn(summary, amount, counterparty):
         return "expense" if amount < 0 else "refund"
     if s == "其他":
         return "neutral"
+    if any(k in cp for k in ("小荷包", "余额宝", "余利宝", "零钱通")) and not any(k in s for k in ("利息", "收益", "分红")):
+        return "transfer"
     # 通用银行摘要兜底
     if any(k in s for k in ("工资", "代发", "薪资", "奖金", "利息", "结息", "分红")) and amount > 0:
         return "income"
@@ -500,68 +794,39 @@ def parse_bank_xlsx(path):
     return _bank_from_rows(rows, bank_hint=_detect_bank_name(Path(path).name))
 
 
-def parse_bank_pdf(path):
+def _parse_bank_pdf_bytes(raw_bytes, password=None, return_plain=False):
     from pypdf import PdfReader
-    reader = PdfReader(str(path))
-    if reader.is_encrypted:
-        raise ValueError("银行账单 PDF 已加密，请先解密后再导入")
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    was_encrypted = bool(reader.is_encrypted)
+    if was_encrypted:
+        if not password:
+            raise PasswordRequiredError("银行账单 PDF 已加密，请输入打开密码", wrong_password=False)
+        try:
+            res = reader.decrypt(password)
+        except Exception as e:
+            raise ValueError(f"无法解密 PDF（可能缺少解密依赖）: {e}") from e
+        if not res:
+            raise PasswordRequiredError("PDF 密码错误，请重新输入", wrong_password=True)
     text = "\n".join((p.extract_text() or "") for p in reader.pages)
-    return _bank_from_text(text)
-
-
-def parse_bank_zip(path):
-    rows, _ = _parse_bank_zip_meta(path)
+    rows = _bank_from_text(text)
+    if return_plain:
+        plain = _write_decrypted_pdf_bytes(reader) if was_encrypted else raw_bytes
+        return rows, plain
     return rows
 
 
-def _parse_bank_zip_meta(path):
-    from pypdf import PdfReader
-    out = []
-    skipped_invalid = 0
-    skipped_zip = 0
-    remaining = MAX_ZIP_UNCOMPRESSED_BYTES
-    try:
-        with zipfile.ZipFile(path) as z:
-            infos = _check_zip_limits(z)
-            supported = [i for i in infos if i.filename.lower().endswith((".pdf", ".csv", ".xlsx"))]
-            skipped_zip = len(infos) - len(supported)
-            if not supported:
-                raise ValueError("压缩包里没有 PDF / CSV / XLSX")
-            for info in supported:
-                raw, remaining = _read_zip_member(z, info, remaining)
-                low = info.filename.lower()
-                if low.endswith(".pdf"):
-                    reader = PdfReader(io.BytesIO(raw))
-                    if reader.is_encrypted:
-                        raise ValueError("银行账单 PDF 已加密，请先解密后再导入")
-                    text = "\n".join((p.extract_text() or "") for p in reader.pages)
-                    out.extend(_bank_from_text(text))
-                elif low.endswith(".csv"):
-                    text = decode_bytes(raw)
-                    rows = list(csv.reader(io.StringIO(text)))
-                    parsed_rows, sk = _bank_from_rows_with_meta(
-                        rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + info.filename + "\n" + text[:800])
-                    )
-                    out.extend(parsed_rows)
-                    skipped_invalid += sk
-                elif low.endswith(".xlsx"):
-                    import openpyxl
-                    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-                    try:
-                        ws = wb[wb.sheetnames[0]]
-                        rows = [list(r) for r in ws.iter_rows(values_only=True)]
-                    finally:
-                        wb.close()
-                    parsed_rows, sk = _bank_from_rows_with_meta(
-                        rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + info.filename)
-                    )
-                    out.extend(parsed_rows)
-                    skipped_invalid += sk
-            if not out:
-                raise ValueError("未解析到银行流水明细行")
-            return out, {"skipped_invalid": skipped_invalid, "skipped_zip_entries": skipped_zip}
-    except RuntimeError as e:
-        raise ValueError(f"银行账单压缩包已加密，请先解压后再导入: {e}") from e
+def parse_bank_pdf(path, password=None):
+    return _parse_bank_pdf_bytes(Path(path).read_bytes(), password=password)
+
+
+def parse_bank_zip(path, password=None):
+    _, rows, _ = _parse_zip_with_meta(path, password=password)
+    return rows
+
+
+def _parse_bank_zip_meta(path, password=None):
+    _, rows, meta = _parse_zip_with_meta(path, password=password)
+    return rows, meta
 
 
 # ---------------- 入口 ----------------
@@ -643,47 +908,48 @@ def detect_platform(path):
     return None
 
 
-def parse_file_with_meta(path):
-    platform = detect_platform(path)
-    meta = {"skipped_invalid": 0, "skipped_zip_entries": 0}
+def parse_file_with_meta(path, password=None):
     suffix = Path(path).suffix.lower()
-    if platform == PLATFORM_WECHAT:
-        rows = parse_wechat_xlsx(path) if suffix == ".xlsx" else parse_wechat_csv(path)
-    elif platform == PLATFORM_ALIPAY:
-        if suffix == ".zip":
-            rows, meta["skipped_zip_entries"] = _parse_alipay_zip_meta(path)
-        else:
-            rows = parse_alipay_csv(path)
-    elif platform == PLATFORM_BANK:
-        if suffix == ".zip":
-            rows, zm = _parse_bank_zip_meta(path)
-            meta.update(zm)
-        elif suffix == ".csv":
-            text = decode_bytes(Path(path).read_bytes())
-            raw_rows = list(csv.reader(io.StringIO(text)))
-            rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
-                raw_rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + text[:800])
-            )
-        elif suffix == ".xlsx":
-            import openpyxl
-            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-            try:
-                ws = wb[wb.sheetnames[0]]
-                raw_rows = [list(r) for r in ws.iter_rows(values_only=True)]
-            finally:
-                wb.close()
-            rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
-                raw_rows, bank_hint=_detect_bank_name(Path(path).name)
-            )
-        else:
-            rows = parse_bank_pdf(path)
+    meta = {"skipped_invalid": 0, "skipped_zip_entries": 0}
+    if suffix == ".zip":
+        platform, rows, zm = _parse_zip_with_meta(path, password=password)
+        meta.update(zm)
     else:
-        raise ValueError("无法识别的账单格式：" + Path(path).name)
+        platform = detect_platform(path)
+        if platform == PLATFORM_WECHAT:
+            rows = parse_wechat_xlsx(path) if suffix == ".xlsx" else parse_wechat_csv(path)
+        elif platform == PLATFORM_ALIPAY:
+            rows = parse_alipay_csv(path)
+        elif platform == PLATFORM_BANK:
+            if suffix == ".csv":
+                text = decode_bytes(Path(path).read_bytes())
+                raw_rows = list(csv.reader(io.StringIO(text)))
+                rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
+                    raw_rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + text[:800])
+                )
+            elif suffix == ".xlsx":
+                import openpyxl
+                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+                try:
+                    ws = wb[wb.sheetnames[0]]
+                    raw_rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                finally:
+                    wb.close()
+                rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
+                    raw_rows, bank_hint=_detect_bank_name(Path(path).name)
+                )
+            else:
+                raw_pdf = Path(path).read_bytes()
+                rows, plain_pdf = _parse_bank_pdf_bytes(raw_pdf, password=password, return_plain=True)
+                if plain_pdf is not None and plain_pdf is not raw_pdf:
+                    meta["archive_files"] = [(_safe_archive_name(Path(path).name, fallback="bill.pdf"), plain_pdf)]
+        else:
+            raise ValueError("无法识别的账单格式：" + Path(path).name)
     for r in rows:
         r["source_file"] = Path(path).name
     return platform, rows, meta
 
 
-def parse_file(path):
-    platform, rows, _ = parse_file_with_meta(path)
+def parse_file(path, password=None):
+    platform, rows, _ = parse_file_with_meta(path, password=password)
     return platform, rows

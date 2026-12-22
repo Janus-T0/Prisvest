@@ -4,6 +4,12 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 base = fso.GetParentFolderName(WScript.ScriptFullName)
 
+exe = fso.GetParentFolderName(base) & "\app\Prisvest\Prisvest.exe"
+If fso.FileExists(exe) Then
+  sh.Run """" & exe & """", 0, False
+  WScript.Quit
+End If
+
 exe = fso.GetParentFolderName(base) & "\app\FinanceBoard\FinanceBoard.exe"
 If fso.FileExists(exe) Then
   sh.Run """" & exe & """", 0, False

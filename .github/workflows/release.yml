@@ -42,6 +42,7 @@ jobs:
             --manifest "%CD%\models\FinanceBoard.manifest" ^
             --add-data "%CD%\dashboard.template.html;." ^
             --add-data "%CD%\books.template.html;." ^
+            --add-data "%CD%\static;static" ^
             --add-data "%CD%\icon.ico;." ^
             --add-data "%CD%\data.example.json;." ^
             --add-data "%CD%\models\config.example.json;models" ^
@@ -51,7 +52,10 @@ jobs:
             --collect-data akshare ^
             --hidden-import webview.platforms.edgechromium ^
             --hidden-import update_market --hidden-import market_data --hidden-import safeio --hidden-import updater ^
+            --hidden-import routes_invest --hidden-import routes_books --hidden-import routes_mail ^
             --hidden-import openpyxl --hidden-import pypdf --hidden-import et_xmlfile ^
+            --hidden-import cryptography --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import mail_sync ^
+            --hidden-import ledger_classify --hidden-import ledger_analytics ^
             "%CD%\models\app.py"
 
       - name: Copy example configs and docs

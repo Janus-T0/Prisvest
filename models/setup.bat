@@ -39,11 +39,16 @@ if errorlevel 1 (
 )
 
 echo [3/4] Creating desktop shortcut...
-for %%i in ("%~dp0..\app\FinanceBoard\FinanceBoard.exe") do set "APPEXE=%%~fi"
+for %%i in ("%~dp0..\app\Prisvest\Prisvest.exe") do set "APPEXE=%%~fi"
+if not exist "%APPEXE%" for %%i in ("%~dp0..\app\FinanceBoard\FinanceBoard.exe") do set "APPEXE=%%~fi"
 if exist "%APPEXE%" (
-    powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Prisvest.lnk'; $s=$ws.CreateShortcut($p); $s.TargetPath='%APPEXE%'; $s.WorkingDirectory='%~dp0..\app\FinanceBoard'; $s.IconLocation='%APPEXE%,0'; $s.Save(); Write-Host ('OK (exe): '+$p)"
+    for %%d in ("%APPEXE%") do set "APPDIR=%%~dpd"
+    powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Prisvest.lnk'; $s=$ws.CreateShortcut($p); $s.TargetPath=$env:APPEXE; $s.WorkingDirectory=$env:APPDIR; $s.IconLocation=($env:APPEXE+',0'); $s.Save(); Write-Host ('OK (exe): '+$p)"
 ) else (
-    powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Prisvest.lnk'; $s=$ws.CreateShortcut($p); $s.TargetPath='wscript.exe'; $s.Arguments='\"%~dp0launch_app.vbs\"'; $s.WorkingDirectory='%~dp0'; $s.IconLocation='%~dp0..\icon.ico'; $s.Save(); Write-Host ('OK (script): '+$p)"
+    set "VBS=%~dp0launch_app.vbs"
+    set "ICO=%~dp0..\icon.ico"
+    set "SDIR=%~dp0"
+    powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Prisvest.lnk'; $s=$ws.CreateShortcut($p); $s.TargetPath='wscript.exe'; $s.Arguments='\"'+$env:VBS+'\"'; $s.WorkingDirectory=$env:SDIR; $s.IconLocation=$env:ICO; $s.Save(); Write-Host ('OK (script): '+$p)"
 )
 
 echo [4/4] Setup done.

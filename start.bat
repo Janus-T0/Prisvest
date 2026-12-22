@@ -7,6 +7,11 @@ if exist "%~dp0Prisvest.exe" (
     exit /b 0
 )
 
+if exist "%~dp0app\Prisvest\Prisvest.exe" (
+    start "" "%~dp0app\Prisvest\Prisvest.exe"
+    exit /b 0
+)
+
 if exist "%~dp0app\FinanceBoard\FinanceBoard.exe" (
     start "" "%~dp0app\FinanceBoard\FinanceBoard.exe"
     exit /b 0

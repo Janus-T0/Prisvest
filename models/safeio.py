@@ -1,14 +1,109 @@
 # -*- coding: utf-8 -*-
-"""原子写 JSON：同目录临时文件 + fsync + os.replace，避免写到一半或并发覆盖。"""
+"""原子写 JSON：同目录临时文件 + fsync + os.replace + 线程/跨进程文件锁，避免写到一半或并发覆盖。"""
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS = {}
+_LOCK_DEPTH = threading.local()
+
+
+def _lock_file_path(path):
+    try:
+        resolved = str(Path(path).resolve())
+    except OSError:
+        resolved = os.path.abspath(str(path))
+    key = resolved.lower() if os.name == "nt" else resolved
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+    lock_dir = Path(tempfile.gettempdir()) / "prisvest_locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return str(lock_dir / f"{digest}.lock")
+
+
+def _get_thread_lock(lock_key):
+    with _PATH_LOCKS_GUARD:
+        lk = _PATH_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.RLock()
+            _PATH_LOCKS[lock_key] = lk
+        return lk
+
+
+@contextmanager
+def file_lock(path, timeout=15.0):
+    """线程可重入 + 跨进程文件锁（锁文件置于系统临时目录，不污染 OneDrive）。"""
+    lock_path = _lock_file_path(path)
+    tlock = _get_thread_lock(lock_path)
+    depths = getattr(_LOCK_DEPTH, "counts", None)
+    if depths is None:
+        depths = {}
+        _LOCK_DEPTH.counts = depths
+
+    with tlock:
+        depth = depths.get(lock_path, 0)
+        if depth > 0:
+            depths[lock_path] = depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_path] -= 1
+            return
+
+        fh = None
+        locked = False
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        try:
+            fh = open(lock_path, "a+b")
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            while True:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待文件锁超时: {path}")
+                    time.sleep(0.02)
+            depths[lock_path] = 1
+            yield
+        finally:
+            if locked:
+                depths.pop(lock_path, None)
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
 
 def _backup_dir():
@@ -49,28 +144,41 @@ def _backup_existing(path, backup_dir=None, keep=14):
         pass
 
 
+def _replace_with_retry(src, dst, retries=5, delay=0.05):
+    """兼容 OneDrive/杀毒软件瞬时占用，对 os.replace 的 PermissionError 做短间隔重试。"""
+    for i in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == retries - 1:
+                raise
+            time.sleep(delay * (i + 1))
+
+
 def atomic_write_json(path, data, *, indent=2, ensure_ascii=False):
-    """先写同目录唯一临时文件，再原子替换目标文件。"""
+    """持文件锁先写同目录唯一临时文件，再原子替换目标文件。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=ensure_ascii, indent=indent)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        _backup_existing(path)
-        os.replace(tmp_name, path)
-        tmp_name = None
-    finally:
-        if tmp_name:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+    with file_lock(path):
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, ensure_ascii=ensure_ascii, indent=indent)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            _backup_existing(path)
+            _replace_with_retry(tmp_name, path)
+            tmp_name = None
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
 
 def asset_category(a):

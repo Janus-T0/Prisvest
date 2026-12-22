@@ -500,6 +500,7 @@ class Api:
         self._is_max = False
         self._pre_max_rect = None
         self._resize_state = None
+        self._allowed_import_paths = set()
 
     def _win_form(self):
         win = self._webview.windows[0] if self._webview.windows else None
@@ -643,9 +644,38 @@ class Api:
         )
         if not paths:
             return {"ok": False, "canceled": True}
+        plist = list(paths)
+        for p in plist:
+            try:
+                self._allowed_import_paths.add(str(Path(p).resolve()))
+            except OSError:
+                self._allowed_import_paths.add(str(p))
         try:
-            rep = self._ledger.import_files(list(paths))
-            if rep.get("ok"):
+            rep = self._ledger.import_files(plist)
+            if rep.get("ok") and rep.get("added"):
+                self._srv.sync_cashflow_actual()
+            return rep
+        except Exception as e:
+            log("import failed:\n" + traceback.format_exc())
+            return {"ok": False, "err": str(e)[:300]}
+
+    def import_paths(self, paths, passwords=None):
+        if not isinstance(paths, list) or not paths:
+            return {"ok": False, "err": "未指定导入文件"}
+        if passwords is not None and not isinstance(passwords, dict):
+            return {"ok": False, "err": "密码参数格式无效"}
+        valid_paths = []
+        for p in paths:
+            try:
+                rp = str(Path(p).resolve())
+            except OSError:
+                return {"ok": False, "err": "文件路径无效"}
+            if rp not in self._allowed_import_paths and str(p) not in self._allowed_import_paths:
+                return {"ok": False, "err": "文件路径未授权"}
+            valid_paths.append(str(p))
+        try:
+            rep = self._ledger.import_files(valid_paths, passwords=passwords or {})
+            if rep.get("ok") and rep.get("added"):
                 self._srv.sync_cashflow_actual()
             return rep
         except Exception as e:
@@ -890,7 +920,10 @@ def main():
         pass
     if _MUTEX and os.name == "nt":
         try:
-            ctypes.windll.kernel32.CloseHandle(_MUTEX)
+            k32 = ctypes.windll.kernel32
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            k32.CloseHandle(ctypes.c_void_p(_MUTEX))
         except Exception:
             pass
     os._exit(0)
@@ -899,8 +932,10 @@ def main():
 def _check_bundle():
     """打包冒烟自检：验证桌面端与行情刷新所需依赖均可导入。"""
     mods = (
-        "webview", "serve_dashboard", "ledger", "importers",
-        "openpyxl", "pypdf", "update_market", "market_data", "pandas", "akshare",
+        "webview", "serve_dashboard", "routes_invest", "routes_books", "routes_mail",
+        "ledger", "ledger_classify", "ledger_analytics", "importers", "mail_sync",
+        "openpyxl", "pypdf", "cryptography.hazmat.primitives.ciphers",
+        "update_market", "market_data", "pandas", "akshare",
     )
     missing = []
     for name in mods:

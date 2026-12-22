@@ -783,6 +783,758 @@ class LedgerCoreTest(unittest.TestCase):
                 ledger._MONTH_CACHE.clear()
                 ledger._RULES_CACHE = {"key": None, "value": None}
 
+    def test_xiaohebao_classified_as_internal_transfer_and_overrideable(self):
+        import csv
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE = d
+            ledger.DATA = d / "data"
+            ledger.RULES_PATH = d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                p = d / "ali.csv"
+                with open(p, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-01 10:00:00", "其他", "支付宝小荷包(?攒亿点点)", "攒钱", "支出", "10150.00", "余额宝", "交易成功", "A1", ""])
+                    w.writerow(["2026-12-02 10:00:00", "其他", "支付宝小荷包(房租与水电)", "转入", "支出", "1550.00", "招商银行储蓄卡(0000)", "交易成功", "A2", ""])
+                    w.writerow(["2026-12-03 10:00:00", "餐饮美食", "星巴克", "咖啡", "支出", "35.00", "支付宝小荷包(日常)", "交易成功", "A3", ""])
+                ledger.import_files([str(p)])
+                s = ledger.summary("2026-12")
+                self.assertAlmostEqual(s["totals"]["expense"], 35.0, places=2)
+                txns = {t["merchant"]: t for t in ledger.load_month("2026-12")["transactions"]}
+                self.assertEqual(txns["支付宝小荷包(?攒亿点点)"]["type"], "transfer")
+                self.assertEqual(txns["支付宝小荷包(?攒亿点点)"]["cat"], "内部划转")
+                self.assertEqual(txns["支付宝小荷包(房租与水电)"]["type"], "transfer")
+                top_names = [x["name"] for x in s["top_merchants"]]
+                self.assertNotIn("支付宝小荷包(?攒亿点点)", top_names)
+                self.assertNotIn("支付宝小荷包(房租与水电)", top_names)
+                # 显式 override 仍可覆盖回指定支出分类
+                rules["merchant_overrides"]["支付宝小荷包(房租与水电)"] = "住房"
+                ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                p2 = d / "ali2.csv"
+                with open(p2, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-04 10:00:00", "其他", "支付宝小荷包(房租与水电)", "转入", "支出", "1550.00", "余额", "交易成功", "A4", ""])
+                ledger.import_files([str(p2)])
+                t4 = next(t for t in ledger.load_month("2026-12")["transactions"] if t["id"].endswith("A4"))
+                self.assertEqual(t4["type"], "expense")
+                self.assertEqual(t4["cat"], "住房")
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_import_files_mixed_encrypted_and_plain(self):
+        import csv
+        import io
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE = d
+            ledger.DATA = d / "data"
+            ledger.RULES_PATH = d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                plain = d / "plain.csv"
+                with open(plain, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-01 12:00:00", "餐饮美食", "食堂", "午餐", "支出", "20.00", "余额", "交易成功", "P1", ""])
+
+                from pypdf import PdfWriter
+                from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+                w_pdf = PdfWriter()
+                page = w_pdf.add_blank_page(width=612, height=792)
+                font = DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                })
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): w_pdf._add_object(font)})
+                })
+                st = DecodedStreamObject()
+                st.set_data(b"BT /F1 12 Tf 72 720 Td (2026-12-02 CNY -55.00 1000.00 PAY CAFE) Tj ET")
+                page[NameObject("/Contents")] = w_pdf._add_object(st)
+                w_pdf.encrypt("778899")
+                enc_pdf = d / "enc.pdf"
+                with open(enc_pdf, "wb") as f:
+                    w_pdf.write(f)
+
+                rep1 = ledger.import_files([str(plain), str(enc_pdf)])
+                self.assertEqual(rep1["added"], 1)
+                self.assertEqual(rep1["touched_months"], ["2026-12"])
+                self.assertEqual(len(rep1["need_password_files"]), 1)
+                self.assertFalse(rep1["need_password_files"][0]["wrong_password"])
+
+                rep2 = ledger.import_files([str(enc_pdf)], passwords={str(enc_pdf): "000000"})
+                self.assertEqual(rep2["added"], 0)
+                self.assertEqual(rep2["touched_months"], [])
+                self.assertTrue(rep2["need_password_files"][0]["wrong_password"])
+
+                rep3 = ledger.import_files([str(enc_pdf)], passwords={str(enc_pdf): "778899"})
+                self.assertEqual(rep3["added"], 1)
+                self.assertEqual(rep3["touched_months"], ["2026-12"])
+                self.assertEqual(rep3["need_password_files"], [])
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_override_to_transfer_inv_repay_and_custom_self_wallet(self):
+        import csv
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE = d
+            ledger.DATA = d / "data"
+            ledger.RULES_PATH = d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            rules["merchant_overrides"]["某小众存钱罐"] = "内部划转"
+            rules["merchant_overrides"]["某定投平台"] = "投资"
+            rules["merchant_overrides"]["某借贷还款"] = "还款"
+            rules["self_wallet_keywords"] = ["微众活期"]
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                p = d / "ali_ov.csv"
+                with open(p, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-01 10:00:00", "其他", "某小众存钱罐", "转入", "支出", "500.00", "余额", "交易成功", "O1", ""])
+                    w.writerow(["2026-12-02 10:00:00", "其他", "某定投平台", "定投", "支出", "1000.00", "余额", "交易成功", "O2", ""])
+                    w.writerow(["2026-12-03 10:00:00", "其他", "某借贷还款", "还款", "支出", "300.00", "余额", "交易成功", "O3", ""])
+                    w.writerow(["2026-12-04 10:00:00", "其他", "微众活期账户", "转入", "支出", "2000.00", "余额", "交易成功", "O4", ""])
+                    w.writerow(["2026-12-05 10:00:00", "收入", "微众活期账户", "昨日收益", "收入", "2.50", "余额", "交易成功", "O5", ""])
+                    w.writerow(["2026-12-06 10:00:00", "餐饮美食", "食堂", "午饭", "支出", "25.00", "余额", "交易成功", "O6", ""])
+                ledger.import_files([str(p)])
+                txns = {t["id"].split(":")[-1]: t for t in ledger.load_month("2026-12")["transactions"]}
+                self.assertEqual(txns["O1"]["type"], "transfer")
+                self.assertEqual(txns["O1"]["cat"], "内部划转")
+                self.assertEqual(txns["O2"]["type"], "investment")
+                self.assertEqual(txns["O3"]["type"], "repayment")
+                self.assertEqual(txns["O4"]["type"], "transfer")
+                self.assertEqual(txns["O4"]["cat"], "内部划转")
+                self.assertEqual(txns["O5"]["type"], "income")
+                s = ledger.summary("2026-12")
+                self.assertAlmostEqual(s["totals"]["expense"], 25.0, places=2)
+                self.assertAlmostEqual(s["totals"]["income"], 2.5, places=2)
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_archive_originals_single_and_cross_month(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_base = ledger.BASE
+            ledger.BASE = d
+            try:
+                f_single = d / "single.csv"
+                f_cross = d / "cross.csv"
+                f_single.write_text("a", encoding="utf-8")
+                f_cross.write_text("b", encoding="utf-8")
+                parsed = [
+                    ("支付宝", [{"date": "2026-11-05"}, {"date": "2026-11-28"}]),
+                    ("支付宝", [{"date": "2026-11-21"}, {"date": "2026-12-01"}, {"date": "2026-12-21"}]),
+                ]
+                archived, folders = ledger._archive_originals([str(f_single), str(f_cross)], parsed)
+                self.assertEqual(sorted(archived), ["cross.csv", "single.csv"])
+                self.assertEqual(folders, ["2026-11", "2026-11-21_2026-12-21"])
+                self.assertTrue((d / "原始账单" / "2026-11" / "single.csv").exists())
+                self.assertTrue((d / "原始账单" / "2026-11-21_2026-12-21" / "cross.csv").exists())
+            finally:
+                ledger.BASE = old_base
+
+    def test_archive_decrypted_zip_and_pdf_without_password_file(self):
+        import csv
+        import hashlib
+        import hmac
+        import io
+        import os
+        import struct
+        import zlib
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        def build_aes_zip(zip_path, member_name, data, password):
+            co = zlib.compressobj(6, zlib.DEFLATED, -15)
+            comp = co.compress(data) + co.flush()
+            salt = os.urandom(16)
+            dk = hashlib.pbkdf2_hmac("sha1", password.encode("utf-8"), salt, 1000, 66)
+            enc_key, auth_key, pw_verify = dk[:32], dk[32:64], dk[64:]
+            cipher = Cipher(algorithms.AES(enc_key), modes.ECB()).encryptor()
+            blocks = (len(comp) + 15) // 16
+            ctr_buf = b"".join((1 + i).to_bytes(16, "little") for i in range(blocks))
+            ks = cipher.update(ctr_buf)[:len(comp)]
+            ct = (int.from_bytes(comp, "big") ^ int.from_bytes(ks, "big")).to_bytes(len(comp), "big")
+            mac = hmac.new(auth_key, ct, hashlib.sha1).digest()[:10]
+            payload = salt + pw_verify + ct + mac
+            extra = struct.pack("<HHH2sBH", 0x9901, 7, 2, b"AE", 3, 8)
+            fname = member_name.encode("utf-8")
+            lh = struct.pack("<IHHHHHIIIHH", 0x04034B50, 51, 0x0801, 99, 0, 0,
+                             0, len(payload), len(data), len(fname), len(extra))
+            ch = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 51, 51, 0x0801, 99, 0, 0,
+                             0, len(payload), len(data), len(fname), len(extra), 0, 0, 0, 0, 0)
+            eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1,
+                               len(ch) + len(fname) + len(extra),
+                               len(lh) + len(fname) + len(extra) + len(payload), 0)
+            Path(zip_path).write_bytes(lh + fname + extra + payload + ch + fname + extra + eocd)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE = d
+            ledger.DATA = d / "data"
+            ledger.RULES_PATH = d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                buf = io.StringIO()
+                csv.writer(buf).writerows([
+                    ["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"],
+                    ["2026-12-05 12:00:00", "餐饮美食", "某餐馆", "午餐", "支出", "30.00", "余额", "交易成功", "Z1", ""],
+                ])
+                zp = d / "ali_enc.zip"
+                build_aes_zip(zp, "sub/../../ali_plain.csv", buf.getvalue().encode("utf-8-sig"), "112233")
+
+                w_pdf = PdfWriter()
+                page = w_pdf.add_blank_page(width=612, height=792)
+                font = DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                })
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): w_pdf._add_object(font)})
+                })
+                st = DecodedStreamObject()
+                st.set_data(b"BT /F1 12 Tf 72 720 Td (2026-12-06 CNY -88.00 1000.00 PAY CAFE) Tj ET")
+                page[NameObject("/Contents")] = w_pdf._add_object(st)
+                w_pdf.encrypt("445566")
+                enc_pdf = d / "bank_enc.pdf"
+                with open(enc_pdf, "wb") as f:
+                    w_pdf.write(f)
+
+                rep = ledger.import_files([str(zp), str(enc_pdf)], passwords={str(zp): "112233", str(enc_pdf): "445566"})
+                self.assertEqual(rep["added"], 2)
+                arch_dir = d / "原始账单" / "2026-12"
+                files = sorted(p.name for p in arch_dir.iterdir())
+                self.assertEqual(files, ["ali_plain.csv", "bank_enc.pdf"])
+                self.assertFalse((d / "原始账单" / "ali_plain.csv").exists())
+                self.assertFalse(PdfReader(str(arch_dir / "bank_enc.pdf")).is_encrypted)
+                self.assertIn("某餐馆", (arch_dir / "ali_plain.csv").read_text(encoding="utf-8-sig"))
+
+                # 再次导入相同加密压缩包不应生成 _2 副本
+                ledger.import_files([str(zp)], passwords={str(zp): "112233"})
+                files2 = sorted(p.name for p in arch_dir.iterdir())
+                self.assertEqual(files2, ["ali_plain.csv", "bank_enc.pdf"])
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_merchant_rules_crud_and_apply_existing(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_base, old_data, old_rules = ledger.BASE, ledger.DATA, ledger.RULES_PATH
+            try:
+                ledger.BASE = d
+                ledger.DATA = d / "data"
+                ledger.RULES_PATH = d / "rules.json"
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+                # 写入最小规则与一笔自动分类为「其他」的流水 + 一笔已手动改过的流水
+                rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+                rules["merchant_overrides"] = {}
+                ledger.save_rules(rules)
+                ledger.save_month({
+                    "month": "2026-12",
+                    "imports": [],
+                    "transactions": [
+                        {
+                            "id": "wx:1", "platform": "微信支付", "time": "2026-12-01 09:00:00",
+                            "date": "2026-12-01", "type": "expense", "amount": 18.0,
+                            "merchant": "街角咖啡馆", "desc": "美式", "pay": "零钱",
+                            "status": "支付成功", "raw_cat": "其他", "cat": "其他",
+                            "note": "", "manual": False, "dup_of": None, "source_file": "a.csv",
+                        },
+                        {
+                            "id": "wx:2", "platform": "微信支付", "time": "2026-12-02 09:00:00",
+                            "date": "2026-12-02", "type": "expense", "amount": 25.0,
+                            "merchant": "街角咖啡馆", "desc": "礼盒", "pay": "零钱",
+                            "status": "支付成功", "raw_cat": "其他", "cat": "人情往来",
+                            "note": "", "manual": True, "dup_of": None, "source_file": "a.csv",
+                        },
+                    ],
+                })
+                r0 = ledger.list_merchant_rules()
+                self.assertTrue(r0["ok"])
+                self.assertEqual(r0["rules"], [])
+                self.assertIn("餐饮", r0["categories"])
+
+                r1 = ledger.save_merchant_rule("街角咖啡馆", "餐饮", apply_existing=True)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["updated_txns"], 1)
+                self.assertEqual(r1["rules"], [{"merchant": "街角咖啡馆", "cat": "餐饮", "match": "exact"}])
+                txns = {t["id"]: t for t in ledger.load_month("2026-12")["transactions"]}
+                self.assertEqual(txns["wx:1"]["cat"], "餐饮")
+                self.assertEqual(txns["wx:2"]["cat"], "人情往来")  # 手动改过的不被覆盖
+
+                r2 = ledger.delete_merchant_rule("街角咖啡馆")
+                self.assertTrue(r2["ok"])
+                self.assertTrue(r2["removed"])
+                self.assertEqual(r2["rules"], [])
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_sanitized_backup_zip_excludes_credentials(self):
+        import io
+        import zipfile
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 100}}', encoding="utf-8")
+            (root / "models" / "config.json").write_text('{"monthly": {"base_equity": 1000}}', encoding="utf-8")
+            (root / "记账" / "rules.json").write_text('{"merchant_overrides": {"星巴克": "餐饮"}}', encoding="utf-8")
+            (root / "记账" / "data" / "2026-12.json").write_text('{"month": "2026-12", "transactions": []}', encoding="utf-8")
+            (root / "记账" / "mail_sync_config.json").write_text(json.dumps({
+                "version": 2,
+                "accounts": [{
+                    "id": "acc1",
+                    "provider": "qq",
+                    "email": "bills@qq.com",
+                    "secret_dpapi": "DPAPI_SUPER_SECRET_BLOB",
+                    "lookback_days": 35,
+                }],
+                "sender_passwords": {
+                    "bill@cmbchina.com": "DPAPI_BILL_PWD_BLOB",
+                },
+            }), encoding="utf-8")
+
+            raw_zip = routes_books.build_sanitized_backup_zip(root, ledger_mod=None)
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("data.json", names)
+                self.assertIn("models/config.json", names)
+                self.assertIn("记账/rules.json", names)
+                self.assertIn("记账/data/2026-12.json", names)
+                self.assertIn("记账/mail_sync_config.sanitized.json", names)
+                self.assertIn("manifest.json", names)
+                sanitized_text = zf.read("记账/mail_sync_config.sanitized.json").decode("utf-8")
+                self.assertNotIn("secret_dpapi", sanitized_text)
+                self.assertNotIn("DPAPI_SUPER_SECRET_BLOB", sanitized_text)
+                self.assertNotIn("sender_passwords", sanitized_text)
+                self.assertNotIn("DPAPI_BILL_PWD_BLOB", sanitized_text)
+                self.assertIn("bills@qq.com", sanitized_text)
+
+    def test_restore_sanitized_backup_zip_preserves_credentials_and_rejects_bad_paths(self):
+        import io
+        import zipfile
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 100}}', encoding="utf-8")
+            (root / "models" / "config.json").write_text('{"monthly": {"base_equity": 1000}}', encoding="utf-8")
+            (root / "记账" / "rules.json").write_text('{"merchant_overrides": {"星巴克": "餐饮"}}', encoding="utf-8")
+            (root / "记账" / "data" / "2026-12.json").write_text('{"month": "2026-12", "transactions": [{"id": "t1"}]}', encoding="utf-8")
+            orig_mail_cfg = json.dumps({
+                "version": 2,
+                "accounts": [{"id": "acc1", "email": "bills@qq.com", "secret_dpapi": "KEEP_ME_SECRET"}],
+                "sender_passwords": {"bill@cmbchina.com": "KEEP_ME_PWD"},
+            })
+            (root / "记账" / "mail_sync_config.json").write_text(orig_mail_cfg, encoding="utf-8")
+
+            # Export a legitimate backup, then inject a Zip Slip entry & a fake mail_sync_config.json
+            raw_zip = routes_books.build_sanitized_backup_zip(root, ledger_mod=None)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin, zipfile.ZipFile(buf, "w") as zout:
+                for info in zin.infolist():
+                    zout.writestr(info, zin.read(info.filename))
+                zout.writestr("../evil.txt", "pwned")
+                zout.writestr("记账/mail_sync_config.json", '{"accounts": []}')
+            tampered_zip = buf.getvalue()
+
+            # Mutate local data to verify restore overwrites it and creates a pre-restore backup
+            (root / "data.json").write_text('{"hero": {"net_worth": 999}}', encoding="utf-8")
+            (root / "记账" / "data" / "2026-12.json").write_text('{"month": "2026-12", "transactions": []}', encoding="utf-8")
+
+            res = routes_books.restore_sanitized_backup_zip(tampered_zip, root, ledger_mod=None)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["credentials_preserved"])
+            self.assertIn("data.json", res["restored"])
+            self.assertIn("记账/data/2026-12.json", res["restored"])
+            self.assertIn("../evil.txt", res["skipped"])
+            self.assertIn("记账/mail_sync_config.json", res["skipped"])
+
+            # Verify data restored, credentials untouched, no Zip Slip, pre-restore backup created
+            self.assertEqual(json.loads((root / "data.json").read_text(encoding="utf-8"))["hero"]["net_worth"], 100)
+            self.assertEqual(len(json.loads((root / "记账" / "data" / "2026-12.json").read_text(encoding="utf-8"))["transactions"]), 1)
+            self.assertEqual((root / "记账" / "mail_sync_config.json").read_text(encoding="utf-8"), orig_mail_cfg)
+            self.assertFalse((root.parent / "evil.txt").exists())
+            self.assertTrue(Path(res["backup_dir"]).exists())
+            self.assertEqual(json.loads((Path(res["backup_dir"]) / "data.json").read_text(encoding="utf-8"))["hero"]["net_worth"], 999)
+
+            # Invalid / non-Prisvest ZIP must be rejected
+            with self.assertRaises(ValueError):
+                routes_books.restore_sanitized_backup_zip(b"not a zip", root, ledger_mod=None)
+            bad_buf = io.BytesIO()
+            with zipfile.ZipFile(bad_buf, "w") as zbad:
+                zbad.writestr("data.json", "{}")
+            with self.assertRaises(ValueError):
+                routes_books.restore_sanitized_backup_zip(bad_buf.getvalue(), root, ledger_mod=None)
+
+    def test_build_sanitized_backup_zip_reads_real_mail_sync_config_path(self):
+        import io
+        import os
+        import zipfile
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as mail_td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 100}}', encoding="utf-8")
+            mail_cfg = Path(mail_td) / "config.json"
+            mail_cfg.write_text(json.dumps({
+                "version": 2,
+                "accounts": [{
+                    "id": "acc_real",
+                    "provider": "qq",
+                    "email": "real@qq.com",
+                    "secret_dpapi": "DPAPI_REAL_SECRET",
+                }],
+                "sender_passwords": {
+                    "bill@cmbchina.com": {"secret_dpapi": "DPAPI_REAL_PWD"},
+                },
+            }), encoding="utf-8")
+
+            raw_zip = routes_books.build_sanitized_backup_zip(root, ledger_mod=None, mail_cfg_path=mail_cfg)
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                sanitized_text = zf.read("记账/mail_sync_config.sanitized.json").decode("utf-8")
+                self.assertIn("real@qq.com", sanitized_text)
+                self.assertNotIn("secret_dpapi", sanitized_text)
+                self.assertNotIn("DPAPI_REAL_SECRET", sanitized_text)
+                self.assertNotIn("sender_passwords", sanitized_text)
+                self.assertNotIn("DPAPI_REAL_PWD", sanitized_text)
+
+            old_env = os.environ.get("PRISVEST_MAIL_DIR")
+            os.environ["PRISVEST_MAIL_DIR"] = mail_td
+            try:
+                raw_zip_env = routes_books.build_sanitized_backup_zip(root, ledger_mod=None)
+                with zipfile.ZipFile(io.BytesIO(raw_zip_env), "r") as zf:
+                    self.assertIn("real@qq.com", zf.read("记账/mail_sync_config.sanitized.json").decode("utf-8"))
+            finally:
+                if old_env is None:
+                    os.environ.pop("PRISVEST_MAIL_DIR", None)
+                else:
+                    os.environ["PRISVEST_MAIL_DIR"] = old_env
+
+    def test_restore_backup_zip_limits_locks_and_backup_dir(self):
+        import io
+        import threading
+        import zipfile
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as bak_td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 50}}', encoding="utf-8")
+            (root / "记账" / "data" / "2026-12.json").write_text('{"month": "2026-12", "transactions": []}', encoding="utf-8")
+
+            # 1. Valid restore uses external backup_base_dir, lock, and leaves extra month untouched
+            ok_buf = io.BytesIO()
+            with zipfile.ZipFile(ok_buf, "w") as zok:
+                zok.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                zok.writestr("data.json", '{"hero": {"net_worth": 123}}')
+            res = routes_books.restore_sanitized_backup_zip(
+                ok_buf.getvalue(), root, ledger_mod=None, backup_base_dir=bak_td, data_lock=threading.RLock()
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(Path(res["backup_dir"]).is_relative_to(Path(bak_td)))
+            self.assertFalse((root / "backups").exists())
+            self.assertTrue((root / "记账" / "data" / "2026-12.json").exists())
+
+            # 2. >200 members must be rejected
+            many_buf = io.BytesIO()
+            with zipfile.ZipFile(many_buf, "w") as zmany:
+                zmany.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                for i in range(205):
+                    zmany.writestr(f"extra_{i}.txt", "x")
+            with self.assertRaises(ValueError):
+                routes_books.restore_sanitized_backup_zip(many_buf.getvalue(), root, backup_base_dir=bak_td)
+
+            # 3. >20MB single entry must be rejected
+            big_buf = io.BytesIO()
+            with zipfile.ZipFile(big_buf, "w", compression=zipfile.ZIP_DEFLATED) as zbig:
+                zbig.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                zbig.writestr("data.json", b" " * (20 * 1024 * 1024 + 100))
+            with self.assertRaises(ValueError):
+                routes_books.restore_sanitized_backup_zip(big_buf.getvalue(), root, backup_base_dir=bak_td)
+
+            # 4. >50MB total uncompressed across 3 allowed entries (each <=20MB) must be rejected
+            tot_buf = io.BytesIO()
+            chunk = b'{"pad": "' + (b"a" * (18 * 1024 * 1024)) + b'"}'
+            with zipfile.ZipFile(tot_buf, "w", compression=zipfile.ZIP_DEFLATED) as ztot:
+                ztot.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                ztot.writestr("记账/data/2026-01.json", chunk)
+                ztot.writestr("记账/data/2026-02.json", chunk)
+                ztot.writestr("记账/data/2026-03.json", chunk)
+            with self.assertRaises(ValueError):
+                routes_books.restore_sanitized_backup_zip(tot_buf.getvalue(), root, backup_base_dir=bak_td)
+
+    def test_undo_import_removes_batch_and_clears_bank_dup_of(self):
+        import csv
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = d, d / "data", d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                plat = d / "alipay.csv"
+                with open(plat, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-05 10:00:00", "餐饮美食", "瑞幸咖啡", "拿铁", "支出", "18.00", "招商银行信用卡(1234)", "交易成功", "ALI_UNDO_1", ""])
+                bank = d / "bank.csv"
+                with open(bank, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["记账日期", "交易金额", "联机余额", "交易摘要", "对手信息", "币种", "卡号"])
+                    w.writerow(["2026-12-05", "-18.00", "1000.00", "支付宝-瑞幸咖啡", "瑞幸", "人民币", "****1234"])
+
+                r_plat = ledger.import_files([str(plat)])
+                self.assertTrue(r_plat["batch_id"])
+                r_bank = ledger.import_files([str(bank)])
+                self.assertTrue(r_bank["batch_id"])
+                self.assertEqual(r_bank["matched"], 1)
+                self.assertEqual(ledger.get_last_import_batch()["batch_id"], r_bank["batch_id"])
+
+                # 撤销平台批次：应移除平台流水并清除银行流水的 dup_of
+                u1 = ledger.undo_import(r_plat["batch_id"])
+                self.assertEqual(u1["removed"], 1)
+                m = ledger.load_month("2026-12")
+                self.assertEqual(len(m["transactions"]), 1)
+                self.assertIsNone(m["transactions"][0]["dup_of"])
+
+                # 撤销银行批次：空月份文件应被自动清理
+                u2 = ledger.undo_import()
+                self.assertEqual(u2["removed"], 1)
+                self.assertIsNone(ledger.get_last_import_batch())
+                self.assertEqual(ledger.all_months(), [])
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_merchant_contains_precedence_and_self_wallet_keywords_ui(self):
+        import csv
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = d, d / "data", d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                fcsv = d / "ali.csv"
+                with open(fcsv, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-01 09:00:00", "其他", "瑞幸咖啡朝阳店", "美式", "支出", "9.90", "余额", "交易成功", "C1", ""])
+                    w.writerow(["2026-12-01 10:00:00", "其他", "瑞幸咖啡总部", "礼品卡", "支出", "100.00", "余额", "交易成功", "C2", ""])
+                    w.writerow(["2026-12-01 11:00:00", "其他", "我的存钱罐", "自动存入", "支出", "500.00", "余额", "交易成功", "W1", ""])
+                    w.writerow(["2026-12-01 12:00:00", "其他", "我的存钱罐", "利息收益", "收入", "1.20", "余额", "交易成功", "W2", ""])
+                ledger.import_files([str(fcsv)])
+
+                # 先保存精确规则，再保存包含规则并刷历史：精确规则必须优先生效
+                ledger.save_merchant_rule("瑞幸咖啡总部", "购物", apply_existing=True, match="exact")
+                r_con = ledger.save_merchant_rule("瑞幸咖啡", "餐饮", apply_existing=True, match="contains")
+                self.assertEqual(r_con["updated_txns"], 1)
+                txns = {t["merchant"]: t for t in ledger.load_month("2026-12")["transactions"]}
+                self.assertEqual(txns["瑞幸咖啡朝阳店"]["cat"], "餐饮")
+                self.assertEqual(txns["瑞幸咖啡总部"]["cat"], "购物")
+
+                # 自定义自转钱包关键词刷历史：存款转内部划转，利息收益保留收入
+                sw = ledger.save_self_wallet_keywords(["存钱罐"], apply_existing=True)
+                self.assertEqual(sw["updated_txns"], 1)
+                txns2 = {t["id"].split(":")[-1]: t for t in ledger.load_month("2026-12")["transactions"]}
+                self.assertEqual(txns2["W1"]["type"], "transfer")
+                self.assertEqual(txns2["W1"]["cat"], "内部划转")
+                self.assertEqual(txns2["W2"]["type"], "income")
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_restore_backup_restores_mail_shells_only_when_empty(self):
+        import io
+        import zipfile
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as mail_td, tempfile.TemporaryDirectory() as bak_td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 1}}', encoding="utf-8")
+            mail_cfg = Path(mail_td) / "config.json"
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                zf.writestr("data.json", '{"hero": {"net_worth": 2}}')
+                zf.writestr("记账/mail_sync_config.sanitized.json", json.dumps({
+                    "version": 2,
+                    "accounts": [{"id": "acc1", "provider": "qq", "email": "newpc@qq.com", "lookback_days": 35}],
+                }))
+            zbytes = buf.getvalue()
+
+            # 1. 新机无配置 -> 还原账号壳（secret_dpapi 为空）
+            r1 = routes_books.restore_sanitized_backup_zip(zbytes, root, backup_base_dir=bak_td, mail_cfg_path=mail_cfg)
+            self.assertEqual(r1["mail_shells_restored"], 1)
+            saved1 = json.loads(mail_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved1["accounts"][0]["email"], "newpc@qq.com")
+            self.assertEqual(saved1["accounts"][0]["secret_dpapi"], "")
+
+            # 2. 本机已有账号 -> 绝不覆盖
+            saved1["accounts"][0]["secret_dpapi"] = "LOCAL_KEEP"
+            mail_cfg.write_text(json.dumps(saved1), encoding="utf-8")
+            r2 = routes_books.restore_sanitized_backup_zip(zbytes, root, backup_base_dir=bak_td, mail_cfg_path=mail_cfg)
+            self.assertEqual(r2["mail_shells_restored"], 0)
+            self.assertEqual(json.loads(mail_cfg.read_text(encoding="utf-8"))["accounts"][0]["secret_dpapi"], "LOCAL_KEEP")
+
+    def test_import_upload_base64_and_password_retry(self):
+        import base64
+        import csv
+        import io
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = d, d / "data", d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                csv_buf = io.StringIO()
+                w = csv.writer(csv_buf)
+                w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                w.writerow(["2026-12-03 12:00:00", "餐饮美食", "便利店", "饭团", "支出", "12.00", "余额", "交易成功", "DR1", ""])
+                csv_b64 = base64.b64encode(csv_buf.getvalue().encode("utf-8-sig")).decode("ascii")
+
+                w_pdf = PdfWriter()
+                page = w_pdf.add_blank_page(width=612, height=792)
+                font = DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                })
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): w_pdf._add_object(font)})
+                })
+                st = DecodedStreamObject()
+                st.set_data(b"BT /F1 12 Tf 72 720 Td (2026-12-04 CNY -30.00 900.00 PAY TEA) Tj ET")
+                page[NameObject("/Contents")] = w_pdf._add_object(st)
+                w_pdf.encrypt("246810")
+                pdf_buf = io.BytesIO()
+                w_pdf.write(pdf_buf)
+                pdf_b64 = base64.b64encode(pdf_buf.getvalue()).decode("ascii")
+
+                r1 = routes_books.handle_import_upload(
+                    {"files": [{"name": "a.csv", "data_b64": csv_b64}, {"name": "b.pdf", "data_b64": pdf_b64}]},
+                    ledger, lambda: None,
+                )
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["added"], 1)
+                self.assertTrue(r1.get("upload_token"))
+                self.assertEqual(len(r1["need_password_files"]), 1)
+
+                npf = r1["need_password_files"][0]
+                r2 = routes_books.handle_import_upload(
+                    {"upload_token": r1["upload_token"], "paths": [npf["path"]], "passwords": {npf["path"]: "246810"}},
+                    ledger, lambda: None,
+                )
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["added"], 1)
+                self.assertEqual(r2["need_password_files"], [])
+                self.assertNotIn(r1["upload_token"], routes_books._UPLOAD_STAGES)
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
 
 if __name__ == "__main__":
     unittest.main()

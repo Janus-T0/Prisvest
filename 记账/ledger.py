@@ -10,12 +10,46 @@ import statistics
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from importers import BANK_NAMES, PLATFORM_BANK, is_bank_platform, parse_file_with_meta
+from importers import BANK_NAMES, PLATFORM_BANK, PasswordRequiredError, is_bank_platform, parse_file_with_meta
+from ledger_analytics import (
+    COVERAGE_CHANNELS,
+    DASH_EXPENSE_CATS,
+    EXPENSE_MAP,
+    LARGE_NON_CORE_THRESHOLD,
+    NON_CORE_CATS,
+    _FAST_RECUR_CATS,
+    coverage,
+    dashboard_cashflow,
+    detect_recurring,
+    investment_reconcile,
+    pending_counts,
+    rolling_cashflow,
+)
+from ledger_classify import (
+    _MERCHANT_NOISE_RE,
+    _MERCHANT_PREFIX_RE,
+    _TAIL_RE,
+    _apply_cat_to_txn,
+    _date,
+    _extract_bank_name,
+    _extract_card_tail,
+    _is_masked_merchant,
+    _match_bank,
+    _match_keywords,
+    _override_cat,
+    _pay_is_card,
+    _person_cat,
+    _txn_id,
+    _type_compatible,
+    clean_merchant,
+    classify,
+)
 
 _root_env = os.environ.get("FINANCE_ROOT")
 BASE = Path(_root_env) / "记账" if _root_env else Path(__file__).resolve().parent
@@ -97,27 +131,54 @@ def load_rules():
     return copy.deepcopy(_load_rules_cached())
 
 
+def _replace_with_retry(src, dst, retries=5, delay=0.05):
+    for i in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == retries - 1:
+                raise
+            time.sleep(delay * (i + 1))
+
+
+def _file_lock_ctx(path):
+    try:
+        from safeio import file_lock
+        return file_lock(path)
+    except Exception:
+        from contextlib import nullcontext
+        return nullcontext()
+
+
 def _atomic_write_json(path, data, indent=2):
+    try:
+        import safeio
+        safeio.atomic_write_json(path, data, indent=indent, ensure_ascii=False)
+        return
+    except ImportError:
+        pass
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=indent)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        _backup_existing(path)
-        os.replace(tmp_name, path)
-        tmp_name = None
-    finally:
-        if tmp_name:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+    with _file_lock_ctx(path):
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, ensure_ascii=False, indent=indent)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            _backup_existing(path)
+            _replace_with_retry(tmp_name, path)
+            tmp_name = None
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
 
 def save_rules(rules):
@@ -182,180 +243,7 @@ def load_all():
     return months
 
 
-# ---------------- 分类 ----------------
-
-def _match_keywords(text, keywords, rules):
-    for cat, kws in keywords.items():
-        for kw in kws:
-            if kw and kw.lower() in text.lower():
-                return cat
-    return None
-
-
-def _override_cat(txn, rules):
-    merchant = (txn.get("merchant") or "").strip()
-    overrides = rules.get("merchant_overrides", {})
-    # 银行侧商家名打码（***），只按「商家 + 金额」记忆，避免把同名的其他转账也改掉
-    amt_key = f"{merchant}|{float(txn.get('amount') or 0):.2f}"
-    if amt_key in overrides:
-        return overrides[amt_key]
-    return overrides.get(merchant)
-
-
-def _person_cat(txn, rules):
-    text = f"{txn.get('merchant') or ''} {txn.get('desc') or ''}".lower()
-    for name, cat in (rules.get("person_rules") or {}).items():
-        if name.lower() in text:
-            return cat
-    return None
-
-
-def classify(txn, rules):
-    merchant = (txn.get("merchant") or "").strip()
-    text = " ".join(str(txn.get(k) or "") for k in ("merchant", "desc", "raw_cat"))
-    ov = _override_cat(txn, rules)
-    if ov:
-        return ov
-    pc = _person_cat(txn, rules)
-    if pc and txn.get("type") != "income":
-        return pc
-
-    typ = txn["type"]
-    if typ == "investment":
-        return "投资"
-    if typ == "repayment":
-        return "还款"
-    if typ == "transfer" or typ == "neutral":
-        return "内部划转"
-    if typ == "income":
-        salary = rules.get("salary_keywords", [])
-        if any(k in text for k in salary):
-            return "工资"
-        return "其他收入"
-    if typ == "refund":
-        raw = txn.get("raw_cat") or ""
-        amap = rules.get("alipay_category_map", {})
-        if txn.get("platform") == "支付宝" and raw in amap and amap[raw] and amap[raw] != "退款":
-            return amap[raw]
-        cat = _match_keywords(text, rules["keywords"], rules)
-        return cat or "其他"
-    # expense
-    raw = txn.get("raw_cat") or ""
-    amap = rules.get("alipay_category_map", {})
-    if txn["platform"] == "支付宝" and raw in amap and amap[raw]:
-        return amap[raw]
-    cat = _match_keywords(text, rules["keywords"], rules)
-    if cat:
-        return cat
-    if "缴费" in raw:
-        return "水电燃气"
-    return "其他"
-
-
-# ---------------- 查重 / 入库 ----------------
-
-def _date(s):
-    return datetime.strptime(s[:10], "%Y-%m-%d")
-
-
-def _pay_is_card(pay):
-    p = pay or ""
-    return any(k in p for k in ("银行", "储蓄卡", "借记卡", "信用卡", "建行", "招行", "工行", "农行", "中行", "交行", "邮储"))
-
-
-def _type_compatible(bank_type, plat_type, bank_raw_cat="", plat_status=""):
-    if bank_type == "expense" and plat_type == "neutral" and plat_status == "交易关闭":
-        return True
-    if bank_type == "refund" and plat_type == "neutral" and plat_status == "退款成功":
-        return True
-    if bank_raw_cat in ("充值", "缴费"):
-        return plat_type in ("transfer", "neutral", "expense")
-    if bank_type == "transfer" and bank_raw_cat == "银联入账":
-        return plat_type in ("transfer", "neutral", "investment")
-    if bank_type in ("transfer", "neutral"):
-        return plat_type in ("transfer", "neutral")
-    if bank_type == "expense":
-        return plat_type in ("expense", "repayment", "investment")
-    return bank_type == plat_type
-
-
-_TAIL_RE = re.compile(r"[（(](\d{4})[)）]")
-
-
-def _extract_bank_name(text):
-    t = text or ""
-    for b in BANK_NAMES:
-        if b in t:
-            return b
-    return ""
-
-
-def _extract_card_tail(pay):
-    m = _TAIL_RE.search(pay or "")
-    return m.group(1) if m else ""
-
-
-def _match_bank(bank_txn, candidates, consumed):
-    """在平台明细中找同一笔（金额同、日期±2天、银行卡支付、渠道/发卡行/尾号不冲突、唯一最优匹配）。"""
-    if bank_txn.get("type") == "income" or bank_txn.get("no_auto_match"):
-        return None
-    d0 = _date(bank_txn["date"])
-    raw_cat = bank_txn.get("raw_cat") or ""
-    b_text = f"{bank_txn.get('merchant') or ''} {bank_txn.get('desc') or ''} {bank_txn.get('note') or ''}"
-    # 渠道硬线索
-    want_plat = None
-    if any(k in b_text for k in ("财付通", "微信")):
-        want_plat = "微信支付"
-    elif any(k in b_text for k in ("支付宝", "蚂蚁")):
-        want_plat = "支付宝"
-    b_bank = _extract_bank_name(bank_txn.get("pay"))
-    b_tail = _extract_card_tail(bank_txn.get("pay"))
-
-    scored = []
-    for c in candidates:
-        if c["id"] in consumed:
-            continue
-        if c["type"] == "income":
-            continue
-        if want_plat and c.get("platform") and c["platform"] != want_plat:
-            continue
-        if not _type_compatible(bank_txn["type"], c["type"], raw_cat, c.get("status") or ""):
-            continue
-        if abs(c["amount"] - bank_txn["amount"]) > 0.005:
-            continue
-        if not _pay_is_card(c.get("pay")):
-            continue
-        c_bank = _extract_bank_name(c.get("pay"))
-        if b_bank and c_bank and b_bank != c_bank:
-            continue
-        c_tail = _extract_card_tail(c.get("pay"))
-        if b_tail and c_tail and b_tail != c_tail:
-            continue
-        dd = abs((_date(c["date"]) - d0).days)
-        if dd > 2:
-            continue
-        score = (0 if c["type"] == bank_txn["type"] else 1, dd)
-        scored.append((score, c))
-    if not scored:
-        return None
-    scored.sort(key=lambda x: x[0])
-    best_score = scored[0][0]
-    ties = [c for sc, c in scored if sc == best_score]
-    # 无唯一最优匹配时不自动合并，避免隐藏真实消费
-    if len(ties) > 1:
-        return None
-    return ties[0]
-
-
-def _txn_id(r):
-    """平台流水 ID：优先交易单号；缺失时用内容指纹，避免空单号撞 ID。"""
-    no = str(r.get("trade_no") or "").strip()
-    if no:
-        return f"{r['platform'][:2]}:{no}"
-    key = "|".join(str(r.get(k) or "") for k in
-                   ("platform", "time", "date", "amount", "merchant",
-                    "desc", "type", "pay", "raw_cat"))
-    return f"{r['platform'][:2]}:sha1:{hashlib.sha1(key.encode('utf-8')).hexdigest()[:20]}"
+# ---------------- 入库 ----------------
 
 
 def _file_hash(path):
@@ -366,19 +254,43 @@ def _file_hash(path):
     return h.hexdigest()
 
 
-def _archive_originals(paths, parsed):
-    """把成功解析的原始账单复制到 原始账单/YYYY-MM/，同名同内容跳过。"""
+def _archive_originals(paths, parsed, archive_items=None):
+    """把成功解析的原始账单归档到 原始账单/YYYY-MM/（跨月用 YYYY-MM-DD_YYYY-MM-DD/），加密文件存明文副本，同名同内容跳过。"""
     archived, months = [], []
-    for path, item in zip(paths, parsed):
+    if archive_items is None:
+        archive_items = [None] * len(paths)
+    for path, item, extracted in zip(paths, parsed, archive_items):
         if not item:
             continue
         _, rows = item
-        row_months = [r["date"][:7] for r in rows if r.get("date")]
-        if not row_months:
+        row_dates = [r["date"] for r in rows if r.get("date")]
+        if not row_dates:
             continue
-        month = Counter(row_months).most_common(1)[0][0]
-        dest_dir = BASE / "原始账单" / month
+        d_min, d_max = min(row_dates), max(row_dates)
+        folder = d_min[:7] if d_min[:7] == d_max[:7] else f"{d_min}_{d_max}"
+        dest_dir = BASE / "原始账单" / folder
         dest_dir.mkdir(parents=True, exist_ok=True)
+        if extracted:
+            for fname, data in extracted:
+                if not data:
+                    continue
+                dest = dest_dir / fname
+                stem, suf = Path(fname).stem, Path(fname).suffix
+                try:
+                    data_hash = hashlib.sha1(data).hexdigest()
+                    n = 2
+                    while dest.exists():
+                        if _file_hash(dest) == data_hash:
+                            break
+                        dest = dest_dir / f"{stem}_{n}{suf}"
+                        n += 1
+                    if not dest.exists():
+                        dest.write_bytes(data)
+                        archived.append(dest.name)
+                        months.append(folder)
+                except OSError:
+                    continue
+            continue
         src = Path(path)
         dest = dest_dir / src.name
         try:
@@ -394,18 +306,34 @@ def _archive_originals(paths, parsed):
             if not dest.exists():
                 shutil.copy2(src, dest)
                 archived.append(dest.name)
-                months.append(month)
+                months.append(folder)
         except OSError:
             continue
     return archived, sorted(set(months))
 
 
-def import_files(paths):
+def import_files(paths, passwords=None):
     with _WRITE_LOCK:
-        return _import_files(paths)
+        return _import_files(paths, passwords=passwords)
 
 
-def _import_files(paths):
+def _lookup_password(path, passwords):
+    if not passwords:
+        return None
+    sp = str(path)
+    if sp in passwords:
+        return passwords[sp]
+    try:
+        rp = str(Path(path).resolve())
+        if rp in passwords:
+            return passwords[rp]
+    except OSError:
+        pass
+    name = Path(path).name
+    return passwords.get(name)
+
+
+def _import_files(paths, passwords=None):
     rules = load_rules()
     months = load_all()
     existing_ids = set()
@@ -417,26 +345,53 @@ def _import_files(paths):
                 consumed.add(t["dup_of"])
 
     parsed = []
+    archive_items = []
     report = []
     for path in paths:
         try:
-            platform, rows, meta = parse_file_with_meta(path)
+            pwd = _lookup_password(path, passwords)
+            platform, rows, meta = parse_file_with_meta(path, password=pwd)
             parsed.append((platform, rows))
+            archive_items.append(meta.get("archive_files"))
             report.append({"name": Path(path).name, "platform": platform, "rows": len(rows),
                            "added": 0, "dup": 0, "matched": 0, "closed": 0,
                            "skipped_invalid": meta.get("skipped_invalid", 0),
                            "skipped_zip_entries": meta.get("skipped_zip_entries", 0)})
+        except PasswordRequiredError as e:
+            parsed.append(None)
+            archive_items.append(None)
+            report.append({"name": Path(path).name, "path": str(path),
+                           "need_password": True,
+                           "wrong_password": bool(e.wrong_password),
+                           "error": str(e)})
         except Exception as e:
             parsed.append(None)
+            archive_items.append(None)
             report.append({"name": Path(path).name, "error": str(e)})
 
     def prepare(r):
         ov = _override_cat(r, rules)
         pc = _person_cat(r, rules)
         r["cat"] = classify(r, rules)
-        # 明确归类过的人物或商家+金额，直接计入支出
-        if (ov or pc) and r["type"] in ("transfer", "neutral") and r["cat"] in rules["spend_categories"]:
-            r["type"] = "expense"
+        # 明确归类过的人物或商家+金额，双向同步 type（支出 <-> 内部划转/投资/还款）
+        if ov or pc:
+            if r["cat"] == "内部划转":
+                r["type"] = "transfer"
+            elif r["cat"] == "投资":
+                r["type"] = "investment"
+            elif r["cat"] == "还款":
+                r["type"] = "repayment"
+            elif r["type"] in ("transfer", "neutral") and r["cat"] in rules["spend_categories"]:
+                r["type"] = "expense"
+        elif r["type"] in ("expense", "income"):
+            custom_sw = rules.get("self_wallet_keywords") or []
+            if custom_sw:
+                m_name = (r.get("merchant") or "").strip()
+                d_text = f"{r.get('desc') or ''} {r.get('raw_cat') or ''}"
+                is_inc_yield = r["type"] == "income" and any(k in d_text for k in ("收益", "利息", "分红"))
+                if not is_inc_yield and any(k and k in m_name for k in custom_sw):
+                    r["type"] = "transfer"
+                    r["cat"] = "内部划转"
         # 银行「充值」类转账：按 rules.json 配置的金额阈值区分房租与小额日常转账
         if (not (ov or pc) and is_bank_platform(r["platform"])
                 and r["type"] == "transfer" and r.get("raw_cat") == "充值"):
@@ -505,13 +460,17 @@ def _import_files(paths):
             pending_by_month.setdefault(r["date"][:7], []).append(r)
             rep["added"] += 1
 
-    archived, archive_months = _archive_originals(paths, parsed)
+    archived, archive_months = _archive_originals(paths, parsed, archive_items=archive_items)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    batch_id = ("imp_" + uuid.uuid4().hex[:10]) if pending_by_month else None
+    batch_files = [r["name"] for r in report if not r.get("error") and not r.get("need_password") and r.get("added", 0) > 0]
     for month, txns in pending_by_month.items():
         mdata = months.get(month) or load_month(month)
+        for t in txns:
+            t["batch_id"] = batch_id
         mdata["transactions"].extend(txns)
-        mdata.setdefault("imports", []).append({"at": now, "added": len(txns)})
+        mdata.setdefault("imports", []).append({"at": now, "added": len(txns), "batch_id": batch_id, "files": batch_files})
         save_month(mdata)
         months[month] = mdata
 
@@ -545,18 +504,27 @@ def _import_files(paths):
     for m in aligned_months:
         save_month(m)
 
+    touched_months = sorted(
+        set(pending_by_month.keys())
+        | {m["month"] for m in touched}
+        | {m["month"] for m in neutralized_months}
+        | {m["month"] for m in aligned_months}
+    )
     return {"ok": True, "files": report,
             "added": sum(r.get("added", 0) for r in report),
             "matched": sum(r.get("matched", 0) for r in report),
             "rematched": rematched,
             "dup": sum(r.get("dup", 0) for r in report),
             "archived": archived,
-            "archive_months": archive_months}
+            "archive_months": archive_months,
+            "touched_months": touched_months,
+            "batch_id": batch_id,
+            "need_password_files": [
+                {"path": r["path"], "name": r["name"],
+                 "wrong_password": r["wrong_password"], "error": r["error"]}
+                for r in report if r.get("need_password")
+            ]}
 
-
-def _is_masked_merchant(name):
-    s = (name or "").strip()
-    return not s or "*" in s or s == "/"
 
 
 def _neutralize_closed_alipay_refunds(months, rules):
@@ -870,6 +838,7 @@ def summary(month, include_dups=False):
         "unreviewed_reimb": [_public(t) for t in txns if _is_unreviewed_reimb(t, rules)],
         "trend": trend(),
         "categories_allowed": rules["spend_categories"] + rules["income_categories"] + ["投资", "还款", "内部划转", "退款"],
+        "last_import_batch": get_last_import_batch(),
         "transactions": [_public(t) for t in (all_txns if include_dups else txns)],
     }
 
@@ -1021,6 +990,7 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
         "unreviewed_reimb": unreviewed_reimb,
         "trend": trend(),
         "categories_allowed": rules["spend_categories"] + rules["income_categories"] + ["投资", "还款", "内部划转", "退款"],
+        "last_import_batch": get_last_import_batch(),
         "transactions": out_txns,
     }
 
@@ -1101,234 +1071,6 @@ def trend(months=None, limit=12):
     return out
 
 
-NON_CORE_CATS = {"人情往来", "旅行"}
-LARGE_NON_CORE_THRESHOLD = 1000.0
-
-
-def rolling_cashflow(months=12):
-    """近 N 个月实际收支与分类合计（含差旅报销对冲与核心/非核心拆分）。"""
-    rules = _load_rules_cached()
-    keys = all_months()[-months:]
-    all_data = {m: _load_month_cached(m) for m in keys}
-    salary_income = other_income = reimb_total = reimb_allow_total = repay_offset_total = expense = core_expense = non_core_expense = inv_buy = inv_sell = 0.0
-    cats = {}
-    for m in keys:
-        m_raw_reimb = 0.0
-        txns = [t for t in all_data[m]["transactions"] if not t.get("dup_of")]
-        # 记录窗口内大额非核心消费，供同商户/同分类部分退款继承非核心桶
-        non_core_exps = [
-            t for t in txns
-            if t["type"] == "expense"
-            and ((t.get("cat") or "其他") not in ("住房",) and float(t["amount"]) >= LARGE_NON_CORE_THRESHOLD
-                 or (t.get("cat") or "其他") in NON_CORE_CATS)
-        ]
-        for t in txns:
-            typ, amt = t["type"], float(t["amount"])
-            if typ == "income":
-                cat = t.get("cat") or "其他收入"
-                if cat == "差旅报销":
-                    m_raw_reimb += amt
-                elif cat == "代付回款":
-                    repay_offset_total += amt
-                elif cat == "工资":
-                    salary_income += amt
-                else:
-                    other_income += amt
-            elif typ == "expense":
-                expense += amt
-                cat = t.get("cat") or "其他"
-                cats[cat] = cats.get(cat, 0.0) + amt
-                if cat in NON_CORE_CATS or (cat != "住房" and amt >= LARGE_NON_CORE_THRESHOLD):
-                    non_core_expense += amt
-                else:
-                    core_expense += amt
-            elif typ == "refund":
-                expense -= amt
-                cat = t.get("cat") or "其他"
-                cats[cat] = cats.get(cat, 0.0) - amt
-                merch = (t.get("merchant") or "").strip()
-                inherits_non_core = any(
-                    (e.get("cat") or "其他") == cat
-                    and float(e["amount"]) + 0.005 >= amt
-                    and ((merch and (e.get("merchant") or "").strip() == merch)
-                         or _is_masked_merchant(merch) or _is_masked_merchant(e.get("merchant")))
-                    for e in non_core_exps
-                )
-                if cat in NON_CORE_CATS or (cat != "住房" and amt >= LARGE_NON_CORE_THRESHOLD) or inherits_non_core:
-                    non_core_expense -= amt
-                else:
-                    core_expense -= amt
-            elif typ == "investment":
-                kind = _inv_kind(t)
-                if kind == "buy":
-                    inv_buy += amt
-                elif kind == "sell":
-                    inv_sell += amt
-        m_allow, m_reimb = _split_reimb_allowance(m_raw_reimb, rules)
-        salary_income += m_allow
-        reimb_allow_total += m_allow
-        reimb_total += m_reimb
-    n = len(keys)
-    if n == 0:
-        return {
-            "as_of": None, "months": 0, "partial": True,
-            "income_total": 0.0, "expense_total": 0.0,
-            "salary_income_total": 0.0, "other_income_total": 0.0,
-            "reimbursement_total": 0.0, "reimb_allowance_total": 0.0,
-            "repay_offset_total": 0.0,
-            "gross_income_total": 0.0, "gross_expense_total": 0.0,
-            "core_expense_total": 0.0, "non_core_expense_total": 0.0,
-            "inv_buy_total": 0.0, "inv_sell_total": 0.0, "inv_net_total": 0.0,
-            "income_month_avg": 0.0, "expense_month_avg": 0.0,
-            "core_expense_month_avg": 0.0, "core_spend_alert": False, "core_spend_note": "",
-            "annualized_income": 0.0, "annualized_salary": 0.0, "annualized_expense": 0.0,
-            "categories": {}, "months_list": [],
-        }
-    income_net = salary_income + other_income
-    expense_net = max(0.0, expense - reimb_total - repay_offset_total)
-    travel_cat = max(0.0, cats.get("旅行", 0.0))
-    reimb_non_core = min(reimb_total, travel_cat)
-    reimb_core = reimb_total - reimb_non_core
-    core_after_reimb = max(0.0, core_expense - reimb_core)
-    non_core_after_reimb = max(0.0, non_core_expense - reimb_non_core)
-    offset_non_core = min(repay_offset_total, non_core_after_reimb)
-    offset_core = repay_offset_total - offset_non_core
-    non_core_expense_net = max(0.0, non_core_after_reimb - offset_non_core)
-    core_expense_net = max(0.0, core_after_reimb - offset_core)
-
-    avg_in, avg_exp = income_net / n, expense_net / n
-    core_avg = round(core_expense_net / n, 2)
-    thresh = _core_spend_threshold()
-    core_alert = bool(n >= 3 and core_avg > thresh)
-    core_note = (f"近 {n} 个月核心消费月均 ¥{core_avg:,.0f} > ¥{thresh:,.0f}，建议重算 FI 支出基线"
-                 if core_alert else "")
-    return {
-        "as_of": keys[-1],
-        "months": n,
-        "partial": n < months,
-        "income_total": round(income_net, 2),
-        "expense_total": round(expense_net, 2),
-        "salary_income_total": round(salary_income, 2),
-        "other_income_total": round(other_income, 2),
-        "reimbursement_total": round(reimb_total, 2),
-        "reimb_allowance_total": round(reimb_allow_total, 2),
-        "repay_offset_total": round(repay_offset_total, 2),
-        "gross_income_total": round(income_net + reimb_total + repay_offset_total, 2),
-        "gross_expense_total": round(expense, 2),
-        "core_expense_total": round(core_expense_net, 2),
-        "non_core_expense_total": round(non_core_expense_net, 2),
-        "inv_buy_total": round(inv_buy, 2),
-        "inv_sell_total": round(inv_sell, 2),
-        "inv_net_total": round(inv_buy - inv_sell, 2),
-        "income_month_avg": round(avg_in, 2),
-        "expense_month_avg": round(avg_exp, 2),
-        "core_expense_month_avg": core_avg,
-        "core_spend_alert": core_alert,
-        "core_spend_note": core_note,
-        "annualized_income": round(avg_in * 12, 2),
-        "annualized_salary": round(salary_income / n * 12, 2),
-        "annualized_expense": round(avg_exp * 12, 2),
-        "categories": {k: round(v, 2) for k, v in cats.items() if abs(v) > 0.004},
-        "months_list": keys,
-    }
-
-
-def investment_reconcile(dca_plan, month=None):
-    """按支付宝投资流水与定投计划做月度金额对账告警（不推份额）。"""
-    ms = all_months()
-    if not ms:
-        return {"alert": False, "status": "no_data", "month": None}
-    m = month if (month and month in ms) else ms[-1]
-    txns = [t for t in _load_month_cached(m).get("transactions", [])
-            if not t.get("dup_of") and t.get("type") == "investment" and t.get("platform") == "支付宝"]
-    buy = sell = 0.0
-    for t in txns:
-        kind = _inv_kind(t)
-        amt = float(t.get("amount") or 0)
-        if kind == "buy":
-            buy += amt
-        elif kind == "sell":
-            sell += amt
-    expected = sum(float(it.get("amount", 0)) for it in (dca_plan or {}).get("items", []))
-    start_ym = ((dca_plan or {}).get("start") or "")[:7]
-    if start_ym and m < start_ym:
-        return {
-            "alert": False,
-            "status": "pre_dca",
-            "month": m,
-            "actual_buy": round(buy, 2),
-            "actual_sell": round(sell, 2),
-            "expected_buy": round(expected, 2),
-            "diff": 0.0,
-            "message": "",
-        }
-    diff = round(buy - expected, 2)
-    alert = bool(abs(diff) > 50.0 or sell > 0.0)
-    parts = []
-    if abs(diff) > 50.0:
-        parts.append(f"支付宝买入 ¥{buy:,.0f} 与定投计划 ¥{expected:,.0f} 相差 {diff:+,.0f}")
-    if sell > 0.0:
-        parts.append(f"存在赎回 ¥{sell:,.0f}")
-    msg = f"{m} " + "、".join(parts) + "，请去投资页「校准」核对份额" if alert else ""
-    return {
-        "alert": alert,
-        "status": "checked",
-        "month": m,
-        "actual_buy": round(buy, 2),
-        "actual_sell": round(sell, 2),
-        "expected_buy": round(expected, 2),
-        "diff": diff,
-        "message": msg,
-    }
-
-
-DASH_EXPENSE_CATS = ["房租", "网购日用", "旅行", "通勤交通", "餐饮",
-                     "人情往来", "水电燃气", "通讯", "娱乐/医疗/其他"]
-EXPENSE_MAP = {
-    "住房": "房租",
-    "餐饮": "餐饮",
-    "购物": "网购日用", "日用": "网购日用", "订阅服务": "网购日用",
-    "交通": "通勤交通",
-    "旅行": "旅行",
-    "人情往来": "人情往来",
-    "水电燃气": "水电燃气",
-    "通讯": "通讯",
-    "娱乐": "娱乐/医疗/其他", "医疗": "娱乐/医疗/其他",
-    "学习": "娱乐/医疗/其他", "其他": "娱乐/医疗/其他",
-}
-
-
-def dashboard_cashflow(months=12):
-    """生成写入 data.json.cashflow_actual 的结构；无数据时返回 None。"""
-    cf = rolling_cashflow(months)
-    n = cf.get("months") or 0
-    if n <= 0:
-        return None
-    cats = {k: 0.0 for k in DASH_EXPENSE_CATS}
-    for cat, amt in (cf.get("categories") or {}).items():
-        cats[EXPENSE_MAP.get(cat, "娱乐/医疗/其他")] += amt
-    cf["expenses"] = sorted(
-        [{"name": k, "value": round(v / n * 12, 2)} for k, v in cats.items() if abs(v) > 0.004],
-        key=lambda x: -x["value"],
-    )
-    cf["note"] = (f"按已导入 {n} 个月折算；满 12 个月后改为真实 12 个月合计"
-                  if cf.get("partial") else "近 12 个月记账实际")
-    return cf
-
-
-def pending_counts():
-    """返回最新月份的待分类、未核对银行转出与待确认公司其他款项计数（纯标准库）。"""
-    ms = all_months()
-    if not ms:
-        return {"pending": 0, "unconfirmed": 0, "unreviewed_reimb": 0, "month": None}
-    m = ms[-1]
-    txns = [t for t in _load_month_cached(m).get("transactions", []) if not t.get("dup_of")]
-    pending = sum(1 for t in txns if t.get("type") == "expense" and (not t.get("cat") or t.get("cat") == "其他"))
-    unconfirmed = sum(1 for t in txns if t.get("type") == "transfer" and is_bank_platform(t.get("platform")) and t.get("raw_cat") == "充值")
-    rules = load_rules()
-    unreviewed_reimb = sum(1 for t in txns if _is_unreviewed_reimb(t, rules))
-    return {"pending": pending, "unconfirmed": unconfirmed, "unreviewed_reimb": unreviewed_reimb, "month": m}
-
 
 def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", pay="手动记账"):
     """手动录入单笔日常收支（现金/AA 等补充流水）。"""
@@ -1380,23 +1122,6 @@ def update_txn(month, tid, cat=None, note=None, remember=False, apply_same_merch
         return _update_txn(month, tid, cat=cat, note=note, remember=remember,
                            apply_same_merchant=apply_same_merchant)
 
-
-def _apply_cat_to_txn(t, cat, rules):
-    t["cat"] = cat
-    t["manual"] = True
-    if cat == "投资":
-        t["type"] = "investment"
-    elif cat == "还款":
-        t["type"] = "repayment"
-    elif cat == "退款":
-        t["type"] = "refund"
-    elif cat == "内部划转":
-        t["type"] = "transfer"
-    elif cat in rules["spend_categories"]:
-        if t.get("type") != "refund":
-            t["type"] = "expense"
-    elif cat in rules["income_categories"]:
-        t["type"] = "income"
 
 
 def _update_txn(month, tid, cat=None, note=None, remember=False, apply_same_merchant=False):
@@ -1452,153 +1177,247 @@ def unlink_dup(month, tid):
         return {"ok": True, "changed": True}
 
 
-# ---------------- 清洗 / 覆盖率 / 周期雷达 / 预算 / 批量 ----------------
-
-_MERCHANT_PREFIX_RE = re.compile(r"^(?:微信转账|财付通|支付宝|微信支付|美团支付|网联清算)\s*[-—:：]\s*")
-_MERCHANT_NOISE_RE = re.compile(r"(?:\(\d{4,}\)|（\d{4,}）|第\d+分店|\b\d{6,}\b)")
+# ---------------- 规则管理 / 预算 / 批量 ----------------
 
 
-def clean_merchant(name):
-    """确定性商家名清洗：去除通道前缀、长串单号/尾号与多余空白。"""
-    raw = str(name or "").strip()
-    if not raw:
-        return ""
-    s = _MERCHANT_PREFIX_RE.sub("", raw)
-    s = _MERCHANT_NOISE_RE.sub(" ", s)
-    s = re.sub(r"\s+", " ", s).strip(" -—_/|·")
-    return s if len(s) >= 2 else raw
+def _all_allowed_categories(rules):
+    out = []
+    for k in ("spend_categories", "income_categories", "non_spend_categories"):
+        for c in (rules.get(k) or []):
+            if c not in out:
+                out.append(c)
+    return out
 
 
-COVERAGE_CHANNELS = ("微信支付", "支付宝", PLATFORM_BANK)
+def get_last_import_batch():
+    """返回最近一次仍存在流水的导入批次摘要，供一键撤销使用。"""
+    batches = {}
+    counts = {}
+    for m in all_months():
+        data = _load_month_cached(m)
+        for imp in (data.get("imports") or []):
+            bid = imp.get("batch_id")
+            if not bid:
+                continue
+            b = batches.setdefault(bid, {"batch_id": bid, "at": imp.get("at") or "", "months": [], "files": []})
+            if (imp.get("at") or "") > b["at"]:
+                b["at"] = imp.get("at") or ""
+            if m not in b["months"]:
+                b["months"].append(m)
+            for fn in (imp.get("files") or []):
+                if fn not in b["files"]:
+                    b["files"].append(fn)
+        for t in (data.get("transactions") or []):
+            bid = t.get("batch_id")
+            if bid:
+                counts[bid] = counts.get(bid, 0) + 1
+    alive = []
+    for bid, b in batches.items():
+        cnt = counts.get(bid, 0)
+        if cnt > 0:
+            b["count"] = cnt
+            alive.append(b)
+    if not alive:
+        return None
+    alive.sort(key=lambda x: (x["at"], x["batch_id"]), reverse=True)
+    return alive[0]
 
 
-def coverage(months=12):
-    """统计近 N 个自然月 × 3 渠道（微信/支付宝/银行卡）账单覆盖率与缺漏。"""
-    ms = all_months()
-    if not ms:
-        return {"months": [], "channels": list(COVERAGE_CHANNELS), "total_slots": 0, "covered_slots": 0, "missing_items": []}
-    picked = ms[-months:]
-    rows = []
-    missing_items = []
-    total_slots = covered_slots = 0
-    for m in picked:
-        counts = {c: 0 for c in COVERAGE_CHANNELS}
-        for t in _load_month_cached(m).get("transactions", []):
-            p = t.get("platform")
-            if is_bank_platform(p):
-                counts[PLATFORM_BANK] += 1
-            elif p in counts:
-                counts[p] += 1
-        missing = [c for c in COVERAGE_CHANNELS if counts[c] == 0]
-        total_slots += len(COVERAGE_CHANNELS)
-        covered_slots += len(COVERAGE_CHANNELS) - len(missing)
-        for c in missing:
-            missing_items.append({"month": m, "platform": c})
-        rows.append({"month": m, "counts": counts, "missing": missing})
+def undo_import(batch_id=None):
+    """按 batch_id 整批撤销导入流水，并同步解除被引用银行流水的 dup_of 标记。"""
+    with _WRITE_LOCK:
+        bid = str(batch_id or "").strip()
+        if not bid:
+            last = get_last_import_batch()
+            if not last:
+                raise ValueError("没有可撤销的导入记录")
+            bid = last["batch_id"]
+        months = load_all()
+        removed_ids = {
+            t["id"]
+            for m in months.values()
+            for t in (m.get("transactions") or [])
+            if t.get("batch_id") == bid
+        }
+        if not removed_ids:
+            raise ValueError("未找到该批次的导入流水（可能已撤销）")
+        touched_months = []
+        for mk, data in sorted(months.items()):
+            orig_txns = data.get("transactions") or []
+            orig_imps = data.get("imports") or []
+            new_txns = []
+            changed = False
+            for t in orig_txns:
+                if t.get("batch_id") == bid:
+                    changed = True
+                    continue
+                if t.get("dup_of") in removed_ids:
+                    t["dup_of"] = None
+                    changed = True
+                new_txns.append(t)
+            new_imps = [imp for imp in orig_imps if imp.get("batch_id") != bid]
+            if len(new_imps) != len(orig_imps):
+                changed = True
+            if not changed:
+                continue
+            touched_months.append(mk)
+            data["transactions"] = new_txns
+            data["imports"] = new_imps
+            if not new_txns and not new_imps:
+                p = month_file(mk)
+                if p.exists():
+                    p.unlink()
+                _MONTH_CACHE.pop(str(p), None)
+                _TREND_CACHE["key"] = None
+                _TREND_CACHE["value"] = None
+            else:
+                save_month(data)
+    return {"ok": True, "batch_id": bid, "removed": len(removed_ids), "months": touched_months}
+
+
+def _format_merchant_rules(rules):
+    items = [
+        {"merchant": k, "cat": v, "match": "exact"}
+        for k, v in (rules.get("merchant_overrides") or {}).items()
+    ]
+    items.extend(
+        {"merchant": k, "cat": v, "match": "contains"}
+        for k, v in (rules.get("merchant_contains") or {}).items()
+    )
+    items.sort(key=lambda it: (0 if it["match"] == "exact" else 1, it["merchant"].lower()))
+    return items
+
+
+def list_merchant_rules():
+    """返回已保存的商户分类覆盖规则（精确 + 包含关键词）、自转钱包关键词与可选分类。"""
+    rules = load_rules()
     return {
-        "months": rows,
-        "channels": list(COVERAGE_CHANNELS),
-        "total_slots": total_slots,
-        "covered_slots": covered_slots,
-        "missing_items": missing_items,
+        "ok": True,
+        "rules": _format_merchant_rules(rules),
+        "self_wallet_keywords": list(rules.get("self_wallet_keywords") or []),
+        "categories": _all_allowed_categories(rules),
+        "spend_categories": list(rules.get("spend_categories") or []),
+        "income_categories": list(rules.get("income_categories") or []),
+        "non_spend_categories": list(rules.get("non_spend_categories") or []),
     }
 
 
-_FAST_RECUR_CATS = {"订阅服务", "住房", "通讯"}
-
-
-def detect_recurring(months=12):
-    """识别近 N 个月的周期固定支出，并标出 ≥10% 涨价/变动（参考 Sure RecurringTransaction + PriceChange）。"""
-    rules = _load_rules_cached()
-    dismissed = set(rules.get("recurring_dismissed") or [])
-    keys = all_months()[-months:]
-    if not keys:
-        return {"items": [], "monthly_total": 0.0, "annual_total": 0.0, "dismissed_count": len(dismissed)}
-
-    by_merch = {}
-    for m in keys:
-        for t in _load_month_cached(m).get("transactions", []):
-            if t.get("dup_of") or t.get("type") != "expense":
-                continue
-            amt = float(t.get("amount") or 0)
-            if amt < 5.0:
-                continue
-            raw_m = (t.get("merchant") or "").strip()
-            if _is_masked_merchant(raw_m):
-                continue
-            cm = clean_merchant(raw_m)
-            if len(cm) < 2:
-                continue
-            by_merch.setdefault(cm, []).append((m, t.get("date") or "", amt, t.get("cat") or "其他"))
-
-    items = []
-    for cm, txns in by_merch.items():
-        txns.sort(key=lambda x: x[1])
-        clusters = []
-        for row in txns:
-            amt = row[2]
-            placed = False
-            for cl in clusters:
-                med = statistics.median(x[2] for x in cl)
-                if med > 0 and abs(amt - med) / med <= 0.15:
-                    cl.append(row)
-                    placed = True
-                    break
-            if not placed:
-                clusters.append([row])
-
-        for cl in clusters:
-            distinct_months = sorted({x[0] for x in cl})
-            cats = Counter(x[3] for x in cl)
-            top_cat = cats.most_common(1)[0][0]
-            min_m = 2 if top_cat in _FAST_RECUR_CATS else 3
-            if len(distinct_months) < min_m:
-                continue
-            # 取每月最新一笔做价格对比，避免同月重复扣款干扰
-            per_month = {}
-            for row in cl:
-                per_month[row[0]] = row
-            seq = [per_month[mm] for mm in sorted(per_month)]
-            med_amt = round(statistics.median(x[2] for x in seq), 2)
-            key = f"{cm}|{int(round(med_amt))}"
-            if key in dismissed:
-                continue
-            latest_m, latest_d, latest_amt, _ = seq[-1]
-            price_change_pct = None
-            if len(seq) >= 3:
-                prev_med = statistics.median(x[2] for x in seq[:-1])
-                if prev_med > 0:
-                    price_change_pct = round((latest_amt - prev_med) / prev_med * 100, 1)
-            price_alert = bool(price_change_pct is not None and abs(price_change_pct) >= 10.0)
-            days = []
-            for _, ds, _, _ in seq:
+def save_merchant_rule(merchant, cat, apply_existing=False, match="exact"):
+    """新增或更新单条商户分类规则（exact 或 contains）；可选同步刷新历史未手动改过的流水。"""
+    key = str(merchant or "").strip()
+    if not key:
+        raise ValueError("请填写商家名称或关键词")
+    mode = str(match or "exact").strip().lower()
+    if mode not in ("exact", "contains"):
+        raise ValueError("无效的匹配模式")
+    cat = str(cat or "").strip()
+    with _WRITE_LOCK:
+        rules = load_rules()
+        allowed = set(_all_allowed_categories(rules))
+        if cat not in allowed:
+            raise ValueError(f"无效分类: {cat}")
+        bucket = "merchant_contains" if mode == "contains" else "merchant_overrides"
+        rules.setdefault(bucket, {})[key] = cat
+        save_rules(rules)
+        updated_txns = 0
+        if apply_existing:
+            exact_ov = rules.get("merchant_overrides") or {}
+            amt_filter = None
+            match_merch = key
+            if mode == "exact" and "|" in key:
+                parts = key.rsplit("|", 1)
                 try:
-                    days.append(int(ds[8:10]))
-                except (ValueError, IndexError):
-                    pass
-            typical_day = int(round(statistics.median(days))) if days else 1
-            items.append({
-                "key": key,
-                "merchant": cm,
-                "category": top_cat,
-                "months_count": len(distinct_months),
-                "median_amount": med_amt,
-                "latest_amount": round(latest_amt, 2),
-                "latest_date": latest_d,
-                "typical_day": typical_day,
-                "price_change_pct": price_change_pct,
-                "price_alert": price_alert,
-                "annual_est": round(latest_amt * 12, 2),
-            })
+                    amt_filter = round(float(parts[1]), 2)
+                    match_merch = parts[0]
+                except ValueError:
+                    amt_filter = None
+            key_low = key.lower()
+            for m in all_months():
+                data = load_month(m)
+                hit = False
+                for t in data.get("transactions", []):
+                    if t.get("dup_of") or t.get("manual"):
+                        continue
+                    tm = (t.get("merchant") or "").strip()
+                    if mode == "exact":
+                        if tm != match_merch:
+                            continue
+                        if amt_filter is not None and abs(float(t.get("amount") or 0) - amt_filter) > 0.005:
+                            continue
+                    else:
+                        if not tm or key_low not in tm.lower():
+                            continue
+                        amt_key = f"{tm}|{float(t.get('amount') or 0):.2f}"
+                        if amt_key in exact_ov or tm in exact_ov:
+                            continue
+                    _apply_cat_to_txn(t, cat, rules)
+                    t["manual"] = False
+                    updated_txns += 1
+                    hit = True
+                if hit:
+                    save_month(data)
+        items = _format_merchant_rules(rules)
+    return {"ok": True, "rules": items, "updated_txns": updated_txns}
 
-    items.sort(key=lambda x: (x["price_alert"], x["latest_date"], x["latest_amount"]), reverse=True)
-    monthly_total = round(sum(x["latest_amount"] for x in items), 2)
-    return {
-        "items": items,
-        "monthly_total": monthly_total,
-        "annual_total": round(monthly_total * 12, 2),
-        "dismissed_count": len(dismissed),
-    }
+
+def delete_merchant_rule(merchant, match="exact"):
+    """删除单条已保存的商户分类规则（exact 或 contains）。"""
+    key = str(merchant or "").strip()
+    if not key:
+        raise ValueError("缺少商家名称")
+    mode = str(match or "exact").strip().lower()
+    if mode not in ("exact", "contains"):
+        raise ValueError("无效的匹配模式")
+    bucket = "merchant_contains" if mode == "contains" else "merchant_overrides"
+    with _WRITE_LOCK:
+        rules = load_rules()
+        d = dict(rules.get(bucket) or {})
+        removed = d.pop(key, None) is not None
+        if removed:
+            rules[bucket] = d
+            save_rules(rules)
+        items = _format_merchant_rules(rules)
+    return {"ok": True, "removed": removed, "rules": items}
+
+
+def save_self_wallet_keywords(keywords, apply_existing=False):
+    """保存用户自定义自转钱包关键词；可选同步重算历史非手动流水。"""
+    if not isinstance(keywords, list):
+        raise ValueError("关键词格式错误")
+    cleaned = []
+    seen = set()
+    for raw in keywords:
+        kw = str(raw or "").strip()
+        if kw and kw.lower() not in seen:
+            seen.add(kw.lower())
+            cleaned.append(kw)
+    with _WRITE_LOCK:
+        rules = load_rules()
+        rules["self_wallet_keywords"] = cleaned
+        save_rules(rules)
+        updated_txns = 0
+        if apply_existing and cleaned:
+            for m in all_months():
+                data = load_month(m)
+                hit = False
+                for t in data.get("transactions", []):
+                    if t.get("dup_of") or t.get("manual"):
+                        continue
+                    if t.get("type") not in ("expense", "income"):
+                        continue
+                    m_name = (t.get("merchant") or "").strip()
+                    d_text = f"{t.get('desc') or ''} {t.get('raw_cat') or ''}"
+                    if t.get("type") == "income" and any(k in d_text for k in ("收益", "利息", "分红")):
+                        continue
+                    if any(k in m_name for k in cleaned):
+                        t["type"] = "transfer"
+                        t["cat"] = "内部划转"
+                        updated_txns += 1
+                        hit = True
+                if hit:
+                    save_month(data)
+    return {"ok": True, "self_wallet_keywords": cleaned, "updated_txns": updated_txns}
+
 
 
 def dismiss_recurring(key):
@@ -1696,4 +1515,3 @@ def delete_manual_txn(month, tid):
         data["transactions"] = [t for t in data["transactions"] if t.get("id") != tid]
         save_month(data)
     return {"ok": True, "month": m, "id": tid}
-    return {"ok": True, "updated": updated}

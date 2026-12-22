@@ -3,3 +3,4 @@ akshare>=1.20
 pywebview>=6.2
 openpyxl>=3.1
 pypdf>=5.0
+cryptography>=42.0

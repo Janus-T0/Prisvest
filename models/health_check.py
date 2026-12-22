@@ -171,14 +171,31 @@ def check_invariants():
             issues.append(f"[ALIPAY_DROPPED_REF] {m} {tid} ¥{t['amount']}")
 
     # 4. Frontend <-> Backend DOM/API/JS/Bundle checks
-    srv_src = (MODELS / "serve_dashboard.py").read_text(encoding="utf-8")
+    srv_src = "\n".join(
+        (MODELS / fname).read_text(encoding="utf-8")
+        for fname in ("serve_dashboard.py", "routes_invest.py", "routes_books.py", "routes_mail.py")
+        if (MODELS / fname).exists()
+    )
     app_src = (MODELS / "app.py").read_text(encoding="utf-8")
     has_node = shutil.which("node") is not None
 
     for tpl_name in ("dashboard.template.html", "books.template.html"):
         html = (ROOT / tpl_name).read_text(encoding="utf-8")
         html_ids = set(re.findall(r'\bid=["\']([^"\']+)["\']', html))
-        js = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
+        ext_js_paths = [
+            ROOT / rel.lstrip("/")
+            for rel in re.findall(r'<script\s+src=["\'](/static/[^"\']+)["\']\s*></script>', html)
+        ]
+        ext_css_paths = [
+            ROOT / rel.lstrip("/")
+            for rel in re.findall(r'<link\s+[^>]*href=["\'](/static/[^"\']+\.css)["\']', html)
+        ]
+        inline_js_list = re.findall(r"<script>(.*?)</script>", html, re.S)
+        ext_js_list = [p.read_text(encoding="utf-8") for p in ext_js_paths if p.exists()]
+        for p in ext_js_paths + ext_css_paths:
+            if not p.exists():
+                issues.append(f"[STATIC_MISSING] {tpl_name}: {p.relative_to(ROOT)}")
+        js = "\n".join(inline_js_list + ext_js_list)
         js_ids = set(re.findall(r"getElementById\(['\"]([^'\"]+)['\"]\)", js)) | set(
             re.findall(r"\$\(['\"]#([A-Za-z0-9_-]+)['\"]\)", js)
         )
@@ -198,25 +215,31 @@ def check_invariants():
         if has_node:
             src_html = srv.render() if tpl_name == "dashboard.template.html" else html
             scripts = re.findall(r"<script>(.*?)</script>", src_html, re.S)
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
-                f.write(scripts[-1])
-                tmp_js = Path(f.name)
-            try:
-                r = subprocess.run(["node", "--check", str(tmp_js)], capture_output=True, text=True)
-                if r.returncode != 0:
-                    issues.append(f"[JS_SYNTAX] {tpl_name}: {r.stderr.strip()}")
-            finally:
-                tmp_js.unlink(missing_ok=True)
+            if scripts:
+                with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
+                    f.write(scripts[-1])
+                    tmp_js = Path(f.name)
+                try:
+                    r = subprocess.run(["node", "--check", str(tmp_js)], capture_output=True, text=True)
+                    if r.returncode != 0:
+                        issues.append(f"[JS_SYNTAX] {tpl_name}: {r.stderr.strip()}")
+                finally:
+                    tmp_js.unlink(missing_ok=True)
+            for p in ext_js_paths:
+                if p.exists():
+                    r = subprocess.run(["node", "--check", str(p)], capture_output=True, text=True)
+                    if r.returncode != 0:
+                        issues.append(f"[JS_SYNTAX] {p.relative_to(ROOT)}: {r.stderr.strip()}")
 
     if has_node:
         issues.extend(_check_rendered_ui(data))
 
-    internal_dir = ROOT / "app" / "FinanceBoard" / "_internal"
-    if internal_dir.exists():
-        for rel in ("dashboard.template.html", "books.template.html", "记账/rules.json"):
-            a, b = ROOT / rel, internal_dir / rel
-            if a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
-                issues.append(f"[BUNDLE_DRIFT] {rel} != _internal/{rel}")
+    for app_dir in (ROOT / "app" / "Prisvest" / "_internal", ROOT / "app" / "FinanceBoard" / "_internal"):
+        if app_dir.exists():
+            for rel in ("dashboard.template.html", "books.template.html", "记账/rules.json"):
+                a, b = ROOT / rel, app_dir / rel
+                if a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
+                    issues.append(f"[BUNDLE_DRIFT] {rel} != {app_dir.parent.name}/_internal/{rel}")
 
     return issues
 
@@ -274,8 +297,20 @@ function makeDom(extraBtns) {
 (async () => {
   // 1. Dashboard rendered checks
   try {
+    const path = require("path");
     const dashHtml = fs.readFileSync(process.env.HC_DASH, "utf-8");
-    const m = dashHtml.match(/<script>([\s\S]*?)<\/script>/);
+    const rootDir = process.env.HC_ROOT || path.dirname(process.env.HC_BOOKS || "");
+    const dashScripts = [];
+    const reDashScript = /<script(?:\s+src=["'](\/static\/[^"']+)["'])?\s*>([\s\S]*?)<\/script>/g;
+    let dm;
+    while ((dm = reDashScript.exec(dashHtml)) !== null) {
+      if (dm[1]) {
+        const fp = path.join(rootDir, dm[1].replace(/^\//, ""));
+        if (fs.existsSync(fp)) dashScripts.push(fs.readFileSync(fp, "utf-8"));
+      } else if (dm[2] && dm[2].trim()) {
+        dashScripts.push(dm[2]);
+      }
+    }
     const data = JSON.parse(fs.readFileSync(process.env.HC_DATA, "utf-8"));
     let btnA, btnB;
     const { els, mkEl, getEl } = makeDom((id, sel) => id === "sankeyTabs" && sel === "button" ? [btnA, btnB] : []);
@@ -287,6 +322,7 @@ function makeDom(extraBtns) {
       setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: () => 0, addEventListener: () => {},
       fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
       localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       navigator: { clipboard: { writeText: () => Promise.resolve() } },
       document: {
         documentElement: mkEl("html"), body: mkEl("body"), activeElement: { tagName: "BODY" },
@@ -298,7 +334,8 @@ function makeDom(extraBtns) {
       window: null, matchMedia: () => ({ matches: false, addEventListener: () => {} }),
     };
     sb.window = sb; sb.location = { href: "http://127.0.0.1:8765/", search: "", pathname: "/" };
-    vm.runInNewContext(m[1], sb);
+    const ctx = vm.createContext(sb);
+    for (const code of dashScripts) vm.runInContext(code, ctx);
 
     for (const [id, el] of els.entries()) {
       const txt = strip(el.textContent || el.innerHTML);
@@ -330,8 +367,20 @@ function makeDom(extraBtns) {
   // 2. Books rendered checks (range mode)
   if (process.env.HC_BOOKS_DATA) {
     try {
+      const path = require("path");
       const booksHtml = fs.readFileSync(process.env.HC_BOOKS, "utf-8");
-      const m = booksHtml.match(/<script>([\s\S]*?)<\/script>/);
+      const rootDir = path.dirname(process.env.HC_BOOKS);
+      const scriptBlocks = [];
+      const reScript = /<script(?:\s+src=["'](\/static\/[^"']+)["'])?\s*>([\s\S]*?)<\/script>/g;
+      let sm;
+      while ((sm = reScript.exec(booksHtml)) !== null) {
+        if (sm[1]) {
+          const fp = path.join(rootDir, sm[1].replace(/^\//, ""));
+          if (fs.existsSync(fp)) scriptBlocks.push(fs.readFileSync(fp, "utf-8"));
+        } else if (sm[2] && sm[2].trim()) {
+          scriptBlocks.push(sm[2]);
+        }
+      }
       const payload = JSON.parse(fs.readFileSync(process.env.HC_BOOKS_DATA, "utf-8"));
       const { els, mkEl, getEl } = makeDom();
       getEl("typeFilter").value = "spend";
@@ -342,6 +391,7 @@ function makeDom(extraBtns) {
         setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: () => 0, addEventListener: () => {},
         fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve(payload) }),
         localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
         document: {
           documentElement: mkEl("html"), body: mkEl("body"), activeElement: { tagName: "BODY" },
           getElementById: id => getEl(id),
@@ -352,7 +402,8 @@ function makeDom(extraBtns) {
         window: null, matchMedia: () => ({ matches: false, addEventListener: () => {} }),
       };
       sb.window = sb; sb.location = { href: "http://127.0.0.1:8765/books", search: "", pathname: "/books" };
-      vm.runInNewContext(m[1], sb);
+      const ctx = vm.createContext(sb);
+      for (const code of scriptBlocks) vm.runInContext(code, ctx);
       await new Promise(r => setImmediate(r));
       await new Promise(r => setImmediate(r));
 
@@ -392,6 +443,7 @@ function makeDom(extraBtns) {
             return str(p)
 
         env = os.environ.copy()
+        env["HC_ROOT"] = str(ROOT)
         env["HC_DASH"] = _write_tmp(dash_html, ".html")
         env["HC_DATA"] = _write_tmp(json.dumps(data, ensure_ascii=False), ".json")
         env["HC_BOOKS"] = str(ROOT / "books.template.html")
@@ -413,14 +465,38 @@ function makeDom(extraBtns) {
     return issues
 
 
+def _project_venv_python():
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return None
+    p = Path(local) / "FinanceModel" / "venv" / "Scripts" / "python.exe"
+    return p if p.exists() else None
+
+
 def run_tests():
     ok_all = True
+    venv_py = _project_venv_python()
+    use_venv = False
+    if venv_py is not None:
+        try:
+            import pandas  # noqa: F401
+        except ImportError:
+            use_venv = Path(sys.executable).resolve() != venv_py.resolve()
+
     for name, test_dir in (("models", MODELS / "tests"), ("记账", LEDGER / "tests")):
-        suite = unittest.defaultTestLoader.discover(str(test_dir))
         print(f"=== unittest: {name} ===")
-        res = unittest.TextTestRunner(verbosity=1).run(suite)
-        if not res.wasSuccessful():
-            ok_all = False
+        if use_venv:
+            r = subprocess.run(
+                [str(venv_py), "-m", "unittest", "discover", "-s", str(test_dir)],
+                cwd=str(ROOT),
+            )
+            if r.returncode != 0:
+                ok_all = False
+        else:
+            suite = unittest.defaultTestLoader.discover(str(test_dir))
+            res = unittest.TextTestRunner(verbosity=1).run(suite)
+            if not res.wasSuccessful():
+                ok_all = False
     return ok_all
 
 

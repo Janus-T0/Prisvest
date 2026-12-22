@@ -316,6 +316,197 @@ class ImportersTest(unittest.TestCase):
             finally:
                 imp.MAX_ZIP_UNCOMPRESSED_BYTES = old_lim
 
+    def test_alipay_xiaohebao_is_transfer_not_expense(self):
+        with tempfile.TemporaryDirectory() as td:
+            rows = [ALIPAY_HEADER, [
+                "2026-12-01 10:00:00", "其他", "支付宝小荷包(?攒亿点点)", "攒钱", "支出",
+                "10150.00", "余额宝", "交易成功", "20261201001", ""
+            ], [
+                "2026-12-02 10:00:00", "其他", "支付宝小荷包(房租与水电)", "转入", "支出",
+                "1550.00", "招商银行储蓄卡(0000)", "交易成功", "20261202001", ""
+            ], [
+                "2026-12-03 10:00:00", "账户存取", "支付宝小荷包(日常)", "资金转出", "收入",
+                "500.00", "余额", "交易成功", "20261203001", ""
+            ], [
+                "2026-12-04 10:00:00", "收入", "支付宝小荷包(日常)", "小荷包收益", "收入",
+                "1.25", "支付宝小荷包(日常)", "交易成功", "20261204001", ""
+            ], [
+                "2026-12-05 10:00:00", "餐饮美食", "星巴克", "咖啡", "支出",
+                "35.00", "支付宝小荷包(日常)", "交易成功", "20261205001", ""
+            ]]
+            p = Path(td) / "alipay_xhb.csv"
+            write_csv(p, rows)
+            out = imp.parse_alipay_csv(p)
+            self.assertEqual([r["type"] for r in out],
+                             ["transfer", "transfer", "transfer", "income", "expense"])
+
+    def _build_aes256_zip(self, zip_path, member_name, data, password):
+        import hashlib
+        import hmac
+        import os
+        import struct
+        import zlib
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        co = zlib.compressobj(6, zlib.DEFLATED, -15)
+        comp = co.compress(data) + co.flush()
+        salt = os.urandom(16)
+        dk = hashlib.pbkdf2_hmac("sha1", password.encode("utf-8"), salt, 1000, 66)
+        enc_key, auth_key, pw_verify = dk[:32], dk[32:64], dk[64:]
+        cipher = Cipher(algorithms.AES(enc_key), modes.ECB()).encryptor()
+        blocks = (len(comp) + 15) // 16
+        ctr_buf = b"".join((1 + i).to_bytes(16, "little") for i in range(blocks))
+        ks = cipher.update(ctr_buf)[:len(comp)]
+        ct = (int.from_bytes(comp, "big") ^ int.from_bytes(ks, "big")).to_bytes(len(comp), "big")
+        mac = hmac.new(auth_key, ct, hashlib.sha1).digest()[:10]
+        payload = salt + pw_verify + ct + mac
+        extra = struct.pack("<HHH2sBH", 0x9901, 7, 2, b"AE", 3, 8)
+        fname = member_name.encode("utf-8")
+        crc = 0
+        lh = struct.pack("<IHHHHHIIIHH", 0x04034B50, 51, 0x0801, 99, 0, 0,
+                         crc, len(payload), len(data), len(fname), len(extra))
+        ch = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 51, 51, 0x0801, 99, 0, 0,
+                         crc, len(payload), len(data), len(fname), len(extra), 0, 0, 0, 0, 0)
+        eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1,
+                           len(ch) + len(fname) + len(extra),
+                           len(lh) + len(fname) + len(extra) + len(payload), 0)
+        Path(zip_path).write_bytes(lh + fname + extra + payload + ch + fname + extra + eocd)
+
+    def _build_zipcrypto_zip(self, zip_path, member_name, data, password):
+        import struct
+        import zlib
+
+        def _crc32_byte(c, b):
+            return (~zlib.crc32(bytes([b]), (~c) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+        def _zipcrypto_encrypt(raw, pwd, check_byte):
+            k0, k1, k2 = 0x12345678, 0x23456789, 0x34567890
+            def upd(b):
+                nonlocal k0, k1, k2
+                k0 = _crc32_byte(k0, b)
+                k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+                k2 = _crc32_byte(k2, (k1 >> 24) & 0xFF)
+            def stream():
+                t = (k2 | 2) & 0xFFFF
+                return ((t * (t ^ 1)) >> 8) & 0xFF
+            for b in pwd.encode("utf-8"):
+                upd(b)
+            hdr = bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, check_byte])
+            out = bytearray()
+            for b in hdr + raw:
+                out.append(b ^ stream())
+                upd(b)
+            return bytes(out)
+
+        crc = zlib.crc32(data) & 0xFFFFFFFF
+        co = zlib.compressobj(6, zlib.DEFLATED, -15)
+        comp = co.compress(data) + co.flush()
+        payload = _zipcrypto_encrypt(comp, password, (crc >> 24) & 0xFF)
+        fname = member_name.encode("utf-8")
+        lh = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0x0801, 8, 0, 0,
+                         crc, len(payload), len(data), len(fname), 0)
+        ch = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0x0801, 8, 0, 0,
+                         crc, len(payload), len(data), len(fname), 0, 0, 0, 0, 0, 0)
+        eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1,
+                           len(ch) + len(fname), len(lh) + len(fname) + len(payload), 0)
+        Path(zip_path).write_bytes(lh + fname + payload + ch + fname + eocd)
+
+    def test_wechat_zip_aes256_encrypted_xlsx(self):
+        import openpyxl
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            xp = d / "wechat.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            for row in [WECHAT_HEADER] + WECHAT_ROWS[:2]:
+                ws.append(row)
+            wb.save(xp)
+            zp = d / "wechat_aes.zip"
+            self._build_aes256_zip(zp, "微信支付账单.xlsx", xp.read_bytes(), "123456")
+
+            with self.assertRaises(imp.PasswordRequiredError) as ctx1:
+                imp.parse_file_with_meta(zp)
+            self.assertFalse(ctx1.exception.wrong_password)
+
+            with self.assertRaises(imp.PasswordRequiredError) as ctx2:
+                imp.parse_file_with_meta(zp, password="wrong")
+            self.assertTrue(ctx2.exception.wrong_password)
+
+            plat, rows, _ = imp.parse_file_with_meta(zp, password="123456")
+            self.assertEqual(plat, imp.PLATFORM_WECHAT)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["amount"], 25.0)
+
+    def test_alipay_zip_zipcrypto_encrypted_csv(self):
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            csv.writer(buf).writerows([ALIPAY_HEADER] + ALIPAY_ROWS[:2])
+            zp = Path(td) / "alipay_enc.zip"
+            self._build_zipcrypto_zip(zp, "alipay.csv", buf.getvalue().encode("utf-8-sig"), "abc123")
+
+            with self.assertRaises(imp.PasswordRequiredError) as ctx1:
+                imp.parse_file_with_meta(zp)
+            self.assertFalse(ctx1.exception.wrong_password)
+
+            with self.assertRaises(imp.PasswordRequiredError) as ctx2:
+                imp.parse_file_with_meta(zp, password="bad")
+            self.assertTrue(ctx2.exception.wrong_password)
+
+            plat, rows, _ = imp.parse_file_with_meta(zp, password="abc123")
+            self.assertEqual(plat, imp.PLATFORM_ALIPAY)
+            self.assertEqual(len(rows), 2)
+
+    def test_encrypted_bank_pdf_direct_and_in_zip(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        def make_encrypted_pdf(line, pwd):
+            w = PdfWriter()
+            page = w.add_blank_page(width=612, height=792)
+            font = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            })
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): w._add_object(font)})
+            })
+            stream = DecodedStreamObject()
+            stream.set_data(f"BT /F1 12 Tf 72 720 Td ({line}) Tj ET".encode("latin1"))
+            page[NameObject("/Contents")] = w._add_object(stream)
+            w.encrypt(pwd)
+            buf = io.BytesIO()
+            w.write(buf)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            pdf_bytes = make_encrypted_pdf("2026-11-01 CNY -128.50 10000.00 PAY SHOP", "654321")
+            pdf_p = d / "bank_enc.pdf"
+            pdf_p.write_bytes(pdf_bytes)
+
+            with self.assertRaises(imp.PasswordRequiredError) as ctx1:
+                imp.parse_file_with_meta(pdf_p)
+            self.assertFalse(ctx1.exception.wrong_password)
+
+            with self.assertRaises(imp.PasswordRequiredError) as ctx2:
+                imp.parse_file_with_meta(pdf_p, password="000000")
+            self.assertTrue(ctx2.exception.wrong_password)
+
+            plat, rows, _ = imp.parse_file_with_meta(pdf_p, password="654321")
+            self.assertEqual(plat, imp.PLATFORM_BANK)
+            self.assertEqual(len(rows), 1)
+            self.assertAlmostEqual(rows[0]["amount"], 128.5)
+
+            zp = d / "bank_pdf.zip"
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("stmt.pdf", pdf_bytes)
+            with self.assertRaises(imp.PasswordRequiredError):
+                imp.parse_file_with_meta(zp)
+            plat2, rows2, _ = imp.parse_file_with_meta(zp, password="654321")
+            self.assertEqual(plat2, imp.PLATFORM_BANK)
+            self.assertEqual(len(rows2), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

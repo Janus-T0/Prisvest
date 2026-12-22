@@ -1,0 +1,170 @@
+# -*- coding: utf-8 -*-
+"""投资看板与系统控制 API 路由（从 serve_dashboard.py 拆分）。"""
+import json
+import os
+import re
+import threading
+from urllib.parse import parse_qs
+
+
+def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes):
+    if path == "/api/ping":
+        handler._json({"ok": True})
+        return True
+
+    if path == "/api/update/check":
+        q = parse_qs(parsed.query)
+        force = (q.get("force") or ["0"])[0] == "1"
+        res = updater.check_update(force=force)
+        res["frozen"] = frozen
+        handler._json(res)
+        return True
+
+    if path == "/api/quotes":
+        q = parse_qs(parsed.query)
+        raw_codes = (q.get("codes") or [""])[0]
+        codes = [c.strip() for c in raw_codes.split(",") if c.strip()]
+        valid = [c for c in codes if re.fullmatch(r"[A-Za-z0-9_]{2,20}", c)][:30]
+        if not valid:
+            handler._json({"ok": True, "quotes": {}})
+            return True
+        try:
+            raw_q = fetch_tencent_quotes(valid, timeout=6)
+            out = {k: {"close": v[0], "chg": v[1]} for k, v in raw_q.items()}
+            handler._json({"ok": True, "quotes": out})
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:200]}, 502)
+        return True
+
+    return False
+
+
+def handle_post(
+    handler,
+    path,
+    parsed,
+    body,
+    *,
+    data_path,
+    data_lock,
+    run_refresh,
+    on_wake,
+    on_quit,
+    updater,
+    root,
+    setup_init,
+    save_radars,
+    calibrate,
+    load_json_with_example,
+    atomic_write_json,
+    build_dashboard_data=None,
+):
+    if path == "/api/refresh":
+        q = parse_qs(parsed.query)
+        auto = (q.get("auto") or ["0"])[0] == "1"
+
+        def _snap():
+            try:
+                d = json.loads(data_path.read_text(encoding="utf-8"))
+                return (
+                    (d.get("market") or {}).get("updated"),
+                    (d.get("hero") or {}).get("daily_pnl_date"),
+                    (d.get("hero") or {}).get("fi_base"),
+                )
+            except Exception:
+                return None
+
+        before = _snap()
+        with data_lock:
+            ok, err, skipped = run_refresh(auto=auto)
+        if ok:
+            after = _snap()
+            upd = after[0] if after else None
+            changed = bool(not skipped and before != after)
+            resp = {"ok": True, "updated": upd, "skipped": skipped, "changed": changed}
+            if callable(build_dashboard_data) and (not skipped or not auto):
+                with data_lock:
+                    resp["data"] = build_dashboard_data()
+            handler._json(resp)
+        else:
+            handler._json({"ok": False, "err": err}, 500)
+        return True
+
+    if path == "/api/wake":
+        try:
+            if callable(on_wake):
+                on_wake()
+            handler._json({"ok": True})
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/update/apply":
+        try:
+            out = updater.download_and_apply(root, pid=os.getpid())
+
+            def _quit_soon():
+                try:
+                    if callable(on_quit):
+                        on_quit()
+                    else:
+                        os._exit(0)
+                except Exception:
+                    os._exit(0)
+
+            threading.Timer(0.6, _quit_soon).start()
+            handler._json(out)
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/setup":
+        try:
+            req = json.loads(body.decode("utf-8"))
+            handler._json(setup_init(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/radars":
+        try:
+            req = json.loads(body.decode("utf-8"))
+            handler._json(save_radars(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/calibrate":
+        try:
+            req = json.loads(body.decode("utf-8"))
+            handler._json(calibrate(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/checklist":
+        try:
+            req = json.loads(body.decode("utf-8"))
+            idx = int(req.get("index"))
+            done = bool(req.get("done"))
+            with data_lock:
+                data = load_json_with_example(data_path)
+                items = data.get("checklist") or []
+                if idx < 0 or idx >= len(items):
+                    raise ValueError("清单索引越界")
+                items[idx]["status"] = "done" if done else "pending"
+                atomic_write_json(data_path, data)
+            handler._json({"ok": True, "index": idx, "status": items[idx]["status"]})
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    return False

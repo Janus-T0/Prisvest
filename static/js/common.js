@@ -1,0 +1,628 @@
+/* ---- 全站公共前端工具：转义、隐私模式、Toast、主题切换、无边框窗口与自定义 Tooltip ---- */
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+
+/* ---------- 隐私模式 ---------- */
+const PRIV_KEY = 'prisvest-privacy';
+function setPrivacy(on) {
+  document.documentElement.classList.toggle('privacy-mode', !!on);
+  try { localStorage.setItem(PRIV_KEY, on ? '1' : '0'); } catch (e) {}
+  const btn = document.getElementById('privacyBtn');
+  if (!btn) return;
+  const lbl = btn.querySelector('.btn-label');
+  if (lbl) lbl.textContent = on ? '显示' : '隐私';
+  const ico = btn.querySelector('.ico-priv');
+  if (ico) ico.innerHTML = on
+    ? '<path d="M3 3l18 18"/><path d="M10.6 10.6A2 2 0 0 0 13.4 13.4"/><path d="M9.9 5.1A10.9 10.9 0 0 1 12 5c6 0 10 7 10 7a18.5 18.5 0 0 1-3.2 4.2M6.2 6.2A18.5 18.5 0 0 0 2 12s4 7 10 7a10.4 10.4 0 0 0 5.3-1.5"/>'
+    : '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>';
+}
+try { if (localStorage.getItem(PRIV_KEY) === '1') setPrivacy(true); } catch (e) {}
+
+/* ---------- Toast ---------- */
+function toast(msg, ms = 2200) {
+  const t = document.getElementById('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.classList.add('on');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove('on'), ms);
+}
+
+/* ---------- 侧边栏投资待办徽标文案 ---------- */
+function formatInvestBadge(sb, spOpen) {
+  const todos = (sb && sb.invest_todos) || 0;
+  const alertOn = !!(sb && sb.invest_alert);
+  const radarOn = spOpen !== undefined ? !!spOpen : !!(sb && sb.sp500_open);
+  const extras = (alertOn ? 1 : 0) + (radarOn ? 1 : 0);
+  const n = todos + extras;
+  if (n <= 0) return { n: 0, text: '', title: '', alert: false };
+  const text = todos > 0
+    ? `本月待办 ${todos}${extras > 0 ? '+' : ''}`
+    : (alertOn ? (extras > 1 ? `提醒 ${extras}` : '提醒') : '雷达');
+  const title = [
+    todos ? `${todos} 项本月待办` : '',
+    alertOn ? '触发行情/止盈提醒' : '',
+    radarOn ? 'QDII 雷达出现买入窗口' : '',
+  ].filter(Boolean).join(' · ');
+  return { n, text, title, alert: alertOn };
+}
+
+/* ---------- 统一 Escape 顶层浮层关闭 ---------- */
+const _escHandlers = [];
+function registerEscHandler(fn, priority = 0) {
+  _escHandlers.push({ fn, priority });
+  _escHandlers.sort((a, b) => b.priority - a.priority);
+}
+function registerModalEsc(elOrId, priority = 30, onClose = null) {
+  registerEscHandler(() => {
+    const el = typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
+    if (!el || el.hidden) return false;
+    if (onClose) onClose(el);
+    else el.hidden = true;
+    return true;
+  }, priority);
+}
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  for (const h of _escHandlers) {
+    if (h.fn(e) === true) {
+      e.preventDefault();
+      return;
+    }
+  }
+});
+
+/* ---------- 公共深色切角确认弹窗（替代原生 confirm） ---------- */
+let _uiConfirmState = null;
+function _ensureUiConfirm() {
+  let m = document.getElementById('uiConfirmModal');
+  if (m) return m;
+  m = document.createElement('div');
+  m.id = 'uiConfirmModal';
+  m.className = 'modal';
+  m.hidden = true;
+  m.style.zIndex = '240';
+  m.innerHTML =
+    '<div class="box" style="width:min(440px,92vw)">' +
+    '<div class="modal-head"><h3 id="uiConfirmTitle">确认操作</h3><button type="button" class="modal-x" id="uiConfirmX" aria-label="关闭">×</button></div>' +
+    '<p class="confirm-msg" id="uiConfirmMsg"></p>' +
+    '<div class="foot"><button type="button" id="uiConfirmCancel">取消</button><button type="button" id="uiConfirmOk" class="primary">确认</button></div>' +
+    '</div>';
+  document.body.appendChild(m);
+  if (typeof window._observeModalScroll === 'function') window._observeModalScroll(m);
+  const done = val => {
+    if (!_uiConfirmState) { m.hidden = true; return; }
+    const resolve = _uiConfirmState.resolve;
+    _uiConfirmState = null;
+    m.hidden = true;
+    resolve(val);
+  };
+  m.querySelector('#uiConfirmCancel').addEventListener('click', () => done(false));
+  m.querySelector('#uiConfirmX').addEventListener('click', () => done(false));
+  m.querySelector('#uiConfirmOk').addEventListener('click', () => done(true));
+  m.addEventListener('click', e => { if (e.target === m) done(false); });
+  registerEscHandler(() => {
+    if (!m.hidden && _uiConfirmState) { done(false); return true; }
+    return false;
+  }, 70);
+  return m;
+}
+function uiConfirm(message, opts = {}) {
+  return new Promise(resolve => {
+    const m = _ensureUiConfirm();
+    if (_uiConfirmState) _uiConfirmState.resolve(false);
+    _uiConfirmState = { resolve };
+    m.querySelector('#uiConfirmTitle').textContent = opts.title || '确认操作';
+    m.querySelector('#uiConfirmMsg').textContent = String(message || '');
+    m.querySelector('#uiConfirmCancel').textContent = opts.cancelText || '取消';
+    const okBtn = m.querySelector('#uiConfirmOk');
+    okBtn.textContent = opts.okText || '确认';
+    m.hidden = false;
+    setTimeout(() => { try { okBtn.focus(); } catch (e) {} }, 20);
+  });
+}
+
+/* ---------- 公共滑动分段控件 ---------- */
+const _segUpdaters = [];
+function initSegmented(sel) {
+  const el = document.querySelector(sel);
+  if (!el) return;
+  el.classList.add('seg-sliding');
+  const thumb = document.createElement('i');
+  thumb.className = 'seg-thumb';
+  thumb.setAttribute('aria-hidden', 'true');
+  el.insertBefore(thumb, el.firstChild);
+  const update = () => {
+    const on = el.querySelector('button.on');
+    const ready = !!(on && on.offsetWidth > 0);
+    el.classList.toggle('seg-ready', ready);
+    if (!ready) { thumb.style.opacity = '0'; return; }
+    thumb.style.opacity = '1';
+    thumb.style.width = on.offsetWidth + 'px';
+    thumb.style.transform = `translateX(${on.offsetLeft}px)`;
+  };
+  _segUpdaters.push(update);
+  if (typeof MutationObserver !== 'undefined') {
+    new MutationObserver(update).observe(el, { subtree: true, attributes: true, attributeFilter: ['class'] });
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(update).observe(el);
+  }
+  requestAnimationFrame(update);
+}
+window._syncSegmented = () => _segUpdaters.forEach(fn => fn());
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', window._syncSegmented);
+}
+
+/* ---------- 公共应用内更新检查弹窗 ---------- */
+function initUpdateModal(defaultVersion = '1.0.0') {
+  const btn = document.getElementById('updateBtn');
+  const modal = document.getElementById('updateModal');
+  if (!btn || !modal) return;
+  const lbl = document.getElementById('updLbl');
+  const dot = document.getElementById('updDot');
+  const metaEl = document.getElementById('updMeta');
+  const notesEl = document.getElementById('updNotes');
+  const recheckBtn = document.getElementById('updRecheck');
+  const linkEl = document.getElementById('updReleaseLink');
+  const applyBtn = document.getElementById('updApply');
+  const closeBtn = document.getElementById('updClose');
+  const closeX = document.getElementById('updCloseX');
+  const CACHE_KEY = 'prisvest-upd-check';
+  let lastInfo = null;
+  if (lbl) lbl.textContent = `v${defaultVersion}`;
+
+  const renderInfo = (info) => {
+    lastInfo = info;
+    if (dot) dot.hidden = !(info && info.has_update);
+    if (lbl && info && info.has_update) lbl.textContent = `新版 v${info.latest}`;
+    else if (lbl) lbl.textContent = `v${(info && info.current) || defaultVersion}`;
+    if (!info) return;
+    if (linkEl && info.release_url) linkEl.href = info.release_url;
+    if (linkEl) linkEl.hidden = !!(info && info.no_release);
+    if (!info.ok) {
+      metaEl.innerHTML = `当前版本：<b>v${esc(info.current || defaultVersion)}</b><br>检查失败：${esc(info.err || info.message || '网络异常')}`;
+      notesEl.hidden = true;
+      applyBtn.hidden = true;
+      return;
+    }
+    if (info.has_update) {
+      const tip = info.frozen ? '点击「立即更新并重启」将下载安装包、校验 SHA256 并原地升级（保留全部个人数据）。' : '当前为源码模式，请使用 git pull 更新。';
+      metaEl.innerHTML = `当前版本：<b>v${esc(info.current)}</b> → 最新版本：<b>v${esc(info.latest)}</b><br>${esc(tip)}`;
+      notesEl.textContent = info.notes || '无更新说明';
+      notesEl.hidden = false;
+      applyBtn.hidden = !(info.frozen && info.download_url && info.sha_url);
+      applyBtn.disabled = false;
+      applyBtn.textContent = '立即更新并重启';
+    } else {
+      metaEl.innerHTML = `当前版本：<b>v${esc(info.current || defaultVersion)}</b><br>${esc(info.message || '当前已是最新版本')}`;
+      notesEl.hidden = true;
+      applyBtn.hidden = true;
+    }
+  };
+
+  const runCheck = async (force = false) => {
+    if (force) metaEl.textContent = '正在检查 GitHub Releases…';
+    try {
+      const res = await fetch('/api/update/check' + (force ? '?force=1' : ''));
+      const info = await res.json();
+      try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(info)); } catch (e) {}
+      renderInfo(info);
+    } catch (err) {
+      renderInfo({ ok: false, current: defaultVersion, err: err.message || String(err) });
+    }
+  };
+
+  btn.addEventListener('click', () => {
+    modal.hidden = false;
+    if (lastInfo) renderInfo(lastInfo);
+    else runCheck(false);
+  });
+  recheckBtn.addEventListener('click', () => runCheck(true));
+  closeBtn.addEventListener('click', () => { modal.hidden = true; });
+  if (closeX) closeX.addEventListener('click', () => { modal.hidden = true; });
+  modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
+  registerModalEsc(modal, 45);
+
+  applyBtn.addEventListener('click', async () => {
+    applyBtn.disabled = true;
+    applyBtn.textContent = '下载并校验中…';
+    try {
+      const res = await fetch('/api/update/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const out = await res.json();
+      if (!res.ok || !out.ok) throw new Error(out.err || '更新失败');
+      metaEl.innerHTML = `校验通过，正在重启并应用 <b>v${esc(out.version || '')}</b>…`;
+      applyBtn.textContent = '正在重启…';
+    } catch (err) {
+      metaEl.innerHTML = `更新失败：${esc(err.message || err)}`;
+      applyBtn.disabled = false;
+      applyBtn.textContent = '立即更新并重启';
+    }
+  });
+
+  try {
+    const cached = sessionStorage.getItem(CACHE_KEY);
+    if (cached) renderInfo(JSON.parse(cached));
+    else setTimeout(() => runCheck(false), 2500);
+  } catch (e) {
+    setTimeout(() => runCheck(false), 2500);
+  }
+}
+
+/* ---------- 公共全应用数据备份 / 恢复弹窗 ---------- */
+function initBackupModal(onRestored) {
+  const openBtn = document.getElementById('backupModalBtn');
+  const modal = document.getElementById('backupModal');
+  const closeBtn = document.getElementById('backupModalClose');
+  const exportBtn = document.getElementById('backupBtn');
+  const restoreBtn = document.getElementById('restoreBtn');
+  const fileInput = document.getElementById('restoreFileInput');
+  if (openBtn && modal) {
+    openBtn.addEventListener('click', () => { modal.hidden = false; });
+    if (closeBtn) closeBtn.addEventListener('click', () => { modal.hidden = true; });
+    modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
+    registerModalEsc(modal, 45);
+  }
+  if (exportBtn) {
+    exportBtn.addEventListener('click', async () => {
+      exportBtn.disabled = true;
+      try {
+        const res = await fetch('/api/backup/export');
+        if (!res.ok) {
+          let msg = '导出失败';
+          try { const j = await res.json(); if (j.err) msg = j.err; } catch (e) {}
+          throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const disp = res.headers.get('Content-Disposition') || '';
+        const m = disp.match(/filename="([^"]+)"/);
+        const fname = m ? m[1] : `prisvest_backup_${new Date().toISOString().slice(0, 10)}.zip`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fname;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast('已导出本地备份 ZIP（已排除授权码与账单密码）');
+      } catch (e) {
+        toast('备份导出失败：' + e.message);
+      } finally {
+        exportBtn.disabled = false;
+      }
+    });
+  }
+  if (restoreBtn && fileInput) {
+    restoreBtn.addEventListener('click', () => {
+      fileInput.value = '';
+      fileInput.click();
+    });
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      const ok = await uiConfirm(
+        `确定从「${file.name}」恢复本地数据？\n\n` +
+        '• 按文件覆盖投资配置、分类规则与备份内包含的月份账单\n' +
+        '• 不会删除备份之外本机新增的其他月份账单\n' +
+        '• 覆盖前会自动备份现有文件到本机 backups 目录\n' +
+        '• 本机邮箱授权码与账单密码会完整保留（新机无邮箱配置时自动还原账号外壳）',
+        { title: '恢复本地备份', okText: '确认恢复' }
+      );
+      if (!ok) {
+        fileInput.value = '';
+        return;
+      }
+      restoreBtn.disabled = true;
+      try {
+        const res = await fetch('/api/backup/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/zip' },
+          body: file,
+        });
+        const out = await res.json();
+        if (!res.ok || !out.ok) throw new Error(out.err || '恢复失败');
+        const count = (out.restored || []).length;
+        const shellTip = out.mail_shells_restored > 0
+          ? `，已还原 ${out.mail_shells_restored} 个邮箱账号（请补充授权码）`
+          : '';
+        if (modal) modal.hidden = true;
+        toast(`已恢复 ${count} 个数据文件${shellTip}`, 3200);
+        if (typeof onRestored === 'function') await onRestored(out);
+      } catch (e) {
+        toast('恢复备份失败：' + e.message, 3200);
+      } finally {
+        restoreBtn.disabled = false;
+        fileInput.value = '';
+      }
+    });
+  }
+}
+
+/* ---------- 主题切换（含 View Transition 径向过渡） ---------- */
+const THEME_KEY = 'fplan-theme';
+function isDark() {
+  const el = document.documentElement;
+  return el.getAttribute('data-theme') === 'dark'
+    || (!el.getAttribute('data-theme') && typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches);
+}
+function syncThemeBtn() {
+  const btn = document.getElementById('themeBtn');
+  if (!btn) return;
+  const dark = isDark();
+  const lbl = btn.querySelector('.btn-label');
+  if (lbl) lbl.textContent = dark ? '浅色' : '深色';
+  const ico = btn.querySelector('.ico-theme');
+  if (ico) ico.innerHTML = dark
+    ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>'
+    : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
+}
+let _activeThemeVt = null;
+function runThemeSwitch(applyFn, originEl) {
+  const el = document.documentElement;
+  const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  if (reduced || typeof document.startViewTransition !== 'function') {
+    if (!reduced) {
+      el.classList.add('theme-switching');
+      setTimeout(() => el.classList.remove('theme-switching'), 260);
+    }
+    applyFn();
+    return;
+  }
+  const r = originEl && originEl.getBoundingClientRect ? originEl.getBoundingClientRect() : null;
+  const x = r ? r.left + r.width / 2 : 116;
+  const y = r ? r.top + r.height / 2 : window.innerHeight - 36;
+  const endR = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
+  const finalS = Math.ceil(endR / 0.34) + 16;
+  if (_activeThemeVt) { try { _activeThemeVt.skipTransition(); } catch (e) {} }
+  const vt = document.startViewTransition(applyFn);
+  _activeThemeVt = vt;
+  let downHit = null, downX = 0, downY = 0, nativeClicked = false;
+  const onClick = () => { nativeClicked = true; };
+  const onPointerDown = (e) => {
+    if (_activeThemeVt !== vt) return;
+    if (originEl && originEl.contains && originEl.contains(e.target)) return;
+    downX = e.clientX; downY = e.clientY; nativeClicked = false;
+    const rawEl = document.elementFromPoint ? document.elementFromPoint(e.clientX, e.clientY) : e.target;
+    downHit = rawEl && rawEl.closest
+      ? rawEl.closest('button,a,label,input,select,textarea,summary,[role="button"],[data-fund],[data-id],[data-v],[data-p]')
+      : null;
+    try { vt.skipTransition(); } catch (err) {}
+  };
+  const onPointerUp = (e) => {
+    if (!downHit) return;
+    const target = downHit;
+    const moved = Math.hypot(e.clientX - downX, e.clientY - downY) > 8;
+    downHit = null;
+    if (moved) return;
+    setTimeout(() => {
+      if (nativeClicked || !target.isConnected) return;
+      const tag = (target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+        try { target.focus(); } catch (err) {}
+      } else {
+        try { target.click(); } catch (err) {}
+      }
+    }, 0);
+  };
+  const onWheel = () => {
+    if (_activeThemeVt === vt) { try { vt.skipTransition(); } catch (err) {} }
+  };
+  const onKeyDown = (e) => {
+    if (_activeThemeVt === vt && e.key !== 'd' && e.key !== 'D') {
+      try { vt.skipTransition(); } catch (err) {}
+    }
+  };
+  const cleanup = () => {
+    window.removeEventListener('pointerdown', onPointerDown, true);
+    window.removeEventListener('pointerup', onPointerUp, true);
+    window.removeEventListener('click', onClick, true);
+    window.removeEventListener('wheel', onWheel, true);
+    window.removeEventListener('keydown', onKeyDown, true);
+    if (_activeThemeVt === vt) _activeThemeVt = null;
+  };
+  window.addEventListener('pointerdown', onPointerDown, true);
+  window.addEventListener('pointerup', onPointerUp, true);
+  window.addEventListener('click', onClick, true);
+  window.addEventListener('wheel', onWheel, { capture: true, passive: true });
+  window.addEventListener('keydown', onKeyDown, true);
+  if (vt.finished) vt.finished.finally(cleanup);
+  vt.ready.then(() => {
+    el.animate(
+      [
+        { maskSize: '0px 0px', maskPosition: `${x}px ${y}px`, opacity: 0.35, offset: 0 },
+        { opacity: 1, offset: 0.22 },
+        { maskSize: `${finalS}px ${finalS}px`, maskPosition: `${x - finalS / 2}px ${y - finalS / 2}px`, opacity: 1, offset: 1 }
+      ],
+      { duration: 460, easing: 'cubic-bezier(0.38, 0.0, 0.72, 1.0)', fill: 'both', pseudoElement: '::view-transition-new(root)' }
+    );
+  }).catch(cleanup);
+}
+function applyThemeBtn() {
+  runThemeSwitch(() => {
+    const next = isDark() ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
+    syncThemeBtn();
+  }, document.getElementById('themeBtn'));
+}
+try {
+  const _savedTheme = localStorage.getItem(THEME_KEY);
+  if (_savedTheme) document.documentElement.setAttribute('data-theme', _savedTheme);
+} catch (e) {}
+syncThemeBtn();
+
+/* ---------- 公共基础 UI 交互（主题/隐私/无边框窗口/自定义 Tooltip） ---------- */
+(() => {
+  const tBtn = document.getElementById('themeBtn');
+  if (tBtn) tBtn.addEventListener('click', applyThemeBtn);
+  const pBtn = document.getElementById('privacyBtn');
+  if (pBtn) pBtn.addEventListener('click', () => setPrivacy(!document.documentElement.classList.contains('privacy-mode')));
+  const kClose = document.getElementById('kbdClose');
+  if (kClose) kClose.addEventListener('click', () => {
+    const m = document.getElementById('kbdModal');
+    if (m) m.hidden = true;
+  });
+  const kCloseX = document.getElementById('kbdCloseX');
+  if (kCloseX) kCloseX.addEventListener('click', () => {
+    const m = document.getElementById('kbdModal');
+    if (m) m.hidden = true;
+  });
+  const kModal = document.getElementById('kbdModal');
+  if (kModal) kModal.addEventListener('click', e => { if (e.target === kModal) kModal.hidden = true; });
+  registerModalEsc('kbdModal', 20);
+
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  // Background scroll lock while any modal or drawer is open
+  const syncScrollLock = () => {
+    const anyModal = [...document.querySelectorAll('.modal')].some(m => !m.hidden);
+    const anyDrawer = [...document.querySelectorAll('.drawer')].some(d => d.classList.contains('open'));
+    document.documentElement.classList.toggle('modal-open', anyModal || anyDrawer);
+  };
+  let _scrollMo = null;
+  if (typeof MutationObserver !== 'undefined') {
+    _scrollMo = new MutationObserver(syncScrollLock);
+    document.querySelectorAll('.modal').forEach(m => _scrollMo.observe(m, { attributes: true, attributeFilter: ['hidden'] }));
+    document.querySelectorAll('.drawer').forEach(d => _scrollMo.observe(d, { attributes: true, attributeFilter: ['class'] }));
+  }
+  window._observeModalScroll = el => {
+    if (_scrollMo && el) _scrollMo.observe(el, { attributes: true, attributeFilter: ['hidden'] });
+    syncScrollLock();
+  };
+  syncScrollLock();
+
+  // Frameless desktop window chrome (pywebview only)
+  let winChromeInited = false;
+  function initWinChrome() {
+    if (winChromeInited) return;
+    const api = window.pywebview && window.pywebview.api;
+    if (!api || !api.win_close) return;
+    winChromeInited = true;
+    document.documentElement.classList.add('is-desktop');
+
+    const drag = document.createElement('div');
+    drag.className = 'win-drag';
+    document.body.appendChild(drag);
+
+    const ctrls = document.createElement('div');
+    ctrls.className = 'win-ctrls';
+    ctrls.innerHTML =
+      '<button type="button" data-wc="min" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>' +
+      '<button type="button" data-wc="max" aria-label="最大化"><svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button>' +
+      '<button type="button" class="win-close" data-wc="close" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>';
+    document.body.appendChild(ctrls);
+
+    const maxBtn = ctrls.querySelector('[data-wc="max"]');
+    const syncMaxIcon = isMax => {
+      document.documentElement.classList.toggle('is-max', !!isMax);
+      maxBtn.innerHTML = isMax
+        ? '<svg viewBox="0 0 12 12"><rect x="2" y="3.5" width="6.5" height="6.5" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4 3.5V2.5A1 1 0 0 1 5 1.5h4.5a1 1 0 0 1 1 1V7a1 1 0 0 1-1 1H8.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>'
+        : '<svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
+    };
+    const toggleMax = () => Promise.resolve(api.win_toggle_max()).then(r => { if (r && typeof r.maximized === 'boolean') syncMaxIcon(r.maximized); });
+    ctrls.querySelector('[data-wc="min"]').addEventListener('click', () => api.win_minimize());
+    maxBtn.addEventListener('click', toggleMax);
+    ctrls.querySelector('[data-wc="close"]').addEventListener('click', () => api.win_close());
+
+    [drag, document.querySelector('.sidebar .brand')].forEach(el => {
+      if (!el) return;
+      el.addEventListener('mousedown', e => {
+        if (e.button !== 0 || e.target.closest('button,a,input,select')) return;
+        if (e.detail === 2) { toggleMax(); return; }
+        api.win_drag();
+      });
+    });
+
+    ['n', 's', 'w', 'e', 'nw', 'ne', 'sw', 'se'].forEach(edge => {
+      const h = document.createElement('div');
+      h.className = 'win-edge ' + edge;
+      let resizing = false, raf = 0;
+      h.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        resizing = true;
+        try { h.setPointerCapture(e.pointerId); } catch (err) {}
+        api.win_resize_begin(edge);
+      });
+      h.addEventListener('pointermove', () => {
+        if (!resizing || raf) return;
+        raf = requestAnimationFrame(() => { raf = 0; if (resizing) api.win_resize_move(); });
+      });
+      const stop = () => { resizing = false; };
+      h.addEventListener('pointerup', stop);
+      h.addEventListener('pointercancel', stop);
+      document.body.appendChild(h);
+    });
+  }
+  initWinChrome();
+  window.addEventListener('pywebviewready', initWinChrome);
+
+  // Unified architectural tooltip (replaces native browser title popups)
+  const tipEl = document.getElementById('uiTip');
+  if (tipEl) {
+    let tipTimer = 0, activeTipTarget = null, tipX = 0, tipY = 0;
+    const hideTip = () => {
+      clearTimeout(tipTimer); tipTimer = 0; activeTipTarget = null;
+      tipEl.classList.remove('on', 'has-money');
+    };
+    const placeTip = (cx, cy) => {
+      const tw = tipEl.offsetWidth || 120, th = tipEl.offsetHeight || 28;
+      let left = cx + 12;
+      let top = cy + 16;
+      if (left + tw > window.innerWidth - 8) left = cx - tw - 12;
+      if (top + th > window.innerHeight - 8) top = cy - th - 12;
+      left = Math.max(8, Math.min(window.innerWidth - tw - 8, left));
+      top = Math.max(8, Math.min(window.innerHeight - th - 8, top));
+      tipEl.style.left = Math.round(left) + 'px';
+      tipEl.style.top = Math.round(top) + 'px';
+    };
+    const promoteTitles = (node) => {
+      let cur = node && node.nodeType === 1 ? node : null;
+      while (cur && cur.nodeType === 1) {
+        if (cur.hasAttribute && cur.hasAttribute('title')) {
+          const v = cur.getAttribute('title');
+          if (v) cur.setAttribute('data-tip', v);
+          cur.removeAttribute('title');
+        }
+        cur = cur.parentElement;
+      }
+    };
+    document.addEventListener('mouseover', e => {
+      tipX = e.clientX; tipY = e.clientY;
+      promoteTitles(e.target);
+      const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      if (!t) { hideTip(); return; }
+      if (t === activeTipTarget) return;
+      hideTip();
+      activeTipTarget = t;
+      const txt = t.getAttribute('data-tip') || '';
+      if (!txt) return;
+      tipTimer = setTimeout(() => {
+        if (activeTipTarget !== t) return;
+        tipEl.textContent = txt;
+        tipEl.classList.toggle('has-money', /[¥元]/.test(txt));
+        tipEl.style.left = '-9999px';
+        tipEl.style.top = '-9999px';
+        tipEl.classList.add('on');
+        placeTip(tipX, tipY);
+      }, 180);
+    }, true);
+    document.addEventListener('mousemove', e => {
+      if (!activeTipTarget) return;
+      tipX = e.clientX; tipY = e.clientY;
+      if (tipEl.classList.contains('on')) placeTip(tipX, tipY);
+    }, true);
+    document.addEventListener('mouseout', e => {
+      if (!activeTipTarget) return;
+      const rel = e.relatedTarget;
+      if (rel && activeTipTarget.contains && activeTipTarget.contains(rel)) return;
+      hideTip();
+    }, true);
+    document.addEventListener('pointerdown', hideTip, true);
+    document.addEventListener('keydown', hideTip, true);
+    window.addEventListener('scroll', hideTip, true);
+    window.addEventListener('blur', hideTip);
+  }
+})();

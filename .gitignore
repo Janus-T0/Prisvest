@@ -5,7 +5,10 @@ models/config.json
 记账/rules.json
 记账/data/
 记账/原始账单/
+backups/
+prisvest_backup_*.zip
 models/reports/
+*.lock
 
 # 本地打包与缓存
 app/
@@ -31,3 +34,4 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+.codegraph/

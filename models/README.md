@@ -20,7 +20,7 @@
 ## 看板（桌面应用）
 
 双击桌面 `Prisvest`。左侧书签栏切换「投资 / 记账」，记账的使用说明见 `../记账/README.md`。
-**可选独立 exe**：运行 `build_exe.bat` 后生成 `..\app\FinanceBoard\FinanceBoard.exe`，不依赖本机 Python/venv；数据仍读写项目根目录。
+**可选独立 exe**：运行 `build_exe.bat` 后生成 `..\app\Prisvest\Prisvest.exe`（轻量版；加 `--standalone` 为完整免 venv 版，输出到 `..\dist\Prisvest\Prisvest.exe`）；数据仍读写项目根目录。
 源码入口 `app.py` 保留开发/启动，`launch_app.vbs`、`start_app.bat` 会优先启动 exe。
 快捷方式由 `setup.bat` 自动创建；若杀软拦截未签名 exe，把它加入白名单即可。
 
@@ -29,7 +29,7 @@
 打包后自检（确认账单解析依赖完整）：
 
 ```
-app\FinanceBoard\FinanceBoard.exe --selftest
+app\Prisvest\Prisvest.exe --selftest
 ```
 
 结果写到 `%LOCALAPPDATA%\FinanceModel\app.log`，会实际解析 `记账\原始账单` 里的 xlsx/pdf/csv 并记录行数。`_internal\记账\rules.json` 是记账规则的兜底副本（外部规则缺失时使用），看板规则仍在 `models\config.json`。
@@ -84,7 +84,7 @@ app\FinanceBoard\FinanceBoard.exe --selftest
 | `requirements.txt` | 依赖清单 |
 | `setup.bat` | 一次性建环境 + 创建桌面快捷方式 |
 | `app.py` / `launch_app.vbs` / `start_app.bat` | 看板源码入口（备用） |
-| `../app/FinanceBoard/` | 打包好的独立 exe，桌面正式入口 |
+| `../app/Prisvest/` | 轻量本地版打包目录（`build_exe.bat` 输出） |
 | `build_exe.bat` | 重新打包 exe（改完页面/代码后双击，约 1 分钟） |
 | `run.bat` | 日常运行 |
 

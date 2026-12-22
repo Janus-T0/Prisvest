@@ -444,7 +444,10 @@ class FinanceCoreTest(unittest.TestCase):
         self.assertGreater(cfg["post_fi"]["start_age"], 23)
 
     def test_dashboard_template_no_hardcoded_stale_rules(self):
-        tpl = (um.BASE.parent / "dashboard.template.html").read_text(encoding="utf-8")
+        root = um.BASE.parent
+        tpl = (root / "dashboard.template.html").read_text(encoding="utf-8")
+        for p in sorted((root / "static" / "js").glob("dash_*.js")):
+            tpl += "\n" + p.read_text(encoding="utf-8")
         for stale in ("名义 5.8%", "名义 6.2%", "总权益目标 52%", "恢复 80%", "<20% 可多买", "Math.round(PF.early_rate*100)", "FI 基数 × 4%"):
             self.assertNotIn(stale, tpl)
 
@@ -524,7 +527,10 @@ class FinanceCoreTest(unittest.TestCase):
             finally:
                 md.CACHE_DIR = old_dir
 
-        tpl = (um.BASE.parent / "dashboard.template.html").read_text(encoding="utf-8")
+        root = um.BASE.parent
+        tpl = (root / "dashboard.template.html").read_text(encoding="utf-8")
+        for p in sorted((root / "static" / "js").glob("dash_*.js")):
+            tpl += "\n" + p.read_text(encoding="utf-8")
         self.assertIn("maybeAutoRefresh", tpl)
         self.assertIn("fplan-auto-refresh-ts", tpl)
 
@@ -1112,6 +1118,35 @@ class FinanceCoreTest(unittest.TestCase):
         self.assertEqual(called_args, [sys.executable, "--update-market", "--force-nav"])
         self.assertEqual(m_run.call_args[1]["env"]["FINANCE_ROOT"], str(sd.ROOT))
 
+    def test_file_lock_reentrant_and_concurrent_writes(self):
+        import json
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+        import safeio
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "counter.json"
+            safeio.atomic_write_json(target, {"n": 0})
+
+            # Re-entrant lock in same thread must not deadlock
+            with safeio.file_lock(target):
+                with safeio.file_lock(target):
+                    safeio.atomic_write_json(target, {"n": 1})
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["n"], 1)
+
+            # Concurrent read-modify-write across 6 threads x 8 iterations = 48 increments
+            def worker(_):
+                for _ in range(8):
+                    with safeio.file_lock(target):
+                        obj = json.loads(target.read_text(encoding="utf-8"))
+                        obj["n"] += 1
+                        safeio.atomic_write_json(target, obj)
+
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                list(ex.map(worker, range(6)))
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["n"], 49)
+
+
     def test_resolve_with_example_frozen_meipass_fallback(self):
         import tempfile
         from unittest import mock
@@ -1434,6 +1469,59 @@ class FinanceCoreTest(unittest.TestCase):
             slip_sha = hashlib.sha256(zp_slip.read_bytes()).hexdigest()
             with self.assertRaises(ValueError):
                 updater.stage_update_zip(zp_slip, slip_sha, td_p / "s_slip")
+
+    def test_api_refresh_returns_dashboard_data_for_inplace_update(self):
+        import json
+        import tempfile
+        import threading
+        from urllib.parse import urlparse
+        import routes_invest
+        import safeio
+
+        with tempfile.TemporaryDirectory() as td:
+            data_p = Path(td) / "data.json"
+            sample = {
+                "market": {"updated": "2026-12-22 15:00:00", "groups": []},
+                "hero": {"fi_base": 1000, "daily_pnl_date": "2026-12-21"},
+                "assets": [],
+                "sidebar_badges": {"invest_todos": 2},
+            }
+            data_p.write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
+
+            class _FakeHandler:
+                def __init__(self):
+                    self.status = None
+                    self.payload = None
+                def _json(self, obj, code=200):
+                    self.status = code
+                    self.payload = obj
+
+            h = _FakeHandler()
+            handled = routes_invest.handle_post(
+                h,
+                "/api/refresh",
+                urlparse("/api/refresh"),
+                b"{}",
+                data_path=data_p,
+                data_lock=threading.RLock(),
+                run_refresh=lambda auto=False: (True, "", False),
+                on_wake=None,
+                on_quit=None,
+                updater=None,
+                root=Path(td),
+                setup_init=None,
+                save_radars=None,
+                calibrate=None,
+                load_json_with_example=safeio.load_json_with_example,
+                atomic_write_json=safeio.atomic_write_json,
+                build_dashboard_data=lambda: json.loads(data_p.read_text(encoding="utf-8")),
+            )
+            self.assertTrue(handled)
+            self.assertEqual(h.status, 200)
+            self.assertTrue(h.payload["ok"])
+            self.assertIn("data", h.payload)
+            for k in ("market", "assets", "hero", "sidebar_badges"):
+                self.assertIn(k, h.payload["data"])
 
 
 if __name__ == "__main__":

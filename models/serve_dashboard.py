@@ -43,7 +43,11 @@ def _inject_session_token(html_str):
     return snippet + html_str
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import routes_books  # noqa: E402
+import routes_invest  # noqa: E402
+import routes_mail  # noqa: E402
 import updater  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
 from safeio import (  # noqa: E402
     QDII_RADAR_PRESETS,
     asset_category,
@@ -53,6 +57,7 @@ from safeio import (  # noqa: E402
     fetch_fund_lsjz,
     fetch_qdii_radar,
     fetch_tencent_quotes,
+    file_lock,
     format_signal_note,
     load_json_with_example,
     parse_iso_date_prefix,
@@ -84,15 +89,31 @@ TPL = _resource("dashboard.template.html")
 BOOKS = _resource("books.template.html")
 CFG = BASE / "config.json"
 PORT = 8765
-_DATA_LOCK = threading.Lock()
+_DATA_LOCK = threading.RLock()
 ON_WAKE = None
 ON_QUIT = None
+
+
+@contextmanager
+def _data_write_lock(include_cfg=False):
+    """同时获取进程内可重入锁与跨进程文件锁，保护 data.json（及可选 config.json）。"""
+    with _DATA_LOCK:
+        if include_cfg:
+            with file_lock(DATA), file_lock(CFG):
+                yield
+        else:
+            with file_lock(DATA):
+                yield
 
 sys.path.insert(0, str(ROOT / "记账"))
 try:
     import ledger  # noqa: E402
 except Exception:  # 记账模块缺失时投资页照常工作
     ledger = None
+try:
+    import mail_sync  # noqa: E402
+except Exception:
+    mail_sync = None
 
 
 def _venv_python():
@@ -188,83 +209,92 @@ def _fast_refresh_in_process(auto=False):
         if d1 != a.get("nav_date") and idx and idx in quote_set and not (d1 == today_iso and now_dt.hour >= 15 and idx in quotes):
             return None
 
-    for g in (mkt.get("groups") or []):
-        if g.get("title") in ("A股", "海外"):
-            for r in (g.get("rows") or []):
-                q = quotes.get(r.get("code"))
-                if q:
-                    r["close"] = round(q[0], 2)
-                    r["chg"] = round(q[1], 2)
-        elif g.get("title") == "利率" and _FAST_BOND_CACHE["val"] is not None:
-            y = float(_FAST_BOND_CACHE["val"])
-            hs_pe = (mkt.get("l4") or {}).get("pe")
-            for r in (g.get("rows") or []):
-                if r.get("name") == "10Y 国债":
-                    r["value"] = round(y, 3)
-                elif r.get("name") == "股债性价比" and hs_pe:
-                    r["value"] = round(100.0 / float(hs_pe) - y, 2)
+    with _data_write_lock():
+        try:
+            data = json.loads(DATA.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        mkt = data.get("market") or {}
+        assets = data.get("assets") or []
+        for g in (mkt.get("groups") or []):
+            if g.get("title") in ("A股", "海外"):
+                for r in (g.get("rows") or []):
+                    q = quotes.get(r.get("code"))
+                    if q:
+                        r["close"] = round(q[0], 2)
+                        r["chg"] = round(q[1], 2)
+            elif g.get("title") == "利率" and _FAST_BOND_CACHE["val"] is not None:
+                y = float(_FAST_BOND_CACHE["val"])
+                hs_pe = (mkt.get("l4") or {}).get("pe")
+                for r in (g.get("rows") or []):
+                    if r.get("name") == "10Y 国债":
+                        r["value"] = round(y, 3)
+                    elif r.get("name") == "股债性价比" and hs_pe:
+                        r["value"] = round(100.0 / float(hs_pe) - y, 2)
 
-    l4 = mkt.get("l4") or {}
-    hs_q = quotes.get("sh000300")
-    if hs_q and l4.get("pe") and l4.get("pe_p80"):
-        close_now = hs_q[0]
-        trigger = close_now * float(l4["pe_p80"]) / float(l4["pe"])
-        l4["trigger_close"] = round(trigger, 1)
-        l4["upside_pct"] = round((trigger / close_now - 1) * 100, 1)
-    mkt["updated"] = now_dt.strftime("%Y-%m-%d %H:%M")
-    mkt["stale"] = False
-    mkt.pop("stale_sources", None)
+        l4 = mkt.get("l4") or {}
+        hs_q = quotes.get("sh000300")
+        if hs_q and l4.get("pe") and l4.get("pe_p80"):
+            close_now = hs_q[0]
+            trigger = close_now * float(l4["pe_p80"]) / float(l4["pe"])
+            l4["trigger_close"] = round(trigger, 1)
+            l4["upside_pct"] = round((trigger / close_now - 1) * 100, 1)
+        mkt["updated"] = now_dt.strftime("%Y-%m-%d %H:%M")
+        mkt["stale"] = False
+        mkt.pop("stale_sources", None)
 
-    idx_px = {c: q[0] for c, q in quotes.items()}
-    for g in (mkt.get("groups") or []):
-        if g.get("title") == "债券":
-            for r in (g.get("rows") or []):
-                if r.get("code") and r.get("close") is not None:
-                    idx_px[r["code"]] = float(r["close"])
+        idx_px = {c: q[0] for c, q in quotes.items()}
+        for g in (mkt.get("groups") or []):
+            if g.get("title") == "债券":
+                for r in (g.get("rows") or []):
+                    if r.get("code") and r.get("close") is not None:
+                        idx_px[r["code"]] = float(r["close"])
 
-    pnl_rows = []
-    for a in assets:
-        if not a.get("fund_code"):
-            a["est_value"] = a.get("value")
-            continue
-        rows = nav_rows[_asset_id(a)]
-        (d0, n0), (d1, n1) = rows[-2], rows[-1]
-        total_shares = float(a.get("shares") or 0)
-        lots = [l for l in (a.get("lots") or []) if l.get("date") and l["date"] >= d0 and l.get("shares") and l.get("nav")]
-        if lots:
-            a["lots"] = lots
-        else:
-            a.pop("lots", None)
-        lot_shares = sum(l["shares"] for l in lots)
-        pnl = (total_shares - lot_shares) * (n1 - n0)
-        for l in lots:
-            if l["date"] == d0 and l.get("amount") is not None:
-                pnl += l["shares"] * n1 - float(l["amount"])
+        pnl_rows = []
+        for a in assets:
+            if not a.get("fund_code"):
+                a["est_value"] = a.get("value")
+                continue
+            rows = nav_rows.get(_asset_id(a))
+            if not rows or len(rows) < 2:
+                continue
+            (d0, n0), (d1, n1) = rows[-2], rows[-1]
+            total_shares = float(a.get("shares") or 0)
+            lots = [l for l in (a.get("lots") or []) if l.get("date") and l["date"] >= d0 and l.get("shares") and l.get("nav")]
+            if lots:
+                a["lots"] = lots
             else:
-                pnl += l["shares"] * (n1 - l["nav"])
-        a["yesterday_pnl"] = round(pnl, 2)
-        if d1 != a.get("nav_date") and d1 == today_iso and a.get("index") in idx_px:
-            a["nav_index"] = idx_px[a["index"]]
-        a["nav"] = n1
-        a["nav_date"] = d1
-        pend = float(a.get("pending") or 0)
-        a["value"] = round(total_shares * n1 + pend, 2)
-        ni, idx = a.get("nav_index"), a.get("index")
-        if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
-            a["est_value"] = round(total_shares * n1 * idx_px[idx] / ni + pend, 2)
-        else:
-            a["est_value"] = a["value"]
-        pnl_rows.append((a["name"], d1, pnl))
+                a.pop("lots", None)
+            lot_shares = sum(l["shares"] for l in lots)
+            pnl = (total_shares - lot_shares) * (n1 - n0)
+            for l in lots:
+                if l["date"] == d0 and l.get("amount") is not None:
+                    pnl += l["shares"] * n1 - float(l["amount"])
+                else:
+                    pnl += l["shares"] * (n1 - l["nav"])
+            a["yesterday_pnl"] = round(pnl, 2)
+            if d1 != a.get("nav_date") and d1 == today_iso and a.get("index") in idx_px:
+                a["nav_index"] = idx_px[a["index"]]
+            a["nav"] = n1
+            a["nav_date"] = d1
+            pend = float(a.get("pending") or 0)
+            a["value"] = round(total_shares * n1 + pend, 2)
+            ni, idx = a.get("nav_index"), a.get("index")
+            if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
+                a["est_value"] = round(total_shares * n1 * idx_px[idx] / ni + pend, 2)
+            else:
+                a["est_value"] = a["value"]
+            pnl_rows.append((a["name"], d1, pnl))
 
-    if pnl_rows:
-        latest = max(d for _, d, _ in pnl_rows)
-        hero = data.setdefault("hero", {})
-        hero["daily_pnl"] = round(sum(p for _, d, p in pnl_rows if d == latest), 2)
-        hero["daily_pnl_date"] = latest
-        hero["daily_pnl_pending"] = [{"name": n, "nav_date": d} for n, d, _ in pnl_rows if d != latest]
+        if pnl_rows:
+            latest = max(d for _, d, _ in pnl_rows)
+            hero = data.setdefault("hero", {})
+            hero["daily_pnl"] = round(sum(p for _, d, p in pnl_rows if d == latest), 2)
+            hero["daily_pnl_date"] = latest
+            hero["daily_pnl_pending"] = [{"name": n, "nav_date": d} for n, d, _ in pnl_rows if d != latest]
 
-    _recompute_hero(data)
-    atomic_write_json(DATA, data)
+        _recompute_hero(data)
+        atomic_write_json(DATA, data)
     return True, "", False
 
 
@@ -325,7 +355,7 @@ def sync_cashflow_actual():
         cf = ledger.dashboard_cashflow(12)
     except Exception:
         return
-    with _DATA_LOCK:
+    with _data_write_lock():
         data = json.loads(DATA.read_text(encoding="utf-8"))
         if cf is None:
             data.pop("cashflow_actual", None)
@@ -408,7 +438,7 @@ def setup_init(req):
         "last_dca_month", "index", "nav", "nav_date", "nav_index",
     )
     if isinstance(raw_assets, list) and raw_assets:
-        with _DATA_LOCK:
+        with _data_write_lock(include_cfg=True):
             data = load_json_with_example(DATA, default={})
             old_by_key = {
                 str(a.get("key") or ""): a
@@ -626,6 +656,7 @@ def get_sidebar_badges(data=None):
         "books_pending": books_pending,
         "books_unconfirmed": books_unconfirmed,
         "books_unreviewed_reimb": books_unreviewed_reimb,
+        "mail_pending": mail_sync.get_pending_count() if mail_sync is not None else 0,
         "data_status": data_status,
         "data_updated": data_updated,
     }
@@ -634,7 +665,7 @@ def get_sidebar_badges(data=None):
 def calibrate(req):
     """本地校准/记一笔接口（balances / trade / reconcile）。"""
     mode = req.get("mode")
-    with _DATA_LOCK:
+    with _data_write_lock(include_cfg=(mode == "add_fund")):
         data = load_json_with_example(DATA)
         assets = data.get("assets") or []
         hero = data.setdefault("hero", {})
@@ -910,7 +941,7 @@ def save_radars(req):
         with ThreadPoolExecutor(max_workers=min(4, len(valid_ids))) as ex:
             results = list(ex.map(_fetch_one, valid_ids))
 
-    with _DATA_LOCK:
+    with _data_write_lock(include_cfg=True):
         cfg = load_json_with_example(CFG, default={})
         ov = cfg.setdefault("overseas", {})
         ov["radars"] = valid_ids
@@ -929,7 +960,7 @@ def save_radars(req):
     return {"ok": True, "radars": valid_ids, "qdii_radars": results}
 
 
-def render():
+def build_dashboard_data():
     data = load_json_with_example(DATA)
     # 规则/参数从 config.json 合并（目标配比、阈值等），并实时重算 FI 派生字段
     cfg = load_json_with_example(CFG, default=None)
@@ -946,9 +977,43 @@ def render():
         "frozen": FROZEN,
     }
     data["sidebar_badges"] = get_sidebar_badges(data=data)
+    return data
+
+
+def render():
+    data = build_dashboard_data()
     tpl = TPL.read_text(encoding="utf-8")
     payload = json.dumps(data, ensure_ascii=False, indent=2).replace("<", "\\u003c")
     return _inject_session_token(tpl.replace("__DATA__", payload))
+
+
+_STATIC_MIME = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+def _resolve_static_file(rel_path):
+    """安全定位 static/ 下的静态资源（优先外部目录，回退打包内置目录，严防路径穿越）。"""
+    rel = str(rel_path or "").lstrip("/")
+    if not rel or "\\" in rel or ".." in Path(rel).parts:
+        return None
+    roots = [ROOT / "static"]
+    if FROZEN and hasattr(sys, "_MEIPASS"):
+        roots.append(Path(sys._MEIPASS) / "static")
+    for base in roots:
+        try:
+            base_resolved = base.resolve()
+            target = (base_resolved / rel).resolve()
+        except OSError:
+            continue
+        if base_resolved in target.parents and target.is_file():
+            return target
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -997,102 +1062,49 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path
-        if path == "/api/ping":
-            self._json({"ok": True})
-        elif path == "/api/update/check":
-            q = parse_qs(parsed.query)
-            force = (q.get("force") or ["0"])[0] == "1"
-            res = updater.check_update(force=force)
-            res["frozen"] = FROZEN
-            self._json(res)
-        elif path == "/api/quotes":
-            q = parse_qs(parsed.query)
-            raw_codes = (q.get("codes") or [""])[0]
-            codes = [c.strip() for c in raw_codes.split(",") if c.strip()]
-            valid = [c for c in codes if re.fullmatch(r"[A-Za-z0-9_]{2,20}", c)][:30]
-            if not valid:
-                self._json({"ok": True, "quotes": {}})
+        if path.startswith("/static/"):
+            target = _resolve_static_file(path[len("/static/"):])
+            if target is None:
+                self.send_error(404)
                 return
-            try:
-                raw_q = fetch_tencent_quotes(valid, timeout=6)
-                out = {k: {"close": v[0], "chg": v[1]} for k, v in raw_q.items()}
-                self._json({"ok": True, "quotes": out})
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:200]}, 502)
-        elif path in ("/", "/index.html", "/invest"):
+            ctype = _STATIC_MIME.get(target.suffix.lower())
+            if not ctype:
+                self.send_error(403)
+                return
+            self._send(200, target.read_bytes(), ctype)
+            return
+        if path in ("/", "/index.html", "/invest"):
             self._send(200, render().encode("utf-8"), "text/html; charset=utf-8")
-        elif path == "/books":
+            return
+        if path == "/books":
             if BOOKS.exists():
                 bhtml = _inject_session_token(BOOKS.read_text(encoding="utf-8"))
                 self._send(200, bhtml.encode("utf-8"), "text/html; charset=utf-8")
             else:
                 self.send_error(404)
-        elif path == "/api/books/summary":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                q = parse_qs(parsed.query)
-                month = (q.get("month") or [None])[0]
-                months = ledger.all_months()
-                if not month:
-                    month = months[-1] if months else datetime.now().strftime("%Y-%m")
-                include_dups = (q.get("dups") or ["0"])[0] == "1"
-                res = ledger.summary(month, include_dups=include_dups)
-                res["sidebar_badges"] = get_sidebar_badges()
-                if DATA.exists() and hasattr(ledger, "investment_reconcile"):
-                    try:
-                        dca = json.loads(DATA.read_text(encoding="utf-8")).get("dca")
-                        res["reconcile_alert"] = ledger.investment_reconcile(dca, month=month)
-                    except Exception:
-                        pass
-                self._json(res)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif path == "/api/books/range":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                q = parse_qs(parsed.query)
-                start_m = (q.get("start") or [None])[0]
-                end_m = (q.get("end") or [None])[0]
-                include_dups = (q.get("dups") or ["0"])[0] == "1"
-                res = ledger.range_summary(start_m, end_m, include_dups=include_dups)
-                res["sidebar_badges"] = get_sidebar_badges()
-                if DATA.exists() and hasattr(ledger, "investment_reconcile"):
-                    try:
-                        dca = json.loads(DATA.read_text(encoding="utf-8")).get("dca")
-                        res["reconcile_alert"] = ledger.investment_reconcile(dca, month=res.get("month"))
-                    except Exception:
-                        pass
-                self._json(res)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif path == "/api/books/insights":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                self._json({
-                    "ok": True,
-                    "coverage": ledger.coverage(12),
-                    "recurring": ledger.detect_recurring(12),
-                    "budgets": (ledger.load_rules().get("monthly_budgets") or {}),
-                })
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        else:
-            self.send_error(404)
+            return
+        if routes_invest.handle_get(
+            self, path, parsed,
+            updater=updater, frozen=FROZEN, fetch_tencent_quotes=fetch_tencent_quotes,
+        ):
+            return
+        if routes_mail.handle_get(self, path, parsed, mail_sync):
+            return
+        if routes_books.handle_get(self, path, parsed, ledger, DATA, get_sidebar_badges, mail_sync=mail_sync):
+            return
+        self.send_error(404)
 
     def do_POST(self):
         parsed = urlparse(self.path)
         need_tok = parsed.path != "/api/wake"
         if not self._is_local_request(require_token=need_tok):
+            # 排空小请求体后再返回 403，避免 Windows TCP 在未读缓冲区关闭时发 RST (WinError 10053)
+            try:
+                cl = int(self.headers.get("Content-Length") or 0)
+                if 0 < cl <= 65536:
+                    self.rfile.read(cl)
+            except Exception:
+                pass
             self._json({"ok": False, "err": "forbidden"}, 403)
             return
         try:
@@ -1100,211 +1112,26 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._json({"ok": False, "err": "invalid content-length"}, 400)
             return
-        if length < 0 or length > 10 * 1024 * 1024:
+        max_body = 75 * 1024 * 1024 if parsed.path == "/api/books/import_upload" else 10 * 1024 * 1024
+        if length < 0 or length > max_body:
             self._json({"ok": False, "err": "payload too large"}, 413)
             return
         body = self.rfile.read(length) if length else b"{}"
-        if parsed.path == "/api/refresh":
-            q = parse_qs(parsed.query)
-            auto = (q.get("auto") or ["0"])[0] == "1"
-            def _snap():
-                try:
-                    d = json.loads(DATA.read_text(encoding="utf-8"))
-                    return ((d.get("market") or {}).get("updated"),
-                            (d.get("hero") or {}).get("daily_pnl_date"),
-                            (d.get("hero") or {}).get("fi_base"))
-                except Exception:
-                    return None
-            before = _snap()
-            with _DATA_LOCK:
-                ok, err, skipped = run_refresh(auto=auto)
-            if ok:
-                after = _snap()
-                upd = after[0] if after else None
-                changed = bool(not skipped and before != after)
-                self._json({"ok": True, "updated": upd, "skipped": skipped, "changed": changed})
-            else:
-                self._json({"ok": False, "err": err}, 500)
-        elif parsed.path == "/api/wake":
-            try:
-                if callable(ON_WAKE):
-                    ON_WAKE()
-                self._json({"ok": True})
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/update/apply":
-            try:
-                out = updater.download_and_apply(ROOT, pid=os.getpid())
-                def _quit_soon():
-                    try:
-                        if callable(ON_QUIT):
-                            ON_QUIT()
-                        else:
-                            os._exit(0)
-                    except Exception:
-                        os._exit(0)
-                threading.Timer(0.6, _quit_soon).start()
-                self._json(out)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/txn":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                out = ledger.update_txn(
-                    req.get("month"),
-                    req.get("id"),
-                    cat=req.get("cat"),
-                    note=req.get("note"),
-                    remember=bool(req.get("remember")),
-                    apply_same_merchant=bool(req.get("apply_same_merchant")),
-                )
-                if out.get("ok"):
-                    sync_cashflow_actual()
-                self._json(out)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/manual":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                out = ledger.add_manual_txn(
-                    req.get("date"),
-                    req.get("type"),
-                    req.get("cat"),
-                    req.get("amount"),
-                    req.get("merchant"),
-                    desc=req.get("desc", ""),
-                    note=req.get("note", ""),
-                    pay=req.get("pay", "手动记账"),
-                )
-                if out.get("ok"):
-                    sync_cashflow_actual()
-                self._json(out)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/bulk":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                out = ledger.bulk_update_txns(
-                    req.get("items") or [],
-                    cat=req.get("cat"),
-                    note=req.get("note"),
-                )
-                if out.get("ok"):
-                    sync_cashflow_actual()
-                self._json(out)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/delete_manual":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                out = ledger.delete_manual_txn(req.get("month"), req.get("id"))
-                if out.get("ok"):
-                    sync_cashflow_actual()
-                self._json(out)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/unlink_dup":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                out = ledger.unlink_dup(req.get("month"), req.get("id"))
-                if out.get("ok"):
-                    sync_cashflow_actual()
-                self._json(out)
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/budgets":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                self._json(ledger.save_budgets(req.get("budgets") or {}))
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/books/recurring_dismiss":
-            if ledger is None:
-                self._json({"ok": False, "err": "记账模块未加载"}, 500)
-                return
-            try:
-                req = json.loads(body.decode("utf-8"))
-                if req.get("restore"):
-                    self._json(ledger.restore_recurring())
-                else:
-                    self._json(ledger.dismiss_recurring(req.get("key")))
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/setup":
-            try:
-                req = json.loads(body.decode("utf-8"))
-                self._json(setup_init(req))
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/radars":
-            try:
-                req = json.loads(body.decode("utf-8"))
-                self._json(save_radars(req))
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/calibrate":
-            try:
-                req = json.loads(body.decode("utf-8"))
-                self._json(calibrate(req))
-            except ValueError as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 400)
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        elif parsed.path == "/api/checklist":
-            try:
-                req = json.loads(body.decode("utf-8"))
-                idx = int(req.get("index"))
-                done = bool(req.get("done"))
-                with _DATA_LOCK:
-                    data = load_json_with_example(DATA)
-                    items = data.get("checklist") or []
-                    if idx < 0 or idx >= len(items):
-                        raise ValueError("清单索引越界")
-                    items[idx]["status"] = "done" if done else "pending"
-                    atomic_write_json(DATA, data)
-                self._json({"ok": True, "index": idx, "status": items[idx]["status"]})
-            except Exception as e:
-                self._json({"ok": False, "err": str(e)[:300]}, 500)
-        else:
-            self.send_error(404)
+        path = parsed.path
+        if routes_mail.handle_post(self, path, body, mail_sync, sync_cashflow_actual):
+            return
+        if routes_books.handle_post(self, path, body, ledger, sync_cashflow_actual, data_lock=_DATA_LOCK, mail_sync=mail_sync):
+            return
+        if routes_invest.handle_post(
+            self, path, parsed, body,
+            data_path=DATA, data_lock=_DATA_LOCK, run_refresh=run_refresh,
+            on_wake=ON_WAKE, on_quit=ON_QUIT, updater=updater, root=ROOT,
+            setup_init=setup_init, save_radars=save_radars, calibrate=calibrate,
+            load_json_with_example=load_json_with_example, atomic_write_json=atomic_write_json,
+            build_dashboard_data=build_dashboard_data,
+        ):
+            return
+        self.send_error(404)
 
     def log_message(self, *args):
         pass

@@ -105,7 +105,7 @@ def check_update(repo=None, force=False, timeout=10):
                 "status": "no_release",
                 "repo": target_repo,
                 "release_url": release_list_url,
-                "message": "暂无已发布版本（仓库或首个 Release 尚未发布）",
+                "message": "暂无已发布版本",
             }
             _CACHE.update({"ts": now_mono, "repo": target_repo, "result": dict(res)})
             return res

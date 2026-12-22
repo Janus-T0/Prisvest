@@ -18,12 +18,7 @@ set "PIP_ARGS=-q"
 if defined PIP_INDEX_URL set "PIP_ARGS=-q -i %PIP_INDEX_URL%"
 "%VENV%\Scripts\python.exe" -m pip install %PIP_ARGS% pyinstaller
 
-set "RULES_FILE=%ROOT%\记账\rules.json"
-if "%STANDALONE%"=="1" (
-    set "RULES_FILE=%ROOT%\记账\rules.example.json"
-) else (
-    if not exist "%RULES_FILE%" set "RULES_FILE=%ROOT%\记账\rules.example.json"
-)
+set "RULES_FILE=%ROOT%\记账\rules.example.json"
 
 echo [2/3] Building exe...
 if exist "%BUILD%" rmdir /s /q "%BUILD%"
@@ -35,6 +30,7 @@ if "%STANDALONE%"=="1" (
       --manifest "%ROOT%\models\FinanceBoard.manifest" ^
       --add-data "%ROOT%\dashboard.template.html;." ^
       --add-data "%ROOT%\books.template.html;." ^
+      --add-data "%ROOT%\static;static" ^
       --add-data "%ROOT%\icon.ico;." ^
       --add-data "%ROOT%\data.example.json;." ^
       --add-data "%ROOT%\models\config.example.json;models" ^
@@ -44,7 +40,10 @@ if "%STANDALONE%"=="1" (
       --collect-data akshare ^
       --hidden-import webview.platforms.edgechromium ^
       --hidden-import update_market --hidden-import market_data --hidden-import safeio --hidden-import updater ^
+      --hidden-import routes_invest --hidden-import routes_books --hidden-import routes_mail ^
       --hidden-import openpyxl --hidden-import pypdf --hidden-import et_xmlfile ^
+      --hidden-import cryptography --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import mail_sync ^
+      --hidden-import ledger_classify --hidden-import ledger_analytics ^
       "%ROOT%\models\app.py"
     if errorlevel 1 (
         echo.
@@ -62,18 +61,22 @@ if "%STANDALONE%"=="1" (
     pause
     exit /b 0
 )
-"%VENV%\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --name FinanceBoard ^
+"%VENV%\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --name Prisvest ^
   --distpath "%BUILD%\dist" --workpath "%BUILD%\build" --specpath "%BUILD%" ^
   --icon "%ROOT%\icon.ico" ^
   --manifest "%ROOT%\models\FinanceBoard.manifest" ^
   --add-data "%ROOT%\dashboard.template.html;." ^
   --add-data "%ROOT%\books.template.html;." ^
+  --add-data "%ROOT%\static;static" ^
   --add-data "%ROOT%\icon.ico;." ^
   --add-data "%RULES_FILE%;记账" ^
-  --paths "%ROOT%\记账" ^
+  --paths "%ROOT%\models" --paths "%ROOT%\记账" ^
   --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
   --hidden-import webview.platforms.edgechromium ^
+  --hidden-import routes_invest --hidden-import routes_books --hidden-import routes_mail ^
   --hidden-import openpyxl --hidden-import pypdf --hidden-import et_xmlfile ^
+  --hidden-import cryptography --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import mail_sync ^
+  --hidden-import ledger_classify --hidden-import ledger_analytics ^
   --exclude-module pandas --exclude-module numpy --exclude-module akshare --exclude-module matplotlib --exclude-module PIL ^
   "%ROOT%\models\app.py"
 if errorlevel 1 (
@@ -84,11 +87,12 @@ if errorlevel 1 (
 )
 
 echo [3/3] Deploying...
-taskkill /IM FinanceBoard.exe /F >nul 2>&1
+for %%i in ("%ROOT%\app\Prisvest\Prisvest.exe") do set "LOCAL_EXE=%%~fi"
+powershell -NoProfile -Command "$p=$env:LOCAL_EXE; Get-CimInstance Win32_Process -Filter \"Name='Prisvest.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $p) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 rem 原地覆盖，避免整目录删除导致同步工具异常
-if not exist "%ROOT%\app\FinanceBoard" mkdir "%ROOT%\app\FinanceBoard"
-if exist "%ROOT%\app\FinanceBoard\_internal\PIL" rmdir /s /q "%ROOT%\app\FinanceBoard\_internal\PIL"
-xcopy /e /i /y "%BUILD%\dist\FinanceBoard" "%ROOT%\app\FinanceBoard" >nul
-attrib +P -U "%ROOT%\app\FinanceBoard\*" /S /D >nul 2>&1
+if not exist "%ROOT%\app\Prisvest" mkdir "%ROOT%\app\Prisvest"
+if exist "%ROOT%\app\Prisvest\_internal\PIL" rmdir /s /q "%ROOT%\app\Prisvest\_internal\PIL"
+xcopy /e /i /y "%BUILD%\dist\Prisvest" "%ROOT%\app\Prisvest" >nul
+attrib +P -U "%ROOT%\app\Prisvest\*" /S /D >nul 2>&1
 echo Done. Double-click the desktop shortcut to start.
 pause
