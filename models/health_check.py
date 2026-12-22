@@ -276,6 +276,7 @@ function makeDom(extraBtns) {
         contains: c => classes.has(c),
       },
       setAttribute: (k, v) => { attrs[k] = String(v); }, getAttribute: k => attrs[k] || "",
+      removeAttribute: k => { delete attrs[k]; }, hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
       addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
       dispatchEvent: (ev, data = {}) => { (listeners[ev] || []).forEach(fn => fn(data)); },
       insertAdjacentHTML: (_pos, h) => { _innerHTML = h + _innerHTML; },

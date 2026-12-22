@@ -179,11 +179,14 @@ if(TGT.equity_ratio != null){
 }
 document.getElementById('ruleBuy').textContent =
   `固定金额定投 ¥${fmt((RULES.monthly && RULES.monthly.base_equity) || 3500)}/月；奖金/涨薪增量约 ${ratPct}% 自动进投资仓`;
-if(PAR.exit_high_pct != null){
+if(PAR.enable_l4 && PAR.exit_high_pct != null){
   const effPct = Math.round(TGT.equity_ratio * (TGT.hs300_share_of_equity * (PAR.exit_hs300_scale||0.5) + (1 - TGT.hs300_share_of_equity)) * 100);
   document.getElementById('ruleSell').textContent =
     `L4 估值止盈：PE 分位 >${PAR.exit_high_pct}%（经 CAPE 护栏确认）权益目标降为 ${effPct}%，` +
     `生效期停买权益转债/货基，<${PAR.exit_low_pct}% 恢复 ${Math.round((TGT.equity_ratio||0.9)*100)}%`;
+} else {
+  document.getElementById('ruleSell').textContent =
+    '不主动择时止盈，仅按年度再平衡或达到 FI 目标后按提领率执行（L4 估值止盈默认关闭，可在 models/config.json 开启）';
 }
 if(PAR.rebalance_band_pp != null){
   document.getElementById('ruleRebalance').textContent =

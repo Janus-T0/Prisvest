@@ -64,6 +64,7 @@ SPEND_TYPES = ("expense", "refund")
 _MONTH_CACHE = {}
 _RULES_CACHE = {"key": None, "value": None}
 _WRITE_LOCK = threading.RLock()
+_LAST_BATCH_NS = 0
 
 
 def _backup_dir():
@@ -463,7 +464,11 @@ def _import_files(paths, passwords=None):
     archived, archive_months = _archive_originals(paths, parsed, archive_items=archive_items)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    batch_id = ("imp_" + uuid.uuid4().hex[:10]) if pending_by_month else None
+    batch_id = None
+    if pending_by_month:
+        global _LAST_BATCH_NS
+        _LAST_BATCH_NS = max(time.time_ns(), _LAST_BATCH_NS + 1)
+        batch_id = f"imp_{_LAST_BATCH_NS:020d}_{uuid.uuid4().hex[:6]}"
     batch_files = [r["name"] for r in report if not r.get("error") and not r.get("need_password") and r.get("added", 0) > 0]
     for month, txns in pending_by_month.items():
         mdata = months.get(month) or load_month(month)

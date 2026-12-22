@@ -366,11 +366,13 @@ class LedgerCoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             old_data, old_rules = ledger.DATA, ledger.RULES_PATH
             ledger.DATA = Path(td)
-            rules_obj = ledger.load_rules()
+            rules_obj = json.loads((ledger.BASE / "rules.example.json").read_text(encoding="utf-8"))
             rules_obj["reimb_fixed_allowance_monthly"] = 0
+            rules_obj["reimb_merchants"] = ["示例公司"]
             tmp_rules = Path(td) / "rules.json"
             tmp_rules.write_text(json.dumps(rules_obj, ensure_ascii=False), encoding="utf-8")
             ledger.RULES_PATH = tmp_rules
+            ledger._RULES_CACHE = {"key": None, "value": None}
             ledger._TREND_CACHE = {"key": None, "value": None}
             try:
                 (Path(td) / "2026-10.json").write_text(json.dumps({
@@ -425,6 +427,7 @@ class LedgerCoreTest(unittest.TestCase):
             finally:
                 ledger.DATA = old_data
                 ledger.RULES_PATH = old_rules
+                ledger._RULES_CACHE = {"key": None, "value": None}
                 ledger._TREND_CACHE = {"key": None, "value": None}
 
     def test_rolling_cashflow_tracks_investment_buy_sell_net(self):
