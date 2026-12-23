@@ -63,7 +63,7 @@ def check_invariants():
 
     tot_a = sum(float(a["value"]) for a in assets)
     fi_base = round(sum(float(a["value"]) for a in assets if safeio.asset_category(a) != "cash"))
-    nw = round(tot_a + float(data["hero"]["gjj"]) - float(data["hero"]["debt"]))
+    nw = round(tot_a - float(data["hero"].get("debt") or 0))
     pend_tot = round(sum(float(a.get("pending") or 0) for a in assets), 2)
     if fi_base != data["hero"]["fi_base"]:
         issues.append(f"[HERO_FI_BASE] {data['hero']['fi_base']} != {fi_base}")
@@ -84,21 +84,25 @@ def check_invariants():
         issues.append("[FI_DERIVED] milestones mismatch")
 
     sig = data.get("signal", {})
-    eq = sum(float(a["value"]) for a in assets if safeio.asset_category(a) == "equity")
-    bd = sum(float(a["value"]) for a in assets if safeio.asset_category(a) == "bond")
-    if eq + bd > 0:
-        exp_eqp = round(eq / (eq + bd) * 100, 1)
-        if exp_eqp != sig.get("equity_pct"):
-            issues.append(f"[SIG_EQ_PCT] {sig.get('equity_pct')} != {exp_eqp}")
+    exp_eqp = safeio.compute_equity_pct(assets, cfg)
+    if exp_eqp is not None and exp_eqp != sig.get("equity_pct"):
+        issues.append(f"[SIG_EQ_PCT] {sig.get('equity_pct')} != {exp_eqp}")
     sig_copy = copy.deepcopy(sig)
     safeio.format_signal_note(sig_copy)
     if sig_copy.get("note") != sig.get("note"):
         issues.append("[SIG_NOTE] stale signal.note in data.json")
 
-    dca_sum = sum(it["amount"] for it in data.get("dca", {}).get("items", []))
+    assets_by_code = {str(a.get("fund_code") or "").strip(): a for a in assets if a.get("fund_code")}
+    assets_by_key = {str(a.get("key") or ""): a for a in assets if a.get("key")}
+    dca_eq_bd = 0
+    for it in data.get("dca", {}).get("items", []):
+        matched = assets_by_code.get(str(it.get("fund_code") or "").strip()) or assets_by_key.get(str(it.get("key") or ""))
+        cat = safeio.asset_category(matched) if matched else "equity"
+        if cat in ("equity", "bond"):
+            dca_eq_bd += it["amount"]
     cfg_dca = cfg["monthly"]["base_equity"] + cfg["monthly"]["bond"]
-    if dca_sum != cfg_dca:
-        issues.append(f"[DCA_SUM] data.json dca={dca_sum} != config={cfg_dca}")
+    if dca_eq_bd != cfg_dca:
+        issues.append(f"[DCA_SUM] data.json eq+bond dca={dca_eq_bd} != config={cfg_dca}")
 
     end_age = data["projection"]["end_age"]
     mc = data.get("fi_mc") or {}
@@ -115,8 +119,12 @@ def check_invariants():
     all_txns = {}
     dup_targets = Counter()
     for m, md in sorted(months.items()):
+        refund_cats = {
+            t.get("cat") for t in md["transactions"]
+            if t.get("type") == "refund" and not t.get("dup_of")
+        }
         for c in ledger.summary(m)["categories"]:
-            if c["amount"] < 0:
+            if c["amount"] < 0 and c.get("name") not in refund_cats:
                 issues.append(f"[LEDGER_NEG_CAT] {m} {c}")
         for t in md["transactions"]:
             if t["id"] in all_txns:
@@ -234,12 +242,16 @@ def check_invariants():
     if has_node:
         issues.extend(_check_rendered_ui(data))
 
-    for app_dir in (ROOT / "app" / "Prisvest" / "_internal", ROOT / "app" / "FinanceBoard" / "_internal"):
+    for app_dir in (
+        ROOT / "app" / "Prisvest" / "_internal",
+        ROOT / "app" / "FinanceBoard" / "_internal",
+        ROOT / "dist" / "Prisvest" / "_internal",
+    ):
         if app_dir.exists():
             for rel in ("dashboard.template.html", "books.template.html", "记账/rules.json"):
                 a, b = ROOT / rel, app_dir / rel
                 if a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
-                    issues.append(f"[BUNDLE_DRIFT] {rel} != {app_dir.parent.name}/_internal/{rel}")
+                    issues.append(f"[BUNDLE_DRIFT] {rel} != {app_dir.relative_to(ROOT)}/{rel}")
 
     return issues
 

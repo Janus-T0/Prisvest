@@ -10,7 +10,7 @@
 </head>
 <body>
 <nav class="sidebar">
-  <div class="brand"><i class="brand-mark"><svg viewBox="12 14 40 36" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><polygon points="31.5,15.5 40.2,31 35.4,38.2 28.8,26.8" fill="var(--lg2)"/><polygon points="13,49 31.5,15.5 36.2,24 22.4,49" fill="var(--lg1)"/><polygon points="27.4,49 31.8,41 38.2,41 42.4,49" fill="var(--lg3)"/><polygon points="38.2,41 42.8,34.4 50.6,49 42.4,49" fill="var(--lg4)"/></svg></i><span class="brand-text"><span class="brand-wordmark" aria-label="Prisvest"><svg viewBox="0 0 148 26" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" d="M0 4H10.6L14 7.4V11.6L10.6 15H2.8V22H0ZM2.8 6.8V12.2H9.6L11.2 10.6V8.4L9.6 6.8Z" fill="var(--lg1)"/><path fill-rule="evenodd" d="M20 4H30.6L34 7.4V11.6L30.6 15H22.8V22H20ZM22.8 6.8V12.2H29.6L31.2 10.6V8.4L29.6 6.8ZM28.2 14.8H31.2L34.5 22H31.4Z" fill="var(--lg1)"/><path d="M41 4H43.8V22H41Z" fill="var(--lg1)"/><path d="M52.8 4H64V6.8H53.6L52.8 7.6V10.8L53.6 11.6H61.2L64 14.4V19.2L61.2 22H50V19.2H60.4L61.2 18.4V15.2L60.4 14.4H52.8L50 11.6V6.8Z" fill="var(--lg1)"/><polygon points="84,4 87,4 80,22 77,22" fill="var(--lg2)"/><polygon points="70,4 73,4 80,22 77,22" fill="var(--lg1)"/><path d="M93 4H105.5V6.8H95.8V11.6H103.5V14.4H95.8V19.2H105.5V22H93Z" fill="var(--lg1)"/><path d="M114.8 4H126V6.8H115.6L114.8 7.6V10.8L115.6 11.6H123.2L126 14.4V19.2L123.2 22H112V19.2H122.4L123.2 18.4V15.2L122.4 14.4H114.8L112 11.6V6.8Z" fill="var(--lg1)"/><path d="M132 4H146.5V6.8H140.65V22H137.85V6.8H132Z" fill="var(--lg1)"/></svg></span></div>
+  <div class="brand"><i class="brand-mark"><svg viewBox="12 14 40 36" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><polygon points="31.5,15.5 40.2,31 35.4,38.2 28.8,26.8" fill="var(--lg2)"/><polygon points="13,49 31.5,15.5 36.2,24 22.4,49" fill="var(--lg1)"/><polygon points="27.4,49 31.8,41 38.2,41 42.4,49" fill="var(--lg3)"/><polygon points="38.2,41 42.8,34.4 50.6,49 42.4,49" fill="var(--lg4)"/></svg></i><span class="brand-text"><span class="brand-wordmark" aria-label="Prisvest"><svg viewBox="0 0 148 26" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" d="M0 4H10.6L14 7.4V11.6L10.6 15H2.8V22H0ZM2.8 6.8V12.2H9.6L11.2 10.6V8.4L9.6 6.8Z" fill="var(--lg1)"/><path fill-rule="evenodd" d="M20 4H30.6L34 7.4V11.6L30.6 15H22.8V22H20ZM22.8 6.8V12.2H29.6L31.2 10.6V8.4L29.6 6.8ZM28.2 14.8H31.2L34.5 22H31.4Z" fill="var(--lg1)"/><path d="M41 4H43.8V22H41Z" fill="var(--lg1)"/><path d="M52.8 4H64V6.8H53.6L52.8 7.6V10.8L53.6 11.6H61.2L64 14.4V19.2L61.2 22H50V19.2H60.4L61.2 18.4V15.2L60.4 14.4H52.8L50 11.6V6.8Z" fill="var(--lg1)"/><polygon points="84,4 87,4 80,22 77,22" fill="var(--lg2)"/><polygon points="70,4 73,4 80,22 77,22" fill="var(--lg1)"/><path d="M93 4H105.5V6.8H95.8V11.6H103.5V14.4H95.8V19.2H105.5V22H93Z" fill="var(--lg1)"/><path d="M114.8 4H126V6.8H115.6L114.8 7.6V10.8L115.6 11.6H123.2L126 14.4V19.2L123.2 22H112V19.2H122.4L123.2 18.4V15.2L122.4 14.4H114.8L112 11.6V6.8Z" fill="var(--lg1)"/><path d="M132 4H146.5V6.8H140.65V22H137.85V6.8H132Z" fill="var(--lg1)"/></svg></span></span></div>
   <a href="/invest">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M3 4v16h18"/><path d="M7 15l4-5 3 3 6-7"/></svg>
     <span>投资</span>
@@ -47,15 +47,17 @@
       </span>
       <select id="monthSel" title="月份" aria-label="选择月份"></select>
       <span id="rangeBox" hidden><select id="startMonthSel" aria-label="开始月份"></select><span class="range-sep">~</span><select id="endMonthSel" aria-label="结束月份"></select></span>
+      <button id="booksSettingsBtn" type="button" title="预算上限、消费分类、商家规则与内部划转"><span class="btn-label">记账设置</span></button>
       <button id="manualBtn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"><path d="M12 5v14M5 12h14"/></svg><span class="btn-label">记一笔</span></button>
       <button id="importBtn" class="primary" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"><path d="M21 15v4H3v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg><span class="btn-label">导入账单</span><span class="mail-dot" id="mailBadge" hidden></span></button>
     </div>
   </header>
 
   <section id="emptyState" class="card empty" hidden>
+    <div class="empty-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></div>
     <b>还没有记账数据</b>
-    首次使用建议先导入<strong style="color:var(--ink)">过去一年</strong>的微信 / 支付宝 / 银行卡账单，再按月增量补充。<br>
-    点右上角「导入账单」选择账单文件（支持 CSV / XLSX / PDF / 加密 ZIP，可直接导入并输入密码）。
+    <p>首次使用建议先导入<strong style="color:var(--ink)">过去一年</strong>的微信 / 支付宝 / 银行卡账单，再按月增量补充。支持 CSV / XLSX / PDF / 加密 ZIP。</p>
+    <button type="button" class="primary" onclick="document.getElementById('importBtn').click()">导入账单</button>
   </section>
 
   <section class="kpis" id="kpis" hidden>
@@ -71,7 +73,7 @@
 
   <div class="grid2" id="chartsTop" hidden>
     <section class="card">
-      <h2 style="display:flex;align-items:center;justify-content:space-between;gap:8px"><span>支出分类 <span class="sub">净额，退款已冲减 · 点分类筛选明细</span></span><button type="button" class="btn-mini" id="budgetBtn">预算上限</button></h2>
+      <h2 style="display:flex;align-items:center;justify-content:space-between;gap:8px"><span>支出分类 <span class="sub" id="catSub">净额，退款已冲减 · 点分类筛选明细</span></span><button type="button" class="btn-mini" id="budgetBtn">预算上限</button></h2>
       <div class="chart" id="catChart"></div>
     </section>
     <section class="card">
@@ -117,32 +119,37 @@
 
   <section class="card" id="listCard" hidden>
     <div class="toolbar">
-      <input id="search" placeholder="搜索商家 / 商品 / 备注" aria-label="搜索商家、商品或备注">
-      <select id="typeFilter" aria-label="交易类型筛选">
-        <option value="spend">只看消费（含退款）</option>
-        <option value="income">含收入</option>
-        <option value="all">全部（含投资/还款/内转）</option>
-      </select>
-      <select id="catFilter" aria-label="分类筛选"><option value="">全部分类</option></select>
-      <select id="platFilter" aria-label="平台筛选">
-        <option value="">全部平台</option>
-        <option>微信支付</option><option>支付宝</option><option>银行卡</option>
-      </select>
-      <select id="sortSel" aria-label="排序方式">
-        <option value="time">时间：最新优先</option>
-        <option value="amount_desc">金额：从高到低</option>
-        <option value="amount_asc">金额：从低到高</option>
-      </select>
-      <button id="dayChip" hidden></button>
-      <div class="toolbar-opts">
-        <label><input type="checkbox" id="showDup"> 显示银行已核对</label>
-        <label><input type="checkbox" id="rememberMerchant"> 改分类时记住商家</label>
-        <label><input type="checkbox" id="batchMerchant"> 同步本月同商家</label>
+      <div class="toolbar-main">
+        <input id="search" placeholder="搜索商家 / 商品 / 备注" aria-label="搜索商家、商品或备注">
+        <select id="typeFilter" aria-label="交易类型筛选">
+          <option value="spend">只看消费（含退款）</option>
+          <option value="income">含收入</option>
+          <option value="all">全部（含投资/还款/内转）</option>
+        </select>
+        <select id="catFilter" aria-label="分类筛选"><option value="">全部分类</option></select>
+        <select id="platFilter" aria-label="平台筛选">
+          <option value="">全部平台</option>
+          <option>微信支付</option><option>支付宝</option><option>银行卡</option>
+        </select>
+        <select id="sortSel" aria-label="排序方式">
+          <option value="time">时间：最新优先</option>
+          <option value="amount_desc">金额：从高到低</option>
+          <option value="amount_asc">金额：从低到高</option>
+        </select>
+        <button id="dayChip" hidden></button>
       </div>
-      <button type="button" class="btn-mini" id="rulesBtn" title="管理商家分类规则与自转钱包关键词">分类规则</button>
-      <button type="button" class="btn-mini" id="undoImportBtn" hidden title="撤销最近一次导入的账单批次">撤销导入</button>
-      <button type="button" class="btn-mini" id="exportCsvBtn" title="导出当前筛选明细为 CSV">导出 CSV</button>
-      <span id="listInfo"></span>
+      <div class="toolbar-sub">
+        <div class="toolbar-opts">
+          <label><input type="checkbox" id="showDup"> 显示银行已核对</label>
+          <label><input type="checkbox" id="rememberMerchant"> 改分类时记住商家</label>
+          <label><input type="checkbox" id="batchMerchant"> 同步本月同商家</label>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" class="btn-mini" id="undoImportBtn" hidden title="撤销最近一次导入的账单批次">撤销导入</button>
+          <button type="button" class="btn-mini" id="exportCsvBtn" title="导出当前筛选明细为 CSV">导出 CSV</button>
+          <span id="listInfo"></span>
+        </div>
+      </div>
     </div>
     <div class="tablewrap">
       <table>
@@ -188,16 +195,17 @@
   <div class="box">
     <div class="mail-head"><h3>导入账单</h3><button type="button" class="mail-x" id="mailCloseBtn" aria-label="关闭" title="关闭">×</button></div>
     <div class="mail-tabs">
-      <button type="button" id="mailTabMail" class="on">邮箱同步<span class="mail-dot" id="mailTabBadge" hidden></span></button>
-      <button type="button" id="mailTabLocal">本地导入</button>
+      <button type="button" id="mailTabLocal" class="on">本地导入</button>
+      <button type="button" id="mailTabPending">邮箱拉取<span class="mail-dot" id="mailTabBadge" hidden></span></button>
+      <button type="button" id="mailTabSettings">邮箱配置</button>
     </div>
-    <div id="mailPaneMail">
-      <p style="margin-top:0">本机直连邮箱 IMAP，不经第三方服务器、不改未读状态；授权码由 Windows DPAPI 加密存本机。建议优先使用专门收账单的副邮箱。</p>
-      <div class="mail-subtabs">
-        <button type="button" id="mailTabPending" class="on">待处理账单</button>
-        <button type="button" id="mailTabSettings">邮箱设置</button>
+    <div id="mailPaneLocal">
+      <div class="local-import-box" id="localDropZone">
+        <p>支持点击选择，或直接将微信 / 支付宝 / 银行卡账单（CSV / XLSX / PDF / 加密 ZIP）拖入页面导入，可一次多选。</p>
+        <button type="button" id="localImportPickBtn" class="primary">选择本地账单文件</button>
       </div>
-    <div id="mailPanePending">
+    </div>
+    <div id="mailPanePending" hidden>
       <div class="mail-acc-box" id="mailAccSummary" hidden></div>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px">
         <span id="mailSyncMeta" style="font-size:12px;color:var(--ink2)">尚未同步</span>
@@ -211,6 +219,7 @@
       </details>
     </div>
     <div id="mailPaneSettings" hidden>
+      <p style="margin:0 0 10px;font-size:12.5px;color:var(--ink2);line-height:1.55">本机直连邮箱 IMAP，不经第三方服务器、不改未读状态；授权码由 Windows DPAPI 加密存本机。建议优先使用专门收账单的副邮箱。</p>
       <div id="mailEditBanner" class="mail-edit-banner" hidden></div>
       <div class="mail-form">
         <div class="row2">
@@ -257,13 +266,6 @@
         </div>
       </div>
     </div>
-    </div>
-    <div id="mailPaneLocal" hidden>
-      <div class="local-import-box" id="localDropZone">
-        <p>支持点击选择，或直接将微信 / 支付宝 / 银行卡账单（CSV / XLSX / PDF / 加密 ZIP）拖入页面导入，可一次多选。</p>
-        <button type="button" id="localImportPickBtn" class="primary">选择本地账单文件</button>
-      </div>
-    </div>
   </div>
 </div>
 <div class="modal" id="manualModal" hidden>
@@ -279,58 +281,96 @@
       <label class="full">备注（可选）<input id="mNote" type="text" placeholder="可选"></label>
     </div>
     <div class="foot">
-      <button id="mCancel" type="button">取消</button>
       <button id="mSave" type="button" class="primary">保存</button>
     </div>
   </div>
 </div>
-<div class="modal" id="budgetModal" hidden>
-  <div class="box">
-    <div class="modal-head"><h3>月度分类预算上限</h3><button type="button" class="modal-x" id="budgetCloseX" aria-label="关闭">×</button></div>
-    <p>留空或填 0 表示不设上限；设置后在单月支出分类图显示 ¥已花 / ¥上限，≥90% 标黄，超支标红。</p>
-    <div class="budget-grid" id="budgetGrid"></div>
-    <div class="foot">
-      <button id="budgetCancel" type="button">取消</button>
-      <button id="budgetSave" type="button" class="primary">保存</button>
-    </div>
-  </div>
-</div>
 <div class="modal" id="rulesModal" hidden>
-  <div class="box">
-    <div class="modal-head"><h3>分类规则与自转钱包</h3><button type="button" class="modal-x" id="rulesCloseX" aria-label="关闭">×</button></div>
-    <div class="rules-tabs">
-      <button type="button" id="rulesTabMerch" class="on">商家分类规则</button>
-      <button type="button" id="rulesTabWallet">自转钱包关键词</button>
-    </div>
-    <div id="rulesPaneMerch">
-      <p>精确匹配优先于包含关键词；导入新账单时会优先按这里匹配。</p>
-      <div class="rules-add-row">
-        <select id="ruleMatchSel" aria-label="匹配方式" style="flex:none;min-width:104px">
-          <option value="exact">精确匹配</option>
-          <option value="contains">包含关键词</option>
-        </select>
-        <input type="text" id="ruleMerchInput" placeholder="输入商家名称或关键词（如 瑞幸）">
-        <select id="ruleCatSel" aria-label="选择分类"></select>
-        <button type="button" id="ruleAddBtn" class="primary">添加 / 更新</button>
+  <div class="box bk-box">
+    <aside class="bk-aside" aria-label="记账设置导航">
+      <div class="bk-aside-head"><h3>记账设置</h3></div>
+      <nav class="bk-nav" id="rulesTabs">
+        <button type="button" id="rulesTabBudget" data-btab="budget" class="on">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+          <span>预算上限</span>
+        </button>
+        <button type="button" id="rulesTabCats" data-btab="cats">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+          <span>消费分类</span>
+        </button>
+        <button type="button" id="rulesTabMerch" data-btab="merch">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>商家规则</span>
+        </button>
+        <button type="button" id="rulesTabWallet" data-btab="wallet">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          <span>内部划转</span>
+        </button>
+      </nav>
+    </aside>
+    <div class="bk-main">
+      <div class="bk-main-head">
+        <div class="bk-main-title">
+          <h4 id="bkPaneTitle">预算上限</h4>
+          <p id="bkPaneSub">留空或填 0 表示不设上限；≥90% 标黄，超支标红</p>
+        </div>
+        <button type="button" class="modal-x" id="rulesCloseX" aria-label="关闭">×</button>
       </div>
-      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:6px"><input type="checkbox" id="ruleApplyChk"> 同时刷新历史未手动改过的匹配流水</label>
-      <div class="rules-search-row">
-        <input type="text" id="rulesSearch" placeholder="搜索已保存规则…">
-        <span id="rulesCount" style="font-size:12px;color:var(--ink3);white-space:nowrap"></span>
+      <div class="bk-body">
+        <div id="rulesPaneBudget">
+          <div class="budget-grid" id="budgetGrid"></div>
+        </div>
+        <div id="rulesPaneCats" hidden>
+          <p style="margin:0 0 10px">一键添加常见消费分类，或自定义名称与自动匹配关键词；保存后手动记账、预算上限、明细改分类立即同步。</p>
+          <div class="cat-presets" id="catPresets"></div>
+          <div class="rules-add-row cat-add-row">
+            <input type="text" id="catNameInput" maxlength="20" placeholder="新分类名（如 咖啡茶饮）">
+            <input type="text" id="catKwInput" placeholder="自动匹配关键词，逗号分隔（选填）">
+            <button type="button" id="catAddBtn" class="primary">添加分类</button>
+          </div>
+          <div class="sw-tags" id="catList"></div>
+        </div>
+        <div id="rulesPaneMerch" hidden>
+          <p style="margin:0 0 10px">精确匹配优先于包含关键词；导入新账单时会优先按这里匹配。</p>
+          <div class="rules-add-row">
+            <select id="ruleMatchSel" aria-label="匹配方式" style="flex:none;min-width:104px">
+              <option value="exact">精确匹配</option>
+              <option value="contains">包含关键词</option>
+            </select>
+            <input type="text" id="ruleMerchInput" placeholder="输入商家名称或关键词（如 瑞幸）">
+            <select id="ruleCatSel" aria-label="选择分类"></select>
+            <button type="button" id="ruleAddBtn" class="primary">添加 / 更新</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:6px"><input type="checkbox" id="ruleApplyChk"> 同时刷新历史未手动改过的匹配流水</label>
+          <div class="rules-search-row">
+            <input type="text" id="rulesSearch" placeholder="搜索已保存规则…">
+            <span id="rulesCount" style="font-size:12px;color:var(--ink3);white-space:nowrap"></span>
+          </div>
+          <div class="rules-list" id="rulesList"></div>
+        </div>
+        <div id="rulesPaneWallet" hidden>
+          <p style="margin:0 0 10px">商户名包含以下关键词的非收益流水会自动归为「内部划转」，不计入消费（如自定义攒钱账户或理财名）。</p>
+          <div class="rules-add-row">
+            <input type="text" id="swKwInput" placeholder="输入关键词（如 某某存钱罐）">
+            <button type="button" id="swAddBtn" class="primary">添加</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:8px"><input type="checkbox" id="swApplyChk"> 同时将历史未手动改过的匹配流水转为内部划转</label>
+          <div class="sw-tags" id="swList"></div>
+        </div>
       </div>
-      <div class="rules-list" id="rulesList"></div>
-    </div>
-    <div id="rulesPaneWallet" hidden>
-      <p>商户名包含以下关键词的非收益流水会自动归为「内部划转」，不计入消费（如自定义攒钱账户或理财名）。</p>
-      <div class="rules-add-row">
-        <input type="text" id="swKwInput" placeholder="输入关键词（如 某某存钱罐）">
-        <button type="button" id="swAddBtn" class="primary">添加</button>
+      <div class="bk-foot">
+        <div id="bkBudgetFoot" class="bk-foot-inner">
+          <span id="budgetSummary" class="budget-sum"></span>
+          <div class="budget-foot-btns">
+            <button id="budgetClear" type="button">清空全部</button>
+            <button id="budgetSave" type="button" class="primary">保存预算</button>
+          </div>
+        </div>
+        <div id="bkRulesFoot" class="bk-foot-inner" hidden>
+          <span class="note" style="margin:0">分类与规则改动即时生效</span>
+          <button id="rulesClose" type="button" class="primary">完成</button>
+        </div>
       </div>
-      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:8px"><input type="checkbox" id="swApplyChk"> 同时将历史未手动改过的匹配流水转为内部划转</label>
-      <div class="sw-tags" id="swList"></div>
-    </div>
-    <div class="foot">
-      <button id="rulesClose" type="button">关闭</button>
     </div>
   </div>
 </div>
@@ -343,6 +383,7 @@
       <button type="button" id="restoreBtn">从 ZIP 恢复</button>
       <input type="file" id="restoreFileInput" accept=".zip" hidden>
     </div>
+    <div id="backupResult" class="backup-result" hidden></div>
   </div>
 </div>
 <div class="modal" id="updateModal" hidden>

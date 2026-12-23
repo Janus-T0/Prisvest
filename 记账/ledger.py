@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -843,6 +844,8 @@ def summary(month, include_dups=False):
         "unreviewed_reimb": [_public(t) for t in txns if _is_unreviewed_reimb(t, rules)],
         "trend": trend(),
         "categories_allowed": rules["spend_categories"] + rules["income_categories"] + ["投资", "还款", "内部划转", "退款"],
+        "spend_categories_allowed": list(rules["spend_categories"]),
+        "income_categories_allowed": list(rules["income_categories"]),
         "last_import_batch": get_last_import_batch(),
         "transactions": [_public(t) for t in (all_txns if include_dups else txns)],
     }
@@ -995,6 +998,8 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
         "unreviewed_reimb": unreviewed_reimb,
         "trend": trend(),
         "categories_allowed": rules["spend_categories"] + rules["income_categories"] + ["投资", "还款", "内部划转", "退款"],
+        "spend_categories_allowed": list(rules["spend_categories"]),
+        "income_categories_allowed": list(rules["income_categories"]),
         "last_import_batch": get_last_import_batch(),
         "transactions": out_txns,
     }
@@ -1085,7 +1090,13 @@ def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", 
         raise ValueError(f"无效日期格式（需 YYYY-MM-DD）: {date_str}")
     if txn_type not in ("expense", "income"):
         raise ValueError(f"不支持的记账类型: {txn_type}")
-    amt = round(float(amount), 2)
+    try:
+        amt_raw = float(amount)
+    except (TypeError, ValueError):
+        raise ValueError("金额必须为有效数字")
+    if not math.isfinite(amt_raw):
+        raise ValueError("金额必须为有限数字")
+    amt = round(amt_raw, 2)
     if amt <= 0:
         raise ValueError("金额必须大于 0")
     rules = load_rules()
@@ -1425,6 +1436,84 @@ def save_self_wallet_keywords(keywords, apply_existing=False):
 
 
 
+def _parse_kw_list(keywords):
+    if keywords is None:
+        return []
+    raw_list = keywords if isinstance(keywords, list) else re.split(r"[,，、;\s]+", str(keywords))
+    out, seen = [], set()
+    for item in raw_list:
+        s = str(item or "").strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return out
+
+
+def add_spend_category(name, keywords=None):
+    """新增自定义消费分类（插入「其他」之前），可选附带自动匹配关键词。"""
+    cat = str(name or "").strip()
+    if not cat or len(cat) > 20:
+        raise ValueError("分类名称须为 1–20 个字符")
+    kws = _parse_kw_list(keywords)
+    with _WRITE_LOCK:
+        rules = load_rules()
+        if cat in _all_allowed_categories(rules):
+            raise ValueError(f"分类「{cat}」已存在")
+        spends = list(rules.get("spend_categories") or [])
+        if "其他" in spends:
+            spends.insert(spends.index("其他"), cat)
+        else:
+            spends.append(cat)
+        rules["spend_categories"] = spends
+        if kws:
+            kw_map = dict(rules.get("keywords") or {})
+            kw_map[cat] = kws
+            rules["keywords"] = kw_map
+        save_rules(rules)
+        return {
+            "ok": True,
+            "name": cat,
+            "spend_categories": list(rules["spend_categories"]),
+            "income_categories": list(rules.get("income_categories") or []),
+            "categories": _all_allowed_categories(rules),
+        }
+
+
+def delete_spend_category(name):
+    """删除自定义消费分类（保留「其他」兜底，不修改历史账单文件）。"""
+    cat = str(name or "").strip()
+    if not cat:
+        raise ValueError("缺少分类名称")
+    if cat == "其他":
+        raise ValueError("「其他」为兜底分类，不可删除")
+    with _WRITE_LOCK:
+        rules = load_rules()
+        spends = list(rules.get("spend_categories") or [])
+        if cat not in spends:
+            raise ValueError(f"未找到消费分类：{cat}")
+        if len(spends) <= 2:
+            raise ValueError("至少保留 2 个消费分类")
+        spends.remove(cat)
+        rules["spend_categories"] = spends
+        for bkey in ("monthly_budgets", "budgets"):
+            if isinstance(rules.get(bkey), dict) and cat in rules[bkey]:
+                b = dict(rules[bkey])
+                b.pop(cat, None)
+                rules[bkey] = b
+        if isinstance(rules.get("keywords"), dict) and cat in rules["keywords"]:
+            km = dict(rules["keywords"])
+            km.pop(cat, None)
+            rules["keywords"] = km
+        save_rules(rules)
+        return {
+            "ok": True,
+            "removed": cat,
+            "spend_categories": list(rules["spend_categories"]),
+            "income_categories": list(rules.get("income_categories") or []),
+            "categories": _all_allowed_categories(rules),
+        }
+
+
 def dismiss_recurring(key):
     k = str(key or "").strip()
     if not k:
@@ -1459,7 +1548,13 @@ def save_budgets(budgets):
                 raise ValueError(f"无效支出分类: {cat}")
             if val in (None, ""):
                 continue
-            num = round(float(val), 2)
+            try:
+                val_f = float(val)
+            except (TypeError, ValueError):
+                raise ValueError(f"预算必须为有效数字: {cat}")
+            if not math.isfinite(val_f):
+                raise ValueError(f"预算必须为有限数字: {cat}")
+            num = round(val_f, 2)
             if num < 0:
                 raise ValueError(f"预算不能为负数: {cat}")
             if num > 0:

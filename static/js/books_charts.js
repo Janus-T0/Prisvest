@@ -17,8 +17,14 @@ function renderCategoryBars(d) {
   const el = $('#catChart');
   el.innerHTML = '';
   const items = d.categories.filter(x => x.amount > 0);
+  const subEl = $('#catSub');
+  if (subEl) {
+    subEl.textContent = items.length > 10
+      ? `净额，退款已冲减 · 共 ${items.length} 类，滚轮查看更多`
+      : '净额，退款已冲减 · 点分类筛选明细';
+  }
   if (!items.length) { el.innerHTML = '<p class="note">本月没有消费记录</p>'; return; }
-  const W = Math.max(300, el.clientWidth);
+  const W = Math.max(280, el.clientWidth - (items.length > 10 ? 10 : 0));
   const budgets = (!isRangeMode() && d.budgets) || {};
   const anomalies = (!isRangeMode() && d.compare && d.compare.cat_anomalies) || {};
   const hasBudget = Object.values(budgets).some(v => v > 0);
@@ -27,7 +33,11 @@ function renderCategoryBars(d) {
   const totalCat = items.reduce((s, x) => s + x.amount, 0) || 1;
   const plotW = Math.max(60, W - labelW - valueW);
   const H = top + items.length * rowH;
-  const svg = svgEl('svg', {width: W, height: H, role: 'img', 'aria-label': '支出分类横向条形图'});
+  const svg = svgEl('svg', {
+    width: W, height: H, viewBox: `0 0 ${W} ${H}`,
+    style: `width:100%;max-width:${W}px;height:auto`,
+    role: 'img', 'aria-label': '支出分类横向条形图',
+  });
   const tip = makeTooltip(el);
 
   items.forEach((it, i) => {
@@ -44,11 +54,12 @@ function renderCategoryBars(d) {
       else if (it.amount >= cap * 0.9) valFill = 'var(--warn)';
     }
     if (anom) valTxt += ' 异常';
+    const shortName = it.name.length > 6 ? it.name.slice(0, 6) + '…' : it.name;
     svg.appendChild(svgEl('text', {
       x: labelW - 8, y: y + barH / 2 + 4, 'text-anchor': 'end', fill: 'var(--ink2)', 'font-size': '12'
-    })).textContent = it.name;
+    })).textContent = shortName;
     svg.appendChild(svgEl('path', {
-      d: barPath(labelW, y, bw, barH, 2), fill: cap && it.amount > cap ? 'var(--bad)' : (cap && it.amount >= cap * 0.9 ? 'var(--warn)' : barColor(i))
+      d: barPath(labelW, y, bw, barH, 3), fill: cap && it.amount > cap ? 'var(--bad)' : (cap && it.amount >= cap * 0.9 ? 'var(--warn)' : barColor(i))
     }));
     svg.appendChild(svgEl('text', {
       class: 'pv-svg', x: labelW + bw + 8, y: y + barH / 2 + 4, fill: valFill, 'font-size': '12', 'font-variant-numeric': 'tabular-nums'
@@ -88,7 +99,7 @@ function renderMerchants(d) {
     const t = svgEl('text', {x: labelW - 8, y: y + barH / 2 + 4, 'text-anchor': 'end', fill: 'var(--ink2)', 'font-size': '12'});
     t.textContent = name;
     svg.appendChild(t);
-    svg.appendChild(svgEl('path', {d: barPath(labelW, y, bw, barH, 2), fill: barColor(i)}));
+    svg.appendChild(svgEl('path', {d: barPath(labelW, y, bw, barH, 3), fill: barColor(i)}));
     svg.appendChild(svgEl('text', {
       class: 'pv-svg', x: labelW + bw + 8, y: y + barH / 2 + 4, fill: 'var(--ink)', 'font-size': '12', 'font-variant-numeric': 'tabular-nums'
     })).textContent = money0(it.amount);
@@ -165,7 +176,7 @@ function renderDailyLine(d) {
   const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0] + ',' + p[1]).join(' ');
   const area = `M${pts[0][0]},${t + plotH} L` + pts.map(p => p.join(',')).join(' L') + ` L${pts[pts.length - 1][0]},${t + plotH} Z`;
   svg.appendChild(svgEl('path', {d: area, fill: 'var(--bar-1)', opacity: .12}));
-  svg.appendChild(svgEl('path', {d: line, fill: 'none', stroke: 'var(--bar-1)', 'stroke-width': 2, 'stroke-linejoin': 'miter', 'stroke-linecap': 'square'}));
+  svg.appendChild(svgEl('path', {d: line, fill: 'none', stroke: 'var(--bar-1)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'}));
 
   const cross = svgEl('line', {x1: 0, x2: 0, y1: t, y2: t + plotH, stroke: 'var(--axis)', 'stroke-width': 1, opacity: 0});
   const dot = svgEl('circle', {r: 4, fill: 'var(--bar-1)', stroke: 'var(--surface)', 'stroke-width': 2, opacity: 0});

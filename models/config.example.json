@@ -4,7 +4,31 @@
   "targets": {
     "equity_ratio": 0.6,
     "hs300_share_of_equity": 0.5,
-    "dividend_share_of_equity": 0.5
+    "dividend_share_of_equity": 0.5,
+    "allocation": {
+      "equity": 60,
+      "bond": 20,
+      "gold": 10,
+      "cash": 10,
+      "other": 0
+    }
+  },
+  "preferences": {
+    "goal_mode": "none",
+    "custom_goal_name": "储蓄目标",
+    "custom_goal_amount": 500000,
+    "modules": {
+      "action_plan": true,
+      "rebalance_hint": true,
+      "valuation_ref": false,
+      "badges": false,
+      "projection": false,
+      "post_fi": false,
+      "scenarios": false,
+      "stress_test": false,
+      "strategy_notes": false
+    },
+    "strategy_memo": ""
   },
   "monthly": {
     "base_equity": 2500,
@@ -18,12 +42,8 @@
     "bond_lock_note": ""
   },
   "params": {
-    "enable_l4": false,
     "rebalance_band_pp": 5,
     "rebalance_strong_pp": 10,
-    "exit_high_pct": 80,
-    "exit_low_pct": 50,
-    "exit_hs300_scale": 0.5,
     "bond_annual_rate": 0.02,
     "core_spend_alert_monthly": 5000,
     "core_spend_alert_months": 3,
@@ -38,7 +58,7 @@
     "otc_min_daily_limit": 300,
     "etf_max_premium_pct": 1.0,
     "etf_min_order_if_min5": 5000,
-    "note": "示例：占权益20%；场外QDII≥300元/天，或场内免五/单笔≥5000且IOPV溢价≤1%限价单"
+    "note": ""
   },
   "fi": {
     "baseline_mode": "actual_12m",

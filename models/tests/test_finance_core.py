@@ -82,45 +82,19 @@ class FinanceCoreTest(unittest.TestCase):
         self.assertEqual(hs["last_dca_month"], "2026-12")
         self.assertNotIn("dca_check_note", hs)
 
-    def test_l4_hysteresis_hs300_half_and_cape_guardrail(self):
-        data = {"signal": {}}
+    def test_update_signal_uses_base_target_and_strips_legacy_l4(self):
+        data = {"signal": {"exit_on": True, "l4_as_of": "2026-11-20", "l4_pct": 85.0, "l4_guard_blocked": True}}
         market = {
-            "updated": "2026-12-07 21:00",
-            "l4": {"pe": 14.0, "pct": 85.0},
-            "l4_decision": {"as_of": "2026-11-20", "pe": 14.0, "pct": 85.0},
-            "cape_guard": {"warn": True, "cape_pct": 45.0},
-            "groups": [{"title": "A股", "rows": []}],
+            "updated": "2026-12-20 21:00",
+            "groups": [{"title": "A股", "rows": [{"name": "沪深300", "code": "sh000300", "pe": 15.0, "pct": 85.0}]}],
         }
-        old_l4 = um.CFG.get("params", {}).get("enable_l4")
-        um.CFG.setdefault("params", {})["enable_l4"] = True
-        try:
-            base_r = int(um.CFG["targets"]["equity_ratio"] * 100 + 0.5)
-            exit_r = int(um.CFG["targets"]["equity_ratio"] * (um.CFG["targets"]["hs300_share_of_equity"] * um.CFG["params"]["exit_hs300_scale"] + (1 - um.CFG["targets"]["hs300_share_of_equity"])) * 100 + 0.5)
-            um.update_signal(data, market, today=datetime.date(2026, 12, 7))
-            self.assertEqual(data["signal"]["target_pct"], base_r)
-            self.assertFalse(data["signal"]["exit_on"])
-            self.assertTrue(data["signal"]["l4_guard_blocked"])
-
-            market["l4_decision"] = {"as_of": "2026-12-20", "pe": 15.0, "pct": 85.0}
-            market["cape_guard"] = {"warn": False, "cape_pct": 75.0}
-            um.update_signal(data, market, today=datetime.date(2026, 12, 20))
-            self.assertEqual(data["signal"]["target_pct"], exit_r)
-            self.assertTrue(data["signal"]["exit_on"])
-            self.assertFalse(data["signal"]["l4_guard_blocked"])
-
-            market["l4_decision"] = {"as_of": "2027-01-20", "pe": 14.0, "pct": 60.0}
-            um.update_signal(data, market, today=datetime.date(2027, 1, 20))
-            self.assertEqual(data["signal"]["target_pct"], exit_r)
-
-            market["l4_decision"] = {"as_of": "2027-02-20", "pe": 13.0, "pct": 40.0}
-            um.update_signal(data, market, today=datetime.date(2027, 2, 20))
-            self.assertEqual(data["signal"]["target_pct"], base_r)
-            self.assertFalse(data["signal"]["exit_on"])
-        finally:
-            if old_l4 is None:
-                um.CFG["params"].pop("enable_l4", None)
-            else:
-                um.CFG["params"]["enable_l4"] = old_l4
+        base_r = int(um.CFG["targets"]["equity_ratio"] * 100 + 0.5)
+        um.update_signal(data, market, today=datetime.date(2026, 12, 20))
+        self.assertEqual(data["signal"]["target_pct"], base_r)
+        self.assertEqual(data["signal"]["hs300_pe"], 15.0)
+        self.assertEqual(data["signal"]["hs300_pct"], 85.0)
+        for k in ("exit_on", "l4_as_of", "l4_pct", "l4_guard_blocked"):
+            self.assertNotIn(k, data["signal"])
 
     def test_decision_signal_uses_20th_anchor(self):
         idx = pd.bdate_range("2015-01-01", "2026-12-31")
@@ -169,14 +143,14 @@ class FinanceCoreTest(unittest.TestCase):
                     (datetime.date(2021, 1, 1), 1100)])
         self.assertAlmostEqual(r, 0.1, places=2)
 
-    def test_update_signal_note_fixed_dca_and_l4(self):
-        data = {"signal": {"equity_pct": 74.0, "target_pct": 80, "exit_on": False}}
+    def test_update_signal_note_fixed_dca(self):
+        data = {"signal": {"equity_pct": 74.0, "target_pct": 80}}
         um.update_signal_note(data)
         self.assertIn("固定金额定投", data["signal"]["note"])
-        data["signal"]["exit_on"] = True
-        data["signal"]["target_pct"] = 52
+        self.assertIn("权益低配 6.0pp", data["signal"]["note"])
+        data["signal"]["equity_pct"] = 86.0
         um.update_signal_note(data)
-        self.assertIn("沪深300 目标降半", data["signal"]["note"])
+        self.assertIn("权益超配 6.0pp", data["signal"]["note"])
 
     def test_backtest_exit_sell_no_double_fee_or_negative_shares(self):
         import backtest_exit as be
@@ -249,7 +223,7 @@ class FinanceCoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "data.json"
             p.write_text(json.dumps({
-                "hero": {"gjj": 10000, "debt": 2000, "fi_base": 1000, "net_worth": 9500},
+                "hero": {"debt": 2000, "fi_base": 1000, "net_worth": 0},
                 "assets": [
                     {"name": "沪深300", "key": "hs300", "fund_code": "110020", "shares": 1000.0, "nav": 1.5, "value": 1500.0, "cost": 1400.0, "pending": 0},
                     {"name": "现金/余额宝", "key": "cash", "value": 500.0, "est_value": 500.0},
@@ -261,8 +235,8 @@ class FinanceCoreTest(unittest.TestCase):
             old_data = srv.DATA
             srv.DATA = p
             try:
-                r1 = srv.calibrate({"mode": "balances", "cash": 2000, "debt": 1000, "gjj": 12000})
-                self.assertEqual(r1["hero"]["net_worth"], 14500)
+                r1 = srv.calibrate({"mode": "balances", "cash": 2000, "debt": 1000})
+                self.assertEqual(r1["hero"]["net_worth"], 2500)
                 r2 = srv.calibrate({"mode": "trade", "fund_code": "110020", "action": "buy", "amount": 500, "order_time": "2026-12-08 14:00"})
                 self.assertEqual(r2["hero"]["pending_total"], 500.0)
                 r3 = srv.calibrate({"mode": "reconcile", "fund_code": "110020", "shares": 1200.0, "cost": 1800.0})
@@ -284,8 +258,8 @@ class FinanceCoreTest(unittest.TestCase):
         idx = pd.bdate_range("2010-01-01", "2020-12-31")
         hs = pd.DataFrame({"close": pd.Series(range(1000, 1000 + len(idx)), index=idx, dtype=float)})
         dv = pd.DataFrame({"close": pd.Series(range(1000, 1000 + len(idx)), index=idx, dtype=float)})
-        mc1 = bc.compute_fi_bootstrap(hs, dv, 40000, 50000, 1379450, n_sim=50, seed=42)
-        mc2 = bc.compute_fi_bootstrap(hs, dv, 40000, 50000, 1379450, n_sim=50, seed=42)
+        mc1 = bc.compute_fi_bootstrap(hs, dv, 40000, 50000, 1379450, n_sim=50, seed=42, eq_ratio=0.7)
+        mc2 = bc.compute_fi_bootstrap(hs, dv, 40000, 50000, 1379450, n_sim=50, seed=42, eq_ratio=0.7)
         self.assertEqual(mc1, mc2)
         for a, b, c in zip(mc1["p25"], mc1["p50"], mc1["p75"]):
             self.assertLessEqual(a, b)
@@ -411,9 +385,11 @@ class FinanceCoreTest(unittest.TestCase):
             "hero": {"gjj": 0, "debt": 0},
             "signal": {},
         }
-        srv._recompute_hero(data)
+        srv._recompute_hero(data, cfg={})
         self.assertEqual(data["hero"]["fi_base"], 50000)
         self.assertEqual(data["signal"]["equity_pct"], 80.0)
+        srv._recompute_hero(data, cfg={"targets": {"allocation": {"equity": 60, "bond": 20, "gold": 10, "cash": 10, "other": 0}}})
+        self.assertEqual(data["signal"]["equity_pct"], 66.7)
         self.assertIsInstance(srv.get_sidebar_badges()["invest_todos"], int)
 
     def test_recompute_fi_derived_single_source_of_truth(self):
@@ -479,28 +455,7 @@ class FinanceCoreTest(unittest.TestCase):
             finally:
                 srv.DATA = old_data
 
-    def test_l4_hysteresis_survives_config_change_and_clears_guard_flag(self):
-        data = {"signal": {"exit_on": True, "target_pct": 52, "l4_as_of": "2026-11-20", "l4_guard_blocked": True}}
-        market = {
-            "updated": "2026-12-20 21:00",
-            "l4": {"pe": 14.0, "pct": 65.0},
-            "l4_decision": {"as_of": "2026-12-20", "pe": 14.0, "pct": 65.0},
-            "cape_guard": {"warn": False, "cape_pct": 70.0},
-            "groups": [{"title": "A股", "rows": []}],
-        }
-        old_l4 = um.CFG.get("params", {}).get("enable_l4")
-        um.CFG.setdefault("params", {})["enable_l4"] = True
-        try:
-            exit_r = int(um.CFG["targets"]["equity_ratio"] * (um.CFG["targets"]["hs300_share_of_equity"] * um.CFG["params"]["exit_hs300_scale"] + (1 - um.CFG["targets"]["hs300_share_of_equity"])) * 100 + 0.5)
-            um.update_signal(data, market, today=datetime.date(2026, 12, 20))
-            self.assertTrue(data["signal"]["exit_on"])
-            self.assertEqual(data["signal"]["target_pct"], exit_r)
-            self.assertFalse(data["signal"]["l4_guard_blocked"])
-        finally:
-            if old_l4 is None:
-                um.CFG["params"].pop("enable_l4", None)
-            else:
-                um.CFG["params"]["enable_l4"] = old_l4
+
 
     def test_bond_10y_latest_and_sp500_cache_and_auto_refresh_tpl(self):
         import json
@@ -977,28 +932,7 @@ class FinanceCoreTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_l4_disabled_by_default_keeps_base_target(self):
-        data = {"signal": {"exit_on": True, "l4_as_of": "2026-11-20"}}
-        market = {
-            "updated": "2026-12-20 21:00",
-            "l4": {"pe": 16.0, "pct": 95.0},
-            "l4_decision": {"as_of": "2026-12-20", "pe": 16.0, "pct": 95.0},
-            "cape_guard": {"warn": False, "cape_pct": 85.0},
-            "groups": [{"title": "A股", "rows": []}],
-        }
-        old_l4 = um.CFG.get("params", {}).get("enable_l4")
-        um.CFG.setdefault("params", {})["enable_l4"] = False
-        try:
-            base_r = int(um.CFG["targets"]["equity_ratio"] * 100 + 0.5)
-            um.update_signal(data, market, today=datetime.date(2026, 12, 20))
-            self.assertFalse(data["signal"]["exit_on"])
-            self.assertFalse(data["signal"]["l4_guard_blocked"])
-            self.assertEqual(data["signal"]["target_pct"], base_r)
-        finally:
-            if old_l4 is None:
-                um.CFG["params"].pop("enable_l4", None)
-            else:
-                um.CFG["params"]["enable_l4"] = old_l4
+
 
     def test_render_escapes_script_tag_in_json(self):
         import json
@@ -1522,6 +1456,337 @@ class FinanceCoreTest(unittest.TestCase):
             self.assertIn("data", h.payload)
             for k in ("market", "assets", "hero", "sidebar_badges"):
                 self.assertIn(k, h.payload["data"])
+
+    def test_same_category_funds_dca_and_setup_init_no_collision(self):
+        import datetime
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+        import update_market as um
+
+        # 1) Legacy data where two equity funds share key="equity": apply_dca must match by fund_code first
+        data = {
+            "assets": [
+                {"name": "权益基金A", "key": "equity", "category": "equity", "fund_code": "000001",
+                 "shares": 100.0, "cost": 100.0, "value": 100.0, "nav": 1.0, "pending": 0.0, "fee_rate": 0.0, "lots": []},
+                {"name": "权益基金B", "key": "equity", "category": "equity", "fund_code": "000002",
+                 "shares": 100.0, "cost": 100.0, "value": 100.0, "nav": 2.0, "pending": 0.0, "fee_rate": 0.0, "lots": []},
+            ],
+            "dca": {
+                "day": 27,
+                "start": "2026-12-27",
+                "items": [
+                    {"key": "equity", "name": "权益基金A", "fund_code": "000001", "amount": 100.0},
+                    {"key": "equity", "name": "权益基金B", "fund_code": "000002", "amount": 200.0},
+                ],
+            },
+        }
+        fake_nav = lambda code, dt: (1.0, datetime.date(2026, 12, 28)) if code == "000001" else (2.0, datetime.date(2026, 12, 28))
+        with mock.patch.object(um, "nav_since", side_effect=fake_nav):
+            added = um.apply_dca(data, today=datetime.date(2026, 12, 28))
+        self.assertEqual(len(added), 2)
+        self.assertAlmostEqual(data["assets"][0]["cost"], 200.0, places=2)
+        self.assertAlmostEqual(data["assets"][1]["cost"], 300.0, places=2)
+        self.assertAlmostEqual(data["assets"][0]["shares"], 200.0, places=2)
+        self.assertAlmostEqual(data["assets"][1]["shares"], 200.0, places=2)
+
+        # 2) setup_init with two same-category funds must generate unique keys and isolate state + DCA
+        with tempfile.TemporaryDirectory() as td:
+            data_p = Path(td) / "data.json"
+            cfg_p = Path(td) / "config.json"
+            data_p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0},
+                "assets": [
+                    {"name": "权益基金A", "key": "equity", "category": "equity", "fund_code": "000001",
+                     "value": 1000.0, "cost": 900.0, "shares": 1000.0, "pending": 111.0,
+                     "lots": [{"shares": 100.0, "nav": 1.0, "date": "2026-12-01", "amount": 100.0}]},
+                    {"name": "权益基金B", "key": "equity", "category": "equity", "fund_code": "000002",
+                     "value": 2000.0, "cost": 1800.0, "shares": 1000.0, "pending": 222.0,
+                     "lots": [{"shares": 200.0, "nav": 2.0, "date": "2026-12-02", "amount": 400.0}]},
+                ],
+                "dca": {"day": 27, "items": []},
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                sd.setup_init({"assets": [
+                    {"key": "equity", "name": "权益基金A", "category": "equity", "fund_code": "000001",
+                     "value": 1000.0, "monthly_dca": 100.0},
+                    {"key": "equity", "name": "权益基金B", "category": "equity", "fund_code": "000002",
+                     "value": 2000.0, "monthly_dca": 200.0},
+                ]})
+                out = json.loads(data_p.read_text(encoding="utf-8"))
+                a0, a1 = out["assets"][0], out["assets"][1]
+                self.assertNotEqual(a0["key"], a1["key"])
+                self.assertEqual(a0["pending"], 111.0)
+                self.assertEqual(a1["pending"], 222.0)
+                self.assertEqual(a0["lots"][0]["amount"], 100.0)
+                self.assertEqual(a1["lots"][0]["amount"], 400.0)
+                dca_items = out["dca"]["items"]
+                self.assertEqual(len(dca_items), 2)
+                self.assertEqual({x["fund_code"]: x["amount"] for x in dca_items}, {"000001": 100.0, "000002": 200.0})
+
+                # 2b) Changing a row's fund_code in setup_init must NOT inherit the old fund's pending/lots
+                sd.setup_init({"assets": [
+                    {"key": a0["key"], "name": "替换新基金", "category": "equity", "fund_code": "000003",
+                     "value": 1000.0, "monthly_dca": 100.0},
+                ]})
+                out_changed = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertEqual(out_changed["assets"][0].get("pending", 0), 0)
+                self.assertEqual(out_changed["assets"][0].get("lots", []), [])
+
+                # 3) Fast refresh DCA due check must match by fund_code first (not be fooled by A's key="equity")
+                today_iso = datetime.date.today().isoformat()
+                cur_ym = datetime.date.today().strftime("%Y-%m")
+                data_p.write_text(json.dumps({
+                    "hero": {"gjj": 0, "debt": 0},
+                    "market": {"updated": f"{today_iso} 10:00", "groups": []},
+                    "assets": [
+                        {"name": "权益基金A", "key": "equity", "category": "equity", "fund_code": "000001",
+                         "value": 1000.0, "shares": 1000.0, "nav": 1.0, "last_dca_month": cur_ym},
+                        {"name": "权益基金B", "key": "equity", "category": "equity", "fund_code": "000002",
+                         "value": 2000.0, "shares": 1000.0, "nav": 2.0, "last_dca_month": "2020-01"},
+                    ],
+                    "dca": {
+                        "day": 1,
+                        "start": "2020-01-01",
+                        "items": [
+                            {"key": "equity", "name": "权益基金A", "fund_code": "000001", "amount": 100.0},
+                            {"key": "equity", "name": "权益基金B", "fund_code": "000002", "amount": 200.0},
+                        ],
+                    },
+                    "history": [],
+                }, ensure_ascii=False), encoding="utf-8")
+                self.assertIsNone(sd._fast_refresh_in_process(auto=False))
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_rejects_nan_and_infinity_inputs(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+        import sys
+
+        jizhang_dir = str(Path(__file__).resolve().parents[2] / "记账")
+        if jizhang_dir not in sys.path:
+            sys.path.insert(0, jizhang_dir)
+        import ledger as lg
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            data_p = Path(td) / "data.json"
+            cfg_p = Path(td) / "config.json"
+            data_p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0},
+                "assets": [{"name": "现金", "key": "cash", "category": "cash", "value": 1000.0}],
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            valid_assets = [{"key": "equity", "name": "宽基", "category": "equity", "fund_code": "000311", "value": 1000.0}]
+            try:
+                for bad in ("nan", "inf", "-inf", float("nan"), float("inf")):
+                    with self.assertRaisesRegex(ValueError, "有限数字"):
+                        sd.setup_init({"annual_spend": bad, "assets": valid_assets})
+                    with self.assertRaisesRegex(ValueError, "有限数字"):
+                        sd.calibrate({"mode": "balances", "cash": bad})
+                    with self.assertRaisesRegex(ValueError, "有限数字"):
+                        sd.calibrate({"mode": "add_fund", "name": "测试基金", "fund_code": "000999",
+                                      "key": "equity", "shares": bad})
+                    with self.assertRaisesRegex(ValueError, "有限数字"):
+                        sd.save_radars({"radars": ["sp500"], "min_daily": bad})
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+        with mock.patch.object(lg, "load_rules", return_value={"spend_categories": ["餐饮"], "income_categories": ["工资"]}):
+            for bad in ("nan", "inf", "-inf", float("nan"), float("inf")):
+                with self.assertRaisesRegex(ValueError, "有限数字"):
+                    lg.add_manual_txn("2026-12-22", "expense", "餐饮", bad, "测试")
+                with self.assertRaisesRegex(ValueError, "有限数字"):
+                    lg.save_budgets({"餐饮": bad})
+
+    def test_preferences_defaults_and_save_preferences(self):
+        import json
+        import tempfile
+        import safeio
+        import serve_dashboard as sd
+
+        # Default preferences: minimalist general mode with FIRE/projection off
+        dflt = safeio.normalize_preferences({})
+        self.assertEqual(dflt["goal_mode"], "none")
+        self.assertTrue(dflt["modules"]["action_plan"])
+        self.assertFalse(dflt["modules"]["projection"])
+        self.assertFalse(dflt["modules"]["post_fi"])
+        self.assertFalse(dflt["modules"]["badges"])
+
+        with tempfile.TemporaryDirectory() as td:
+            data_p = Path(td) / "data.json"
+            cfg_p = Path(td) / "config.json"
+            data_p.write_text(json.dumps({
+                "hero": {"debt": 0, "fi_base": 100000, "net_worth": 120000},
+                "assets": [
+                    {"name": "宽基", "key": "eq1", "category": "equity", "value": 100000.0},
+                    {"name": "现金", "key": "cash", "category": "cash", "value": 20000.0},
+                ],
+                "projection": {"start_age": 28, "balance": 100000, "annual_save": 60000, "rate": 0.036, "end_age": 55},
+                "dca": {"day": 27, "items": []},
+                "signal": {"equity_pct": 83.3, "target_pct": 60},
+            }, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "fi": {"annual_income": 120000, "base_spend": 60000, "primary_wr": 0.035, "dynamic_wr": 0.04, "inflation": 0.025, "real_return_rate": 0.036},
+                "post_fi": {"switch_age": 60, "end_age": 85, "early_rate": 0.035, "late_rate": 0.12},
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                # Reject allocation sum != 100
+                with self.assertRaisesRegex(ValueError, "100%"):
+                    sd.save_preferences({"allocation": {"equity": 50, "bond": 20, "gold": 0, "cash": 0, "other": 0}})
+                # Save custom goal + modules + allocation + memo
+                out = sd.save_preferences({
+                    "goal_mode": "custom",
+                    "custom_goal_name": "买房首付",
+                    "custom_goal_amount": 800000,
+                    "modules": {"projection": True, "strategy_notes": True, "post_fi": False},
+                    "allocation": {"equity": 50, "bond": 30, "gold": 10, "cash": 10, "other": 0},
+                    "dca_day": 15,
+                    "rebalance_band_pp": 8,
+                    "core_spend_alert_monthly": 0,
+                    "start_age": 30,
+                    "primary_wr_pct": 3.0,
+                    "switch_age": 55,
+                    "end_age": 90,
+                    "late_rate_pct": 8.0,
+                    "strategy_memo": "按月定投，长期持有",
+                })
+                self.assertTrue(out["ok"])
+                saved_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                saved_data = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertEqual(saved_cfg["preferences"]["goal_mode"], "custom")
+                self.assertEqual(saved_cfg["preferences"]["custom_goal_name"], "买房首付")
+                self.assertTrue(saved_cfg["preferences"]["modules"]["projection"])
+                self.assertFalse(saved_cfg["preferences"]["modules"]["post_fi"])
+                self.assertEqual(saved_cfg["preferences"]["strategy_memo"], "按月定投，长期持有")
+                self.assertEqual(saved_cfg["targets"]["equity_ratio"], 0.5)
+                self.assertEqual(saved_data["signal"]["target_pct"], 50)
+                self.assertEqual(saved_data["dca"]["day"], 15)
+                self.assertEqual(saved_data["projection"]["start_age"], 30)
+                self.assertEqual(saved_data["hero"]["goal_mode"], "custom")
+                self.assertEqual(saved_data["hero"]["custom_goal_amount"], 800000.0)
+                self.assertEqual(saved_cfg["post_fi"]["switch_age"], 55)
+                self.assertEqual(saved_cfg["post_fi"]["end_age"], 90)
+                self.assertAlmostEqual(saved_cfg["post_fi"]["early_rate"], 0.03)
+                # Reject end_age <= switch_age and cross-field start_age bounds
+                with self.assertRaisesRegex(ValueError, "终了年龄必须大于切换年龄"):
+                    sd.save_preferences({"switch_age": 70, "end_age": 65})
+                with self.assertRaisesRegex(ValueError, "切换年龄不能小于当前年龄"):
+                    sd.save_preferences({"start_age": 70, "switch_age": 60, "end_age": 85})
+                with self.assertRaisesRegex(ValueError, "终了年龄"):
+                    sd.save_preferences({"start_age": 80, "switch_age": 80, "end_age": 80})
+                self.assertEqual(
+                    safeio.normalize_preferences({"preferences": {"custom_goal_amount": float("inf")}})["custom_goal_amount"],
+                    500000.0,
+                )
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_import_upload_stage_cleanup_on_cancel_and_error(self):
+        import base64
+        import routes_books as rb
+
+        class _FakeLedger:
+            def __init__(self, mode):
+                self.mode = mode
+            def import_files(self, paths, passwords=None):
+                if self.mode == "error":
+                    raise RuntimeError("boom")
+                return {
+                    "ok": True, "added": 0, "matched": 0, "rematched": 0,
+                    "need_password_files": [{"name": "a.zip", "path": paths[0]}],
+                }
+
+        b64 = base64.b64encode(b"fake").decode("ascii")
+        res = rb.handle_import_upload({"files": [{"name": "a.zip", "data_b64": b64}]}, _FakeLedger("need_pw"), lambda: None)
+        tok = res["upload_token"]
+        stage_dir = rb._UPLOAD_STAGES[tok]
+        self.assertTrue(stage_dir.exists())
+        out = rb.handle_import_upload({"upload_token": tok, "cancel": True}, _FakeLedger("need_pw"), lambda: None)
+        self.assertTrue(out["canceled"])
+        self.assertFalse(stage_dir.exists())
+        self.assertNotIn(tok, rb._UPLOAD_STAGES)
+
+        before_keys = set(rb._UPLOAD_STAGES.keys())
+        with self.assertRaises(RuntimeError):
+            rb.handle_import_upload({"files": [{"name": "b.zip", "data_b64": b64}]}, _FakeLedger("error"), lambda: None)
+        self.assertEqual(set(rb._UPLOAD_STAGES.keys()), before_keys)
+
+    def test_setup_from_demo_and_calibrate_without_nav(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            data_p = d / "data.json"
+            cfg_p = d / "config.json"
+            data_p.write_text(json.dumps({
+                "meta": {"as_of": "2026-12-01", "version": "演示数据"},
+                "hero": {"debt": 0, "fi_base": 50000, "net_worth": 60000, "daily_pnl": -100, "daily_pnl_date": "2026-12-01", "daily_pnl_pending": []},
+                "assets": [
+                    {"name": "示例基金", "key": "hs300", "category": "equity", "fund_code": "000311", "value": 50000, "cost": 45000, "nav": 2.5, "shares": 20000, "yesterday_pnl": -100},
+                    {"name": "现金", "key": "cash", "category": "cash", "value": 10000},
+                ],
+                "dca": {"day": 27, "start": "2026-12-27", "note": "示例", "items": []},
+                "history": [{"month": "2026-11", "fi_base": 50000, "net_worth": 60000}],
+                "projection": {"start_age": 28, "balance": 50000, "annual_save": 60000, "rate": 0.036, "end_age": 55},
+                "signal": {"equity_pct": 83.3, "target_pct": 60},
+            }, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "fi": {"annual_income": 120000, "base_spend": 60000, "medical_annual": 0, "inflation": 0.025, "primary_wr": 0.035, "dynamic_wr": 0.04, "real_return_rate": 0.036},
+                "post_fi": {"switch_age": 60, "end_age": 85},
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c, old_fetch = sd.DATA, sd.CFG, sd.fetch_fund_lsjz
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                sd.setup_init({
+                    "start_age": 28,
+                    "equity_ratio": 60,
+                    "cash": 10000,
+                    "assets": [{"key": "hs300", "name": "沪深300联接", "category": "equity", "fund_code": "000311", "value": 60000, "cost": 52000, "monthly_dca": 2000}],
+                })
+                cur = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertNotIn("start", cur["dca"])
+                self.assertNotIn("daily_pnl", cur["hero"])
+                self.assertEqual(len(cur["history"]), 1)
+
+                # buy when nav is missing must add to value instead of wiping confirmed value
+                sd.calibrate({"mode": "trade", "fund_code": "000311", "action": "buy", "amount": 2000, "order_time": "2026-12-23 14:00"})
+                cur = json.loads(data_p.read_text(encoding="utf-8"))
+                f0 = next(a for a in cur["assets"] if a.get("fund_code") == "000311")
+                self.assertEqual(f0["value"], 62000.0)
+                self.assertEqual(f0["pending"], 2000.0)
+
+                # reconcile when nav fetch fails must raise ValueError instead of zeroing value
+                sd.fetch_fund_lsjz = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline"))
+                with self.assertRaisesRegex(ValueError, "刷新行情"):
+                    sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 40000, "cost": 54000})
+                cur = json.loads(data_p.read_text(encoding="utf-8"))
+                f0 = next(a for a in cur["assets"] if a.get("fund_code") == "000311")
+                self.assertEqual(f0["value"], 62000.0)
+
+                # reconcile when nav fetch succeeds must compute value from fetched nav
+                sd.fetch_fund_lsjz = lambda *a, **kw: [("2026-12-23", 1.5)]
+                sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 40000, "cost": 54000})
+                cur = json.loads(data_p.read_text(encoding="utf-8"))
+                f0 = next(a for a in cur["assets"] if a.get("fund_code") == "000311")
+                self.assertEqual(f0["value"], 62000.0)
+                self.assertEqual(f0["nav"], 1.5)
+            finally:
+                sd.DATA, sd.CFG, sd.fetch_fund_lsjz = old_d, old_c, old_fetch
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import calendar
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -28,8 +29,9 @@ def _asset_id(a):
 
 def _inject_session_token(html_str):
     tok_js = json.dumps(SESSION_TOKEN)
+    ver_js = json.dumps(updater.APP_VERSION)
     snippet = (
-        f"<script>(function(){{const T={tok_js},F=window.fetch;"
+        f"<script>(function(){{const T={tok_js},F=window.fetch;window.__PRISVEST_VERSION__={ver_js};"
         "window.fetch=function(u,o){o=o?Object.assign({},o):{};"
         "const m=(o.method||'GET').toUpperCase();"
         "const url=typeof u==='string'?u:(u&&u.url||'');"
@@ -49,16 +51,21 @@ import routes_mail  # noqa: E402
 import updater  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 from safeio import (  # noqa: E402
+    DEFAULT_PREFERENCES,
     QDII_RADAR_PRESETS,
     asset_category,
     atomic_write_json,
+    compute_equity_pct,
+    normalize_preferences,
     enabled_qdii_radars,
     fetch_bond_10y_latest,
+    fetch_fund_info,
     fetch_fund_lsjz,
     fetch_qdii_radar,
     fetch_tencent_quotes,
     file_lock,
     format_signal_note,
+    infer_fund_meta,
     load_json_with_example,
     parse_iso_date_prefix,
     recompute_fi_derived,
@@ -125,6 +132,16 @@ def _venv_python():
 
 
 _FAST_BOND_CACHE = {"ts": 0.0, "val": None}
+_FAST_NAV_CACHE = {}  # {(data_path_str, fund_code): (ts_mono, rows)}
+_FAST_QUOTE_CACHE = {}  # {(data_path_str, tuple_codes): (ts_mono, quotes)}
+_FAST_CACHE_LOCK = threading.Lock()
+_FAST_NAV_TTL = 60.0
+_FAST_QUOTE_TTL = 3.0
+_REFRESH_COOLDOWN = 2.0
+
+_REFRESH_STATE_LOCK = threading.Lock()
+_REFRESH_INFLIGHT = None  # {"event": threading.Event(), "result": None}
+_REFRESH_LAST_OK = {"ts": 0.0, "data_path": "", "result": None}
 
 
 def _last_scheduled(today_d, day):
@@ -166,10 +183,12 @@ def _fast_refresh_in_process(auto=False):
         if not start_d or sched >= start_d:
             plan_ym = sched.strftime("%Y-%m")
             for it in dca["items"]:
-                a = next((x for x in assets if it.get("key") and x.get("key") == it.get("key")), None)
-                if not a and it.get("fund_code"):
+                a = None
+                if it.get("fund_code"):
                     a = next((x for x in assets if x.get("fund_code") == it.get("fund_code")), None)
-                if not a:
+                if not a and it.get("key"):
+                    a = next((x for x in assets if x.get("key") == it.get("key")), None)
+                if not a and it.get("name"):
                     a = next((x for x in assets if x.get("name") == it.get("name")), None)
                 if a and a.get("last_dca_month") != plan_ym:
                     return None
@@ -180,21 +199,62 @@ def _fast_refresh_in_process(auto=False):
             quote_codes.extend(r["code"] for r in (g.get("rows") or []) if r.get("code"))
     quote_set = set(quote_codes)
 
+    data_key = str(DATA)
     now_mono = time.monotonic()
-    need_bond = (_FAST_BOND_CACHE["val"] is None) or (now_mono - _FAST_BOND_CACHE["ts"] > 3600)
+    q_cache_key = (data_key, tuple(sorted(quote_codes)))
+    cached_quotes = None
+    nav_rows = {}
+    funds_to_fetch = []
+    with _FAST_CACHE_LOCK:
+        need_bond = (_FAST_BOND_CACHE["val"] is None) or (now_mono - _FAST_BOND_CACHE["ts"] > 3600)
+        q_ent = _FAST_QUOTE_CACHE.get(q_cache_key)
+        if q_ent and (now_mono - q_ent[0]) < _FAST_QUOTE_TTL:
+            cached_quotes = q_ent[1]
+        for a in funds:
+            aid = _asset_id(a)
+            fcode = a["fund_code"]
+            n_ent = _FAST_NAV_CACHE.get((data_key, fcode))
+            if n_ent and (now_mono - n_ent[0]) < _FAST_NAV_TTL:
+                nav_rows[aid] = n_ent[1]
+            else:
+                funds_to_fetch.append(a)
 
-    try:
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            q_fut = ex.submit(fetch_tencent_quotes, quote_codes, 8)
-            nav_futs = {_asset_id(a): ex.submit(fetch_fund_lsjz, a["fund_code"], 5, 8) for a in funds}
-            b_fut = ex.submit(fetch_bond_10y_latest, 8) if need_bond else None
-            quotes = q_fut.result()
-            nav_rows = {aid: fut.result() for aid, fut in nav_futs.items()}
-            if b_fut is not None:
-                _FAST_BOND_CACHE["val"] = b_fut.result()
-                _FAST_BOND_CACHE["ts"] = now_mono
-    except Exception:
-        return None
+    quotes = cached_quotes
+    if quotes is None or funds_to_fetch or need_bond:
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                q_fut = ex.submit(fetch_tencent_quotes, quote_codes, 8) if quotes is None else None
+                nav_futs = {_asset_id(a): (a["fund_code"], ex.submit(fetch_fund_lsjz, a["fund_code"], 5, 8)) for a in funds_to_fetch}
+                b_fut = ex.submit(fetch_bond_10y_latest, 8) if need_bond else None
+                if q_fut is not None:
+                    quotes = q_fut.result()
+                    if quotes and (not quote_codes or all(c in quotes for c in quote_codes)):
+                        with _FAST_CACHE_LOCK:
+                            _FAST_QUOTE_CACHE[q_cache_key] = (now_mono, quotes)
+                for aid, (fcode, fut) in nav_futs.items():
+                    try:
+                        rows = fut.result()
+                        if rows and len(rows) >= 2:
+                            nav_rows[aid] = rows
+                            with _FAST_CACHE_LOCK:
+                                _FAST_NAV_CACHE[(data_key, fcode)] = (now_mono, rows)
+                    except Exception:
+                        # 单只基金净值接口限流/超时时优先复用缓存或沿用现有净值，不触发全量子进程雪崩
+                        with _FAST_CACHE_LOCK:
+                            old_ent = _FAST_NAV_CACHE.get((data_key, fcode))
+                        if old_ent:
+                            nav_rows[aid] = old_ent[1]
+                if b_fut is not None:
+                    try:
+                        b_val = b_fut.result()
+                        with _FAST_CACHE_LOCK:
+                            _FAST_BOND_CACHE["val"] = b_val
+                            _FAST_BOND_CACHE["ts"] = now_mono
+                    except Exception:
+                        pass
+        except Exception:
+            # 行情接口本身网络超时/限流时直接快速报错，避免误回退到 180s 重型子进程
+            return False, "行情接口暂时繁忙或超时，请稍后再试", False
 
     if quote_codes and (not quotes or any(c not in quotes for c in quote_codes)):
         return None
@@ -203,6 +263,8 @@ def _fast_refresh_in_process(auto=False):
     for a in funds:
         rows = nav_rows.get(_asset_id(a)) or []
         if len(rows) < 2:
+            if a.get("nav") is not None and a.get("nav_date"):
+                continue
             return None
         d1 = rows[-1][0]
         idx = a.get("index")
@@ -216,6 +278,7 @@ def _fast_refresh_in_process(auto=False):
             return None
         mkt = data.get("market") or {}
         assets = data.get("assets") or []
+        hs_pe = None
         for g in (mkt.get("groups") or []):
             if g.get("title") in ("A股", "海外"):
                 for r in (g.get("rows") or []):
@@ -223,22 +286,16 @@ def _fast_refresh_in_process(auto=False):
                     if q:
                         r["close"] = round(q[0], 2)
                         r["chg"] = round(q[1], 2)
+                    if r.get("code") == "sh000300" and r.get("pe"):
+                        hs_pe = r.get("pe")
             elif g.get("title") == "利率" and _FAST_BOND_CACHE["val"] is not None:
                 y = float(_FAST_BOND_CACHE["val"])
-                hs_pe = (mkt.get("l4") or {}).get("pe")
                 for r in (g.get("rows") or []):
                     if r.get("name") == "10Y 国债":
                         r["value"] = round(y, 3)
                     elif r.get("name") == "股债性价比" and hs_pe:
                         r["value"] = round(100.0 / float(hs_pe) - y, 2)
 
-        l4 = mkt.get("l4") or {}
-        hs_q = quotes.get("sh000300")
-        if hs_q and l4.get("pe") and l4.get("pe_p80"):
-            close_now = hs_q[0]
-            trigger = close_now * float(l4["pe_p80"]) / float(l4["pe"])
-            l4["trigger_close"] = round(trigger, 1)
-            l4["upside_pct"] = round((trigger / close_now - 1) * 100, 1)
         mkt["updated"] = now_dt.strftime("%Y-%m-%d %H:%M")
         mkt["stale"] = False
         mkt.pop("stale_sources", None)
@@ -257,6 +314,17 @@ def _fast_refresh_in_process(auto=False):
                 continue
             rows = nav_rows.get(_asset_id(a))
             if not rows or len(rows) < 2:
+                # 净值接口临时限流时沿用现有净值，仅按最新指数行情重算盘中估算市值
+                total_shares = float(a.get("shares") or 0)
+                n1 = float(a.get("nav") or 0)
+                pend = float(a.get("pending") or 0)
+                ni, idx = a.get("nav_index"), a.get("index")
+                if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
+                    a["est_value"] = round(total_shares * n1 * idx_px[idx] / ni + pend, 2)
+                else:
+                    a["est_value"] = a.get("value")
+                if a.get("nav_date") and a.get("yesterday_pnl") is not None:
+                    pnl_rows.append((a["name"], a["nav_date"], float(a["yesterday_pnl"])))
                 continue
             (d0, n0), (d1, n1) = rows[-2], rows[-1]
             total_shares = float(a.get("shares") or 0)
@@ -304,8 +372,7 @@ def _can_run_embedded_update():
     return all(importlib.util.find_spec(m) is not None for m in ("update_market", "pandas", "akshare"))
 
 
-def run_refresh(auto=False):
-    """手动/自动刷新：同日优先走进程内纯标准库直连（~0.3-0.5s），跨天/待办走内置模式或 update_market.py。"""
+def _run_refresh_impl(auto=False):
     if auto and CFG.exists():
         try:
             host = (json.loads(CFG.read_text(encoding="utf-8")).get("primary_writer_host") or "").strip().lower()
@@ -345,6 +412,45 @@ def run_refresh(auto=False):
         return False, msg or "update_market.py 执行失败", False
     skipped = auto and ("跳过自动写盘" in (r.stdout or ""))
     return True, "", skipped
+
+
+def run_refresh(auto=False):
+    """手动/自动刷新：并发请求合并复用（singleflight）+ 短时防连点冷却，同日优先直连，跨天/待办走全量更新。"""
+    global _REFRESH_INFLIGHT
+    data_key = str(DATA)
+    now_mono = time.monotonic()
+    with _REFRESH_STATE_LOCK:
+        inflight = _REFRESH_INFLIGHT
+        if inflight is None:
+            if (
+                _REFRESH_LAST_OK["result"] is not None
+                and _REFRESH_LAST_OK["data_path"] == data_key
+                and (now_mono - _REFRESH_LAST_OK["ts"]) < _REFRESH_COOLDOWN
+            ):
+                return _REFRESH_LAST_OK["result"]
+            inflight = {"event": threading.Event(), "result": None}
+            _REFRESH_INFLIGHT = inflight
+            is_leader = True
+        else:
+            is_leader = False
+
+    if not is_leader:
+        inflight["event"].wait(timeout=185)
+        return inflight["result"] or (False, "等待行情刷新超时", False)
+
+    res = (False, "行情刷新异常中断", False)
+    try:
+        res = _run_refresh_impl(auto=auto)
+        return res
+    finally:
+        with _REFRESH_STATE_LOCK:
+            inflight["result"] = res
+            if res and res[0]:
+                _REFRESH_LAST_OK["ts"] = time.monotonic()
+                _REFRESH_LAST_OK["data_path"] = data_key
+                _REFRESH_LAST_OK["result"] = res
+            _REFRESH_INFLIGHT = None
+            inflight["event"].set()
 
 
 def sync_cashflow_actual():
@@ -412,15 +518,19 @@ def setup_init(req):
             val = float(default if raw in (None, "") else raw)
         except (TypeError, ValueError):
             raise ValueError(f"字段 {key} 必须为数字")
+        if not math.isfinite(val):
+            raise ValueError(f"字段 {key} 必须为有限数字")
         if val < lo or val > hi:
             raise ValueError(f"字段 {key} 超出范围 ({lo}..{hi})")
         return val
 
     start_age = int(round(_num(req.get("start_age"), "start_age", 25, 18, 80)))
-    annual_income = round(_num(req.get("annual_income"), "annual_income", 120000), 2)
-    annual_spend = round(_num(req.get("annual_spend"), "annual_spend", 60000, 1.0), 2)
-    medical_annual = round(_num(req.get("medical_annual"), "medical_annual", 6000), 2)
-    equity_ratio = round(_num(req.get("equity_ratio"), "equity_ratio", 80, 0, 100) / 100.0, 4)
+    has_inc = req.get("annual_income") not in (None, "")
+    has_spend = req.get("annual_spend") not in (None, "")
+    has_med = req.get("medical_annual") not in (None, "")
+    has_cash = "cash" in req
+    cash_param = round(_num(req.get("cash"), "cash", 0.0), 2) if has_cash else None
+    equity_ratio = round(_num(req.get("equity_ratio"), "equity_ratio", 60, 0, 100) / 100.0, 4)
     today_s = date.today().strftime("%Y-%m-%d")
 
     raw_assets = req.get("assets")
@@ -440,13 +550,32 @@ def setup_init(req):
     if isinstance(raw_assets, list) and raw_assets:
         with _data_write_lock(include_cfg=True):
             data = load_json_with_example(DATA, default={})
+            old_assets = data.get("assets") or []
+            old_by_code = {
+                str(a.get("fund_code") or "").strip(): a
+                for a in old_assets
+                if str(a.get("fund_code") or "").strip()
+            }
+            key_counts = {}
+            for a in old_assets:
+                ak = str(a.get("key") or "")
+                if ak:
+                    key_counts[ak] = key_counts.get(ak, 0) + 1
             old_by_key = {
                 str(a.get("key") or ""): a
-                for a in (data.get("assets") or [])
-                if a.get("key")
+                for a in old_assets
+                if a.get("key") and key_counts.get(str(a.get("key") or "")) == 1
             }
+            seen_keys = set()
             for i, row in enumerate(raw_assets):
                 name = str(row.get("name") or "").strip()
+                code_pre = str(row.get("fund_code") or "").strip()
+                if not name and re.fullmatch(r"\d{6}", code_pre):
+                    try:
+                        info = fetch_fund_info(code_pre, timeout=6)
+                        name = info["name"]
+                    except Exception:
+                        name = f"基金 {code_pre}"
                 if not name:
                     continue
                 if name in seen_names:
@@ -455,7 +584,6 @@ def setup_init(req):
                 cat = str(row.get("category") or "other").strip().lower()
                 if cat not in ("equity", "bond", "cash", "gold", "other"):
                     cat = "other"
-                key = re.sub(r"[^a-zA-Z0-9_-]", "", str(row.get("key") or "")) or f"asset_{i + 1}"
                 val = round(_num(row.get("value"), f"{name}.value", 0.0), 2)
                 mdca = round(_num(row.get("monthly_dca"), f"{name}.monthly_dca", 0.0), 2)
                 code = str(row.get("fund_code") or "").strip()
@@ -463,12 +591,30 @@ def setup_init(req):
                     if code in seen_codes:
                         raise ValueError(f"基金代码重复：{code}")
                     seen_codes.add(code)
+                raw_key = re.sub(r"[^a-zA-Z0-9_-]", "", str(row.get("key") or ""))
+                if not raw_key or raw_key in seen_keys or (code and raw_key in ("equity", "bond", "gold", "other")):
+                    base_k = f"fund_{code}" if code else (raw_key or f"asset_{i + 1}")
+                    key = base_k
+                    n_dup = 2
+                    while key in seen_keys:
+                        key = f"{base_k}_{n_dup}"
+                        n_dup += 1
+                else:
+                    key = raw_key
+                seen_keys.add(key)
                 if cat == "cash":
                     slot = 8
                 else:
                     slot = slot_order[invest_slot_idx % len(slot_order)]
                     invest_slot_idx += 1
-                old = old_by_key.get(key)
+                if code:
+                    old = old_by_code.get(code)
+                    if not old:
+                        cand = old_by_key.get(raw_key)
+                        if cand and not cand.get("fund_code"):
+                            old = cand
+                else:
+                    old = old_by_key.get(raw_key)
                 item = {
                     "name": name,
                     "key": key,
@@ -485,12 +631,18 @@ def setup_init(req):
                             item[fk] = old[fk]
                     same_val = abs(float(old.get("value") or 0) - val) < 0.005
                     same_code = (old.get("fund_code") or "") == code
+                    if not same_code:
+                        item.pop("index", None)
                     if same_val and same_code and old.get("shares") is not None:
                         item["shares"] = old["shares"]
                     else:
                         item.pop("nav_index", None)
                         item.pop("nav", None)
                         item.pop("nav_date", None)
+                if cat != "cash" and not item.get("index"):
+                    inferred_idx = infer_fund_meta(name).get("index")
+                    if inferred_idx:
+                        item["index"] = inferred_idx
                 if cat != "cash":
                     raw_cost = row.get("cost")
                     if raw_cost not in (None, ""):
@@ -513,10 +665,26 @@ def setup_init(req):
                         eq_monthly += mdca
                     elif cat == "bond":
                         bond_monthly += mdca
+            if has_cash and not any(a.get("category") == "cash" for a in new_assets):
+                old_cash = next((a for a in (data.get("assets") or []) if _asset_category(a) == "cash"), None)
+                new_assets.append({
+                    "name": (old_cash or {}).get("name") or "现金/货币基金",
+                    "key": (old_cash or {}).get("key") or "cash",
+                    "category": "cash",
+                    "slot": 8,
+                    "value": cash_param,
+                    "hold_pnl": None,
+                    "est_value": cash_param,
+                })
             if not new_assets:
                 raise ValueError("请至少保留一项资产")
 
             cfg = load_json_with_example(CFG, default={})
+            old_cf = data.get("cashflow") or {}
+            old_fi = cfg.get("fi") or {}
+            annual_income = round(_num(req.get("annual_income"), "annual_income", old_cf.get("income", old_fi.get("annual_income", 120000))), 2) if has_inc else float(old_cf.get("income", old_fi.get("annual_income", 120000)))
+            annual_spend = round(_num(req.get("annual_spend"), "annual_spend", old_cf.get("spend", old_fi.get("base_spend", 60000)), 1.0), 2) if has_spend else float(old_cf.get("spend", old_fi.get("base_spend", 60000)))
+            medical_annual = round(_num(req.get("medical_annual"), "medical_annual", old_fi.get("medical_annual", 0.0)), 2) if has_med else float(old_fi.get("medical_annual", 0.0))
             cfg.setdefault("targets", {})["equity_ratio"] = equity_ratio
             cfg.setdefault("monthly", {})["base_equity"] = round(eq_monthly, 2)
             cfg["monthly"]["bond"] = round(bond_monthly, 2)
@@ -525,15 +693,23 @@ def setup_init(req):
             cfg["fi"]["medical_annual"] = medical_annual
             atomic_write_json(CFG, cfg)
 
+            was_demo = (data.get("meta") or {}).get("version") == "演示数据"
             data["meta"] = {"as_of": today_s, "version": "本地配置"}
             data["assets"] = new_assets
-            data["cashflow"] = {
-                "income": annual_income,
-                "spend": annual_spend,
-                "save": round(annual_income - annual_spend, 2),
-                "source": "setup",
-                "label": "初始化填写",
-            }
+            if was_demo:
+                data["history"] = []
+            if was_demo or not any(a.get("yesterday_pnl") is not None for a in new_assets if a.get("fund_code")):
+                _hero = data.setdefault("hero", {})
+                for _k in ("daily_pnl", "daily_pnl_date", "daily_pnl_pending"):
+                    _hero.pop(_k, None)
+            if has_inc or has_spend or not old_cf:
+                data["cashflow"] = {
+                    "income": annual_income,
+                    "spend": annual_spend,
+                    "save": round(annual_income - annual_spend, 2),
+                    "source": "setup",
+                    "label": "初始化填写",
+                }
             proj = dict(data.get("projection") or {})
             proj.update({
                 "start_age": start_age,
@@ -541,11 +717,14 @@ def setup_init(req):
                 "end_age": max(start_age + 25, 55),
             })
             data["projection"] = proj
-            dca = dict(data.get("dca") or {"day": 27})
+            dca = dict(data.get("dca") or {"day": 1})
+            if was_demo:
+                dca.pop("start", None)
+                dca.pop("note", None)
             dca["items"] = dca_items
             data["dca"] = dca
             data.setdefault("signal", {})["target_pct"] = int(round(equity_ratio * 100))
-            _recompute_hero(data)
+            _recompute_hero(data, cfg)
             recompute_fi_derived(data, cfg)
             atomic_write_json(DATA, data)
     else:
@@ -553,31 +732,37 @@ def setup_init(req):
     return {"ok": True, "as_of": today_s, "assets": len(new_assets)}
 
 
-def _recompute_hero(data):
-    """按 assets / gjj / debt 重算派生字段。"""
+def _recompute_hero(data, cfg=None):
+    """按 assets / debt 重算派生字段。"""
     hero = data.setdefault("hero", {})
+    hero.pop("gjj", None)
     assets = data.get("assets") or []
     for a in assets:
         if a.get("fund_code"):
             cost = a.get("cost")
             a["hold_pnl"] = round(float(a["value"]) - float(cost), 2) if cost else None
     total = sum(float(a.get("value") or 0) for a in assets)
-    hero["net_worth"] = round(total + float(hero.get("gjj") or 0) - float(hero.get("debt") or 0))
+    hero["net_worth"] = round(total - float(hero.get("debt") or 0))
     invest = sum(float(a.get("value") or 0) for a in assets if _asset_category(a) != "cash")
     hero["fi_base"] = round(invest)
     hero["pending_total"] = round(sum(float(a.get("pending") or 0) for a in assets), 2)
     if "projection" in data:
         data["projection"]["balance"] = hero["fi_base"]
-    if CFG.exists():
+    cfg_use = cfg
+    if cfg_use is None and CFG.exists():
         try:
-            recompute_fi_derived(data, json.loads(CFG.read_text(encoding="utf-8")))
+            cfg_use = json.loads(CFG.read_text(encoding="utf-8"))
+        except Exception:
+            cfg_use = None
+    if cfg_use is not None:
+        try:
+            recompute_fi_derived(data, cfg_use)
         except Exception:
             pass
 
-    eq = sum(float(x.get("value") or 0) for x in assets if _asset_category(x) == "equity")
-    bond = sum(float(x.get("value") or 0) for x in assets if _asset_category(x) == "bond")
-    if eq + bond > 0:
-        data.setdefault("signal", {})["equity_pct"] = round(eq / (eq + bond) * 100, 1)
+    eq_pct = compute_equity_pct(assets, cfg_use)
+    if eq_pct is not None:
+        data.setdefault("signal", {})["equity_pct"] = eq_pct
     format_signal_note(data.get("signal") or {})
 
     ym = date.today().strftime("%Y-%m")
@@ -611,14 +796,7 @@ def get_sidebar_badges(data=None):
             d = None
     if d is not None:
         try:
-            cur_ym = date.today().strftime("%Y-%m")
-            for c in (d.get("checklist") or []):
-                if c.get("status") == "done":
-                    continue
-                due = c.get("due")
-                if not due or due <= cur_ym:
-                    invest_todos += 1
-            invest_alert = bool((d.get("signal") or {}).get("exit_on"))
+            invest_alert = False
             cfg_for_radar = load_json_with_example(CFG, default={})
             r_ids = enabled_qdii_radars(cfg_for_radar)
             r_map = {r.get("id"): r for r in (d.get("qdii_radars") or []) if isinstance(r, dict)}
@@ -669,11 +847,46 @@ def calibrate(req):
         data = load_json_with_example(DATA)
         assets = data.get("assets") or []
         hero = data.setdefault("hero", {})
+        def _fnum(v, label="数值", default=0.0, required=False):
+            if v is None or str(v).strip() == "":
+                if required:
+                    raise ValueError(f"请填写{label}")
+                return float(default)
+            try:
+                val = float(v)
+            except (TypeError, ValueError):
+                raise ValueError(f"{label}必须为数字")
+            if not math.isfinite(val):
+                raise ValueError(f"{label}必须为有限数字")
+            return val
+        _f0 = lambda v: _fnum(v, "金额", 0.0, False)
+
+        def _ensure_nav(asset):
+            nav_v = float(asset.get("nav") or 0)
+            if nav_v > 0:
+                return nav_v
+            fcode = str(asset.get("fund_code") or "").strip()
+            if not fcode:
+                raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作")
+            try:
+                rows = fetch_fund_lsjz(fcode, page_size=5, timeout=6)
+            except Exception as e:
+                raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作") from e
+            if not rows or float(rows[-1][1] or 0) <= 0:
+                raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作")
+            nd, nv = rows[-1]
+            asset["nav"] = float(nv)
+            asset["nav_date"] = nd
+            if asset.get("shares") is None:
+                confirmed = max(0.0, float(asset.get("value") or 0) - float(asset.get("pending") or 0))
+                if confirmed > 0:
+                    asset["shares"] = round(confirmed / asset["nav"], 4)
+            return asset["nav"]
+
         if mode == "balances":
-            cash_val = float(req.get("cash"))
-            debt_val = float(req.get("debt"))
-            gjj_val = float(req.get("gjj"))
-            if cash_val < 0 or debt_val < 0 or gjj_val < 0:
+            cash_val = _f0(req.get("cash"))
+            debt_val = _f0(req.get("debt"))
+            if cash_val < 0 or debt_val < 0:
                 raise ValueError("金额不能为负数")
             cash_asset = next((a for a in assets if asset_category(a) == "cash"), None)
             if not cash_asset:
@@ -681,11 +894,37 @@ def calibrate(req):
             cash_asset["value"] = round(cash_val, 2)
             cash_asset["est_value"] = round(cash_val, 2)
             hero["debt"] = round(debt_val, 2)
-            hero["gjj"] = round(gjj_val, 2)
+            hero.pop("gjj", None)
+        elif mode == "emergency":
+            cash_val = _f0(req.get("cash"))
+            if cash_val < 0:
+                raise ValueError("应急金不能为负数")
+            cash_asset = next((a for a in assets if asset_category(a) == "cash"), None)
+            if not cash_asset:
+                slot = max((int(x.get("slot") or 0) for x in assets), default=0) + 1
+                cash_asset = {
+                    "name": "现金/货币基金",
+                    "key": "cash",
+                    "category": "cash",
+                    "slot": slot,
+                    "value": round(cash_val, 2),
+                    "hold_pnl": None,
+                    "est_value": round(cash_val, 2),
+                }
+                assets.append(cash_asset)
+            else:
+                cash_asset["value"] = round(cash_val, 2)
+                cash_asset["est_value"] = round(cash_val, 2)
+            hero.pop("emergency_months", None)
+        elif mode == "debt":
+            debt_val = _f0(req.get("debt"))
+            if debt_val < 0:
+                raise ValueError("负债不能为负数")
+            hero["debt"] = round(debt_val, 2)
         elif mode == "trade":
             code = str(req.get("fund_code") or "").strip()
             action = req.get("action")
-            amount = float(req.get("amount"))
+            amount = _fnum(req.get("amount"), "交易金额", required=True)
             if amount <= 0:
                 raise ValueError("交易金额必须大于 0")
             a = next((x for x in assets if x.get("fund_code") == code), None)
@@ -715,10 +954,13 @@ def calibrate(req):
                 a["pending_order_date"] = orders[0]["order_date"]
                 a["pending_until"] = orders[0]["until"]
                 a["confirm_note"] = f"{order_d} 申购 ¥{amount:,.2f}，预计 {until_d} 起计收益"
-                a["value"] = round(float(a.get("shares") or 0) * float(a.get("nav") or 0) + a["pending"], 2)
+                if a.get("shares") is not None and float(a.get("nav") or 0) > 0:
+                    a["value"] = round(float(a["shares"]) * float(a["nav"]) + a["pending"], 2)
+                else:
+                    a["value"] = round(float(a.get("value") or 0) + amount, 2)
                 a["est_value"] = a["value"]
             elif action == "sell":
-                nav = float(a.get("nav") or 0)
+                nav = _ensure_nav(a)
                 if nav <= 0:
                     raise ValueError("当前净值无效，无法按份额扣减")
                 old_shares = float(a.get("shares") or 0)
@@ -765,19 +1007,20 @@ def calibrate(req):
                 raise ValueError("无效交易类型")
         elif mode == "reconcile":
             code = str(req.get("fund_code") or "").strip()
-            shares = float(req.get("shares"))
+            shares = _fnum(req.get("shares"), "份额", required=True)
             if shares < 0:
                 raise ValueError("份额不能为负数")
             a = next((x for x in assets if x.get("fund_code") == code), None)
             if not a:
                 raise ValueError(f"未找到基金 {code}")
+            nav = _ensure_nav(a)
             a["shares"] = round(shares, 4)
             if req.get("cost") is not None and str(req.get("cost")).strip() != "":
-                cost_v = float(req.get("cost"))
+                cost_v = _fnum(req.get("cost"), "持仓成本", required=True)
                 if cost_v < 0:
                     raise ValueError("持仓成本不能为负数")
                 a["cost"] = round(cost_v, 2)
-            a["value"] = round(a["shares"] * float(a.get("nav") or 0) + float(a.get("pending") or 0), 2)
+            a["value"] = round(a["shares"] * nav + float(a.get("pending") or 0), 2)
             a["est_value"] = a["value"]
             a.pop("dca_check_note", None)
         elif mode == "add_fund":
@@ -787,7 +1030,10 @@ def calibrate(req):
             if not re.fullmatch(r"\d{6}", code):
                 raise ValueError("基金代码必须为 6 位数字")
             if not name:
-                raise ValueError("基金名称不能为空")
+                try:
+                    name = fetch_fund_info(code, timeout=6)["name"]
+                except Exception as e:
+                    raise ValueError(f"未查到基金 {code} 名称，请手动填写") from e
             if key not in ("hs300", "dividend", "overseas", "bond", "equity", "gold", "other"):
                 raise ValueError("无效资产类别")
             cat_map = {
@@ -805,11 +1051,11 @@ def calibrate(req):
             if any(x.get("name") == name for x in assets):
                 raise ValueError(f"基金名称 {name} 已存在")
 
-            shares = float(req.get("shares") or 0)
-            cost = float(req.get("cost") or 0)
-            pending = float(req.get("pending") or 0)
-            dca_amount = float(req.get("dca_amount") or 0)
-            fee_rate = float(req.get("fee_rate") if req.get("fee_rate") not in (None, "") else 0.0012)
+            shares = _fnum(req.get("shares"), "当前份额", 0.0)
+            cost = _fnum(req.get("cost"), "累计成本", 0.0)
+            pending = _fnum(req.get("pending"), "在途金额", 0.0)
+            dca_amount = _fnum(req.get("dca_amount"), "月定投金额", 0.0)
+            fee_rate = _fnum(req.get("fee_rate"), "申购费率", 0.0012)
             if shares < 0 or cost < 0 or pending < 0 or dca_amount < 0:
                 raise ValueError("份额、成本、在途或定投金额不能为负数")
             if not (0 <= fee_rate < 0.1):
@@ -828,7 +1074,7 @@ def calibrate(req):
             if raw_idx in ("none", ""):
                 idx = None
             elif raw_idx is None:
-                idx = {"hs300": "sh000300", "dividend": "sh000922", "overseas": "usINX", "bond": "H11001"}.get(key)
+                idx = infer_fund_meta(name).get("index") or {"hs300": "sh000300", "dividend": "sh000922", "overseas": "usINX", "bond": "H11001"}.get(key)
             else:
                 idx = str(raw_idx).strip() or None
 
@@ -844,9 +1090,16 @@ def calibrate(req):
             val = round(shares * n1 + pending, 2)
             if pending > 0 and cost == 0:
                 cost = round(pending, 2)
+            existing_keys = {str(x.get("key") or "") for x in assets}
+            asset_key = f"fund_{code}"
+            if asset_key in existing_keys:
+                n_dup = 2
+                while f"{asset_key}_{n_dup}" in existing_keys:
+                    n_dup += 1
+                asset_key = f"{asset_key}_{n_dup}"
             new_asset = {
                 "name": name,
-                "key": key,
+                "key": asset_key,
                 "category": cat,
                 "fund_code": code,
                 "slot": slot,
@@ -880,17 +1133,18 @@ def calibrate(req):
                 dca_amt_i = int(round(dca_amount))
                 dca = data.setdefault("dca", {"day": 27, "items": []})
                 dca.setdefault("items", []).append({
+                    "key": asset_key,
                     "name": name,
                     "amount": dca_amt_i,
                     "fund_code": code,
                     "fee_rate": round(fee_rate, 6),
                 })
-                if CFG.exists():
+                if CFG.exists() and cat in ("equity", "bond"):
                     cfg = json.loads(CFG.read_text(encoding="utf-8"))
                     m_cfg = cfg.setdefault("monthly", {})
-                    if key == "bond":
+                    if cat == "bond":
                         m_cfg["bond"] = int(m_cfg.get("bond", 0)) + dca_amt_i
-                    else:
+                    elif cat == "equity":
                         m_cfg["base_equity"] = int(m_cfg.get("base_equity", 0)) + dca_amt_i
                     atomic_write_json(CFG, cfg)
         else:
@@ -915,6 +1169,8 @@ def save_radars(req):
         max_prem = float(1.0 if req.get("max_premium_pct") in (None, "") else req.get("max_premium_pct"))
     except (TypeError, ValueError):
         raise ValueError("阈值必须为数字")
+    if not (math.isfinite(min_daily) and math.isfinite(max_prem)):
+        raise ValueError("阈值必须为有限数字")
     if min_daily < 0:
         raise ValueError("场外日限额阈值不能为负数")
     if not (-10 <= max_prem <= 50):
@@ -960,6 +1216,116 @@ def save_radars(req):
     return {"ok": True, "radars": valid_ids, "qdii_radars": results}
 
 
+def save_preferences(req):
+    """保存开源可配偏好：目标模式、模块开关、5 类目标配比、定投/再平衡/推演/FIRE 参数与个人投资纪律。"""
+    if not isinstance(req, dict):
+        raise ValueError("请求体必须为 JSON 对象")
+
+    def _num(raw, field, default=0.0, lo=0.0, hi=1e12):
+        if raw is None or raw == "":
+            return float(default)
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"字段 {field} 必须为数字")
+        if not math.isfinite(v):
+            raise ValueError(f"字段 {field} 必须为有限数字")
+        if v < lo or v > hi:
+            raise ValueError(f"字段 {field} 超出范围 ({lo}..{hi})")
+        return v
+
+    with _data_write_lock(include_cfg=True):
+        cfg = load_json_with_example(CFG, default={})
+        data = load_json_with_example(DATA, default={})
+
+        cur_prefs = normalize_preferences(cfg)
+        if "goal_mode" in req:
+            gm = str(req.get("goal_mode") or "").strip().lower()
+            if gm not in ("none", "custom", "fire"):
+                raise ValueError("goal_mode 必须为 none / custom / fire")
+            cur_prefs["goal_mode"] = gm
+        if "custom_goal_name" in req:
+            cur_prefs["custom_goal_name"] = str(req.get("custom_goal_name") or "").strip()[:40] or "储蓄目标"
+        if "custom_goal_amount" in req:
+            cur_prefs["custom_goal_amount"] = round(_num(req.get("custom_goal_amount"), "custom_goal_amount", cur_prefs["custom_goal_amount"], 0.0, 1e11), 2)
+        if isinstance(req.get("modules"), dict):
+            for k in DEFAULT_PREFERENCES["modules"]:
+                if k in req["modules"]:
+                    cur_prefs["modules"][k] = bool(req["modules"][k])
+        if "strategy_memo" in req:
+            cur_prefs["strategy_memo"] = str(req.get("strategy_memo") or "")[:2000]
+        cfg["preferences"] = cur_prefs
+
+        if isinstance(req.get("allocation"), dict):
+            cats = ("equity", "bond", "gold", "cash", "other")
+            alloc = {}
+            for c in cats:
+                alloc[c] = round(_num(req["allocation"].get(c), f"allocation.{c}", 0.0, 0.0, 100.0), 2)
+            total_pct = sum(alloc.values())
+            if total_pct < 99.5 or total_pct > 100.5:
+                raise ValueError(f"各类别目标占比之和必须为 100%（当前 {total_pct:.1f}%）")
+            cfg.setdefault("targets", {})["allocation"] = alloc
+            eq_ratio = round(alloc["equity"] / 100.0, 4)
+            cfg["targets"]["equity_ratio"] = eq_ratio
+            data.setdefault("signal", {})["target_pct"] = int(round(alloc["equity"]))
+
+        if "dca_day" in req and req.get("dca_day") not in (None, ""):
+            dca_day = int(round(_num(req.get("dca_day"), "dca_day", 1, 1, 28)))
+            data.setdefault("dca", {})["day"] = dca_day
+
+        params = cfg.setdefault("params", {})
+        if "rebalance_band_pp" in req and req.get("rebalance_band_pp") not in (None, ""):
+            params["rebalance_band_pp"] = round(_num(req.get("rebalance_band_pp"), "rebalance_band_pp", params.get("rebalance_band_pp", 5), 0.0, 50.0), 2)
+        if "core_spend_alert_monthly" in req and req.get("core_spend_alert_monthly") not in (None, ""):
+            params["core_spend_alert_monthly"] = round(_num(req.get("core_spend_alert_monthly"), "core_spend_alert_monthly", params.get("core_spend_alert_monthly", 5000), 0.0, 1e7), 2)
+
+        fi = cfg.setdefault("fi", {})
+        if "annual_income" in req and req.get("annual_income") not in (None, ""):
+            fi["annual_income"] = round(_num(req.get("annual_income"), "annual_income", fi.get("annual_income", 120000), 0.0, 1e10), 2)
+        if "base_spend" in req and req.get("base_spend") not in (None, ""):
+            fi["base_spend"] = round(_num(req.get("base_spend"), "base_spend", fi.get("base_spend", 60000), 1.0, 1e10), 2)
+        if "medical_annual" in req and req.get("medical_annual") not in (None, ""):
+            fi["medical_annual"] = round(_num(req.get("medical_annual"), "medical_annual", fi.get("medical_annual", 0), 0.0, 1e8), 2)
+        if "inflation_pct" in req and req.get("inflation_pct") not in (None, ""):
+            fi["inflation"] = round(_num(req.get("inflation_pct"), "inflation_pct", 2.5, 0.0, 20.0) / 100.0, 5)
+        if "real_return_pct" in req and req.get("real_return_pct") not in (None, ""):
+            fi["real_return_rate"] = round(_num(req.get("real_return_pct"), "real_return_pct", 3.6, -5.0, 25.0) / 100.0, 5)
+        if "primary_wr_pct" in req and req.get("primary_wr_pct") not in (None, ""):
+            fi["primary_wr"] = round(_num(req.get("primary_wr_pct"), "primary_wr_pct", 3.5, 1.0, 15.0) / 100.0, 5)
+        if "dynamic_wr_pct" in req and req.get("dynamic_wr_pct") not in (None, ""):
+            fi["dynamic_wr"] = round(_num(req.get("dynamic_wr_pct"), "dynamic_wr_pct", 4.0, 1.0, 20.0) / 100.0, 5)
+        if "dynamic_bad_year_cut_pct" in req and req.get("dynamic_bad_year_cut_pct") not in (None, ""):
+            fi["dynamic_bad_year_cut"] = round(_num(req.get("dynamic_bad_year_cut_pct"), "dynamic_bad_year_cut_pct", 10.0, 0.0, 50.0) / 100.0, 5)
+        if "ratchet_ratio_pct" in req and req.get("ratchet_ratio_pct") not in (None, ""):
+            fi["ratchet_ratio"] = round(_num(req.get("ratchet_ratio_pct"), "ratchet_ratio_pct", 75.0, 0.0, 100.0) / 100.0, 5)
+
+        cur_start_age = int(round(_num(req.get("start_age"), "start_age", 25, 18, 80))) if "start_age" in req and req.get("start_age") not in (None, "") else int((data.get("projection") or {}).get("start_age", 25))
+
+        post_fi = cfg.setdefault("post_fi", {})
+        sw_age = int(round(_num(req.get("switch_age"), "switch_age", post_fi.get("switch_age", 60), 30, 90))) if "switch_age" in req and req.get("switch_age") not in (None, "") else int(post_fi.get("switch_age", 60))
+        end_age = int(round(_num(req.get("end_age"), "end_age", post_fi.get("end_age", 85), 40, 110))) if "end_age" in req and req.get("end_age") not in (None, "") else int(post_fi.get("end_age", 85))
+        if end_age <= sw_age:
+            raise ValueError("终了年龄必须大于切换年龄")
+        if cur_start_age >= end_age:
+            raise ValueError("终了年龄必须大于当前年龄")
+        if cur_start_age > sw_age:
+            raise ValueError("切换年龄不能小于当前年龄")
+        if "start_age" in req and req.get("start_age") not in (None, ""):
+            data.setdefault("projection", {})["start_age"] = cur_start_age
+        post_fi["switch_age"] = sw_age
+        post_fi["end_age"] = end_age
+        if "late_rate_pct" in req and req.get("late_rate_pct") not in (None, ""):
+            post_fi["late_rate"] = round(_num(req.get("late_rate_pct"), "late_rate_pct", 12.0, 1.0, 50.0) / 100.0, 5)
+        if "primary_wr" in fi:
+            post_fi["early_rate"] = fi["primary_wr"]
+
+        _recompute_hero(data, cfg)
+        recompute_fi_derived(data, cfg)
+        atomic_write_json(CFG, cfg)
+        atomic_write_json(DATA, data)
+    return {"ok": True, "preferences": cur_prefs}
+
+
 def build_dashboard_data():
     data = load_json_with_example(DATA)
     # 规则/参数从 config.json 合并（目标配比、阈值等），并实时重算 FI 派生字段
@@ -967,6 +1333,7 @@ def build_dashboard_data():
     if cfg is not None:
         recompute_fi_derived(data, cfg)
         data["rules"] = cfg
+    data.setdefault("rules", {})["preferences"] = normalize_preferences(cfg or {})
     data["radar_catalog"] = [
         {"id": k, "name": v["name"], "desc": v["desc"]}
         for k, v in QDII_RADAR_PRESETS.items()
@@ -1085,7 +1452,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if routes_invest.handle_get(
             self, path, parsed,
-            updater=updater, frozen=FROZEN, fetch_tencent_quotes=fetch_tencent_quotes,
+            updater=updater, frozen=FROZEN,
+            fetch_tencent_quotes=fetch_tencent_quotes,
+            fetch_fund_info=fetch_fund_info,
         ):
             return
         if routes_mail.handle_get(self, path, parsed, mail_sync):
@@ -1128,7 +1497,7 @@ class Handler(BaseHTTPRequestHandler):
             on_wake=ON_WAKE, on_quit=ON_QUIT, updater=updater, root=ROOT,
             setup_init=setup_init, save_radars=save_radars, calibrate=calibrate,
             load_json_with_example=load_json_with_example, atomic_write_json=atomic_write_json,
-            build_dashboard_data=build_dashboard_data,
+            build_dashboard_data=build_dashboard_data, save_preferences=save_preferences,
         ):
             return
         self.send_error(404)

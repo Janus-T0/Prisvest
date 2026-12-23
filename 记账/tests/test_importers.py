@@ -286,6 +286,27 @@ class ImportersTest(unittest.TestCase):
         self.assertNotEqual(out[0]["trade_no"], out[1]["trade_no"])
         self.assertEqual(skipped, 2)
 
+    def test_bank_csv_does_not_misdetect_bank_from_counterparty(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "bank_12m.csv"
+            write_csv(p1, [
+                ["交易日期", "摘要", "支出金额", "收入金额", "对方户名"],
+                ["2026-11-08", "消费", "265.00", "", "盒马鲜生"],
+                ["2026-11-25", "还款", "1000.00", "", "招商银行信用卡"],
+            ])
+            plat1, rows1, _ = imp.parse_file_with_meta(p1)
+            self.assertEqual(plat1, imp.PLATFORM_BANK)
+            self.assertEqual(rows1[0]["pay"], "银行卡")
+
+            p2 = Path(td) / "statement.csv"
+            write_csv(p2, [
+                ["招商银行交易流水"],
+                ["交易日期", "摘要", "支出金额", "收入金额", "对方户名"],
+                ["2026-11-08", "消费", "265.00", "", "盒马鲜生"],
+            ])
+            _, rows2, _ = imp.parse_file_with_meta(p2)
+            self.assertEqual(rows2[0]["pay"], "招商银行储蓄卡")
+
     def test_bank_zip_merges_multiple_csvs_and_rejects_oversize(self):
         with tempfile.TemporaryDirectory() as td:
             zp = Path(td) / "bank_multi.zip"

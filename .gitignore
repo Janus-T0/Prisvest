@@ -1,6 +1,7 @@
 # 个人数据（绝不提交）
 data.json
 data-*.json
+*-DESKTOP-*
 models/config.json
 记账/rules.json
 记账/data/

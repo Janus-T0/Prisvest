@@ -85,7 +85,8 @@ def handle_post(handler, path, body, mail_sync, sync_cashflow_actual):
                 account_id=account_id,
                 include_dismissed=include_dismissed,
             )
-            if mode == "full" and (res.get("auto_imported") or {}).get("added", 0) > 0:
+            _imp = res.get("auto_imported") or {}
+            if mode == "full" and (_imp.get("added", 0) > 0 or _imp.get("matched", 0) > 0):
                 try:
                     sync_cashflow_actual()
                 except Exception:
@@ -149,7 +150,8 @@ def handle_post(handler, path, body, mail_sync, sync_cashflow_actual):
         try:
             req = json.loads(body.decode("utf-8")) if body else {}
             res = mail_sync.restore_dismissed(req.get("id"))
-            if (res.get("auto_imported") or {}).get("added", 0) > 0:
+            _imp = res.get("auto_imported") or {}
+            if _imp.get("added", 0) > 0 or _imp.get("matched", 0) > 0:
                 try:
                     sync_cashflow_actual()
                 except Exception:

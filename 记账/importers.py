@@ -497,7 +497,7 @@ def _parse_zip_with_meta(path, password=None):
                 elif _is_bank_csv_head(head):
                     rows = list(csv.reader(io.StringIO(text)))
                     parsed_rows, sk = _bank_from_rows_with_meta(
-                        rows, bank_hint=_detect_bank_name(zip_stem + "\n" + member_name + "\n" + text[:800])
+                        rows, bank_hint=_detect_bank_name(zip_stem + "\n" + member_name)
                     )
                     out.extend(parsed_rows)
                     skipped_invalid += sk
@@ -717,13 +717,13 @@ def _bank_header_from_rows(rows):
 
 
 def _bank_from_rows_with_meta(rows, bank_hint="银行卡"):
-    head_text = "\n".join(" ".join(str(c) for c in r if c is not None) for r in rows[:15])
-    if bank_hint == "银行卡":
-        bank_hint = _detect_bank_name(head_text)
     hit = _bank_header_from_rows(rows)
     if not hit:
         raise ValueError("未识别到银行账单表头（需包含日期列与金额/收入/支出列）")
     hi, header, c_date, c_amt, c_in, c_out = hit
+    if bank_hint == "银行卡" and hi > 0:
+        head_text = "\n".join(" ".join(str(c) for c in r if c is not None) for r in rows[:hi])
+        bank_hint = _detect_bank_name(head_text)
     c_dir = _find_col(header, _BANK_DIR_KEYS)
     c_sum = _find_col(header, _BANK_SUM_KEYS)
     c_cp = _find_col(header, _BANK_CP_KEYS)
@@ -780,7 +780,7 @@ def _bank_from_rows(rows, bank_hint="银行卡"):
 def parse_bank_csv(path):
     text = decode_bytes(Path(path).read_bytes())
     rows = list(csv.reader(io.StringIO(text)))
-    return _bank_from_rows(rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + text[:800]))
+    return _bank_from_rows(rows, bank_hint=_detect_bank_name(Path(path).name))
 
 
 def parse_bank_xlsx(path):
@@ -877,7 +877,8 @@ def detect_platform(path):
         if p.exists():
             try:
                 with zipfile.ZipFile(p) as z:
-                    raw_names = z.namelist()
+                    infos = _check_zip_limits(z)
+                    raw_names = [i.filename for i in infos]
                     names = [n.lower() for n in raw_names]
                     has_pdf = any(n.endswith(".pdf") for n in names)
                     csv_names = [n for n in raw_names if n.lower().endswith(".csv")]
@@ -885,7 +886,8 @@ def detect_platform(path):
                     if has_pdf and not csv_names and not xlsx_names:
                         return PLATFORM_BANK
                     if csv_names:
-                        head = decode_bytes(z.read(csv_names[0])[:4000])
+                        with z.open(csv_names[0]) as fp:
+                            head = decode_bytes(fp.read(4000))
                         if "交易分类" in head and "收/支" in head:
                             return PLATFORM_ALIPAY
                         if "交易类型" in head and "收/支" in head:
@@ -893,7 +895,9 @@ def detect_platform(path):
                         if _is_bank_csv_head(head):
                             return PLATFORM_BANK
                     if xlsx_names:
-                        return _detect_xlsx_platform(z.read(xlsx_names[0]))
+                        xinfo = z.getinfo(xlsx_names[0])
+                        if xinfo.file_size <= MAX_ZIP_UNCOMPRESSED_BYTES:
+                            return _detect_xlsx_platform(z.read(xinfo))
             except Exception:
                 pass
         return PLATFORM_ALIPAY
@@ -925,7 +929,7 @@ def parse_file_with_meta(path, password=None):
                 text = decode_bytes(Path(path).read_bytes())
                 raw_rows = list(csv.reader(io.StringIO(text)))
                 rows, meta["skipped_invalid"] = _bank_from_rows_with_meta(
-                    raw_rows, bank_hint=_detect_bank_name(Path(path).name + "\n" + text[:800])
+                    raw_rows, bank_hint=_detect_bank_name(Path(path).name)
                 )
             elif suffix == ".xlsx":
                 import openpyxl

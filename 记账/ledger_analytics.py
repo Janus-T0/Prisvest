@@ -159,7 +159,7 @@ def rolling_cashflow(months=12):
 
 
 def investment_reconcile(dca_plan, month=None):
-    """按支付宝投资流水与定投计划做月度金额对账告警（不推份额）。"""
+    """按已导入的投资流水与定投计划做月度金额对账告警（不推份额）。"""
     import ledger as _L
 
     ms = _L.all_months()
@@ -167,7 +167,7 @@ def investment_reconcile(dca_plan, month=None):
         return {"alert": False, "status": "no_data", "month": None}
     m = month if (month and month in ms) else ms[-1]
     txns = [t for t in _L._load_month_cached(m).get("transactions", [])
-            if not t.get("dup_of") and t.get("type") == "investment" and t.get("platform") == "支付宝"]
+            if not t.get("dup_of") and t.get("type") == "investment"]
     buy = sell = 0.0
     for t in txns:
         kind = _L._inv_kind(t)
@@ -191,12 +191,15 @@ def investment_reconcile(dca_plan, month=None):
         }
     diff = round(buy - expected, 2)
     alert = bool(abs(diff) > 50.0 or sell > 0.0)
-    parts = []
-    if abs(diff) > 50.0:
-        parts.append(f"支付宝买入 ¥{buy:,.0f} 与定投计划 ¥{expected:,.0f} 相差 {diff:+,.0f}")
+    act_parts = []
+    if abs(diff) > 50.0 or buy > 0.0:
+        act_parts.append(f"投资买入 ¥{buy:,.0f}")
     if sell > 0.0:
-        parts.append(f"存在赎回 ¥{sell:,.0f}")
-    msg = f"{m} " + "、".join(parts) + "，请去投资页「校准」核对份额" if alert else ""
+        act_parts.append(f"赎回 ¥{sell:,.0f}")
+    clauses = ["、".join(act_parts)] if act_parts else []
+    if abs(diff) > 50.0:
+        clauses.append(f"与定投计划 ¥{expected:,.0f} 相差 {diff:+,.0f}")
+    msg = f"{m} " + "，".join(clauses) + "，请去投资页「校准」核对份额" if alert else ""
     return {
         "alert": alert,
         "status": "checked",

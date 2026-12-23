@@ -26,6 +26,7 @@ registerEscHandler(() => {
 document.addEventListener('keydown', e=>{
   if(e.repeat||e.ctrlKey||e.metaKey||e.altKey) return;
   if(/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if(document.querySelector('.modal:not([hidden]), .drawer.open')) return;
   if(e.key==='1') location.href='/invest';
   else if(e.key==='2') location.href='/books';
   else if(e.key==='d'||e.key==='D') applyThemeBtn();
@@ -61,7 +62,7 @@ function syncColors(){ /* CSS vars drive everything; nothing to redraw */ }
   const wiResetEl = document.getElementById('wiReset');
   if (wiResetEl) wiResetEl.addEventListener('click', () => requestAnimationFrame(syncAllRanges));
   if (typeof MutationObserver !== 'undefined') {
-    ['#stress', '#whatIf'].forEach(sel => {
+    ['#stress', '#whatIf', '#calForm'].forEach(sel => {
       const box = document.querySelector(sel);
       if (box) new MutationObserver(syncAllRanges).observe(box, { childList: true, subtree: true });
     });

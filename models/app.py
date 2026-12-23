@@ -83,29 +83,84 @@ logging.getLogger("pywebview").setLevel(logging.INFO)
 logging.getLogger("pywebview").addHandler(_AppLogHandler())
 
 
+def _query_win_processes(pid=None, exe_name=None):
+    """通过 PowerShell Get-CimInstance 查询进程路径与创建时间（兼容已移除 wmic 的 Windows）。"""
+    if os.name != "nt":
+        return []
+    if pid is not None:
+        flt = f"ProcessId = {int(pid)}"
+    elif exe_name:
+        safe_name = str(exe_name).replace("'", "''")
+        flt = f"Name = '{safe_name}'"
+    else:
+        return []
+    ps = (
+        f'Get-CimInstance Win32_Process -Filter "{flt}" | '
+        "Select-Object ProcessId,ExecutablePath,@{N='Created';E={if($_.CreationDate){([DateTimeOffset]$_.CreationDate).ToUnixTimeSeconds()}else{0}}} | "
+        "ConvertTo-Json -Compress"
+    )
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    raw = (r.stdout or "").strip()
+    if not raw:
+        return []
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
 def _kill_zombie_exes():
-    """清理无窗口残留的同名僵尸进程（排除自身）。"""
+    """清理无窗口残留的本实例僵尸进程（按 PID + 可执行路径/创建时间核验身份后再终止）。"""
     if os.name != "nt":
         return
-    exe_name = Path(sys.executable).name if FROZEN else "FinanceBoard.exe"
     my_pid = os.getpid()
+    my_exe = str(Path(sys.executable).resolve()).lower()
+    target_pid = None
+    target_exe = None
+    target_created = None
     try:
-        r = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        for line in (r.stdout or "").splitlines():
-            parts = [p.strip('"') for p in line.split(",")]
-            if len(parts) >= 2 and parts[1].isdigit():
-                pid = int(parts[1])
-                if pid != my_pid:
-                    log(f"kill zombie {exe_name} pid={pid}")
-                    subprocess.run(
-                        ["taskkill", "/F", "/PID", str(pid)],
-                        capture_output=True,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
+        if INSTANCE_FILE.exists():
+            info = json.loads(INSTANCE_FILE.read_text(encoding="utf-8"))
+            pid_v = int(info.get("pid") or 0)
+            if pid_v > 0 and pid_v != my_pid:
+                target_pid = pid_v
+                target_exe = str(info.get("exe") or "").strip().lower() or my_exe
+                target_created = info.get("created_at")
+    except Exception:
+        target_pid = None
+    try:
+        if target_pid:
+            procs = _query_win_processes(pid=target_pid)
+            for p in procs:
+                proc_path = str(p.get("ExecutablePath") or "").strip().lower()
+                if not proc_path or proc_path != target_exe:
+                    continue
+                if target_created is not None:
+                    proc_ts = float(p.get("Created") or 0)
+                    if proc_ts > 0 and abs(proc_ts - float(target_created)) > 30:
+                        continue
+                log(f"kill verified zombie pid={target_pid} exe={proc_path}")
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(target_pid)],
+                    capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            return
+        if not FROZEN:
+            return
+        exe_name = Path(sys.executable).name
+        for p in _query_win_processes(exe_name=exe_name):
+            pid = int(p.get("ProcessId") or 0)
+            proc_path = str(p.get("ExecutablePath") or "").strip().lower()
+            if pid > 0 and pid != my_pid and proc_path == my_exe:
+                log(f"kill zombie {exe_name} pid={pid}")
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(pid)],
+                    capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
     except Exception as e:
         log(f"kill zombie failed: {e}")
 
@@ -160,7 +215,12 @@ def _write_instance(port):
     try:
         LOCAL.mkdir(parents=True, exist_ok=True)
         INSTANCE_FILE.write_text(
-            json.dumps({"port": int(port), "pid": os.getpid()}),
+            json.dumps({
+                "port": int(port),
+                "pid": os.getpid(),
+                "exe": str(Path(sys.executable).resolve()),
+                "created_at": round(time.time(), 2),
+            }),
             encoding="utf-8",
         )
     except Exception:
@@ -501,6 +561,7 @@ class Api:
         self._pre_max_rect = None
         self._resize_state = None
         self._allowed_import_paths = set()
+        self._last_backup_path = None
 
     def _win_form(self):
         win = self._webview.windows[0] if self._webview.windows else None
@@ -594,6 +655,10 @@ class Api:
                 win._custom_maximized = False
                 _set_dwm_corners(hwnd, rounded=True)
                 self._set_rect(hwnd, cx - w // 2, cy - 16, w, h)
+                try:
+                    win.evaluate_js("window._syncWinMax && window._syncWinMax(false)")
+                except Exception:
+                    pass
             u32 = ctypes.windll.user32
             u32.ReleaseCapture()
             u32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
@@ -681,6 +746,66 @@ class Api:
         except Exception as e:
             log("import failed:\n" + traceback.format_exc())
             return {"ok": False, "err": str(e)[:300]}
+
+    def export_backup(self):
+        win = self._webview.windows[0] if self._webview.windows else None
+        if win is None:
+            return {"ok": False, "err": "主窗口未就绪"}
+        fname = f"prisvest_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        desktop = Path.home() / "Desktop"
+        default_dir = str(desktop) if desktop.exists() else str(Path.home())
+        try:
+            picked = win.create_file_dialog(
+                self._webview.SAVE_DIALOG,
+                directory=default_dir,
+                save_filename=fname,
+                file_types=("ZIP 备份文件 (*.zip)", "所有文件 (*.*)"),
+            )
+        except Exception as e:
+            log("export_backup dialog failed:\n" + traceback.format_exc())
+            return {"ok": False, "err": f"无法打开保存窗口：{str(e)[:200]}"}
+        if not picked:
+            return {"ok": False, "canceled": True}
+        target = picked[0] if isinstance(picked, (list, tuple)) else str(picked)
+        if not target:
+            return {"ok": False, "canceled": True}
+        dest = Path(target)
+        if dest.suffix.lower() != ".zip":
+            dest = dest.with_suffix(".zip")
+        try:
+            import routes_books as _rb
+            mail_cfg_p = None
+            try:
+                import mail_sync as _ms
+                if hasattr(_ms, "config_path"):
+                    mail_cfg_p = _ms.config_path()
+            except Exception:
+                pass
+            zip_bytes = _rb.build_sanitized_backup_zip(
+                self._srv.DATA.parent, self._ledger, mail_cfg_path=mail_cfg_p
+            )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zip_bytes)
+            resolved = str(dest.resolve())
+            self._last_backup_path = resolved
+            return {"ok": True, "path": resolved, "name": dest.name, "size": len(zip_bytes)}
+        except Exception as e:
+            log("export_backup failed:\n" + traceback.format_exc())
+            return {"ok": False, "err": str(e)[:300]}
+
+    def reveal_backup(self):
+        p = self._last_backup_path
+        if not p or not Path(p).exists():
+            return {"ok": False, "err": "未找到最近导出的备份文件"}
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", str(p)])
+            else:
+                subprocess.Popen(["open", "-R", str(p)])
+            return {"ok": True}
+        except Exception as e:
+            log("reveal_backup failed:\n" + traceback.format_exc())
+            return {"ok": False, "err": str(e)[:200]}
 
 
 def start_server(srv):

@@ -101,7 +101,6 @@ function _ensureUiConfirm() {
   m.querySelector('#uiConfirmCancel').addEventListener('click', () => done(false));
   m.querySelector('#uiConfirmX').addEventListener('click', () => done(false));
   m.querySelector('#uiConfirmOk').addEventListener('click', () => done(true));
-  m.addEventListener('click', e => { if (e.target === m) done(false); });
   registerEscHandler(() => {
     if (!m.hidden && _uiConfirmState) { done(false); return true; }
     return false;
@@ -181,7 +180,7 @@ function initUpdateModal(defaultVersion = '1.0.0') {
     else if (lbl) lbl.textContent = `v${(info && info.current) || defaultVersion}`;
     if (!info) return;
     if (linkEl && info.release_url) linkEl.href = info.release_url;
-    if (linkEl) linkEl.hidden = !!(info && info.no_release);
+    if (linkEl) linkEl.hidden = !!(info && (info.no_release || info.status === 'no_release'));
     if (!info.ok) {
       metaEl.innerHTML = `当前版本：<b>v${esc(info.current || defaultVersion)}</b><br>检查失败：${esc(info.err || info.message || '网络异常')}`;
       notesEl.hidden = true;
@@ -223,7 +222,6 @@ function initUpdateModal(defaultVersion = '1.0.0') {
   recheckBtn.addEventListener('click', () => runCheck(true));
   closeBtn.addEventListener('click', () => { modal.hidden = true; });
   if (closeX) closeX.addEventListener('click', () => { modal.hidden = true; });
-  modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
   registerModalEsc(modal, 45);
 
   applyBtn.addEventListener('click', async () => {
@@ -259,16 +257,44 @@ function initBackupModal(onRestored) {
   const exportBtn = document.getElementById('backupBtn');
   const restoreBtn = document.getElementById('restoreBtn');
   const fileInput = document.getElementById('restoreFileInput');
+  const resultBox = document.getElementById('backupResult');
+  const showBackupResult = (title, pathText, canReveal) => {
+    if (!resultBox) return;
+    resultBox.hidden = false;
+    resultBox.innerHTML =
+      `<div>${esc(title)}</div>` +
+      (pathText ? `<div class="br-path">${esc(pathText)}</div>` : '') +
+      (canReveal ? `<div class="br-act"><button type="button" id="backupRevealBtn">打开所在文件夹</button></div>` : '');
+    const rev = document.getElementById('backupRevealBtn');
+    if (rev) {
+      rev.addEventListener('click', async () => {
+        try {
+          const r = await window.pywebview.api.reveal_backup();
+          if (r && !r.ok) toast(r.err || '无法打开文件夹');
+        } catch (e) {
+          toast('打开文件夹失败：' + e.message);
+        }
+      });
+    }
+  };
   if (openBtn && modal) {
     openBtn.addEventListener('click', () => { modal.hidden = false; });
     if (closeBtn) closeBtn.addEventListener('click', () => { modal.hidden = true; });
-    modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
     registerModalEsc(modal, 45);
   }
   if (exportBtn) {
     exportBtn.addEventListener('click', async () => {
       exportBtn.disabled = true;
       try {
+        const api = window.pywebview && window.pywebview.api;
+        if (api && typeof api.export_backup === 'function') {
+          const out = await api.export_backup();
+          if (out && out.canceled) return;
+          if (!out || !out.ok) throw new Error((out && out.err) || '导出失败');
+          showBackupResult('已保存本地备份（已排除授权码与账单密码）：', out.path, typeof api.reveal_backup === 'function');
+          toast('已导出本地备份 ZIP');
+          return;
+        }
         const res = await fetch('/api/backup/export');
         if (!res.ok) {
           let msg = '导出失败';
@@ -287,6 +313,7 @@ function initBackupModal(onRestored) {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showBackupResult('已通过浏览器下载（请到默认「下载」文件夹查看）：', fname, false);
         toast('已导出本地备份 ZIP（已排除授权码与账单密码）');
       } catch (e) {
         toast('备份导出失败：' + e.message);
@@ -470,8 +497,6 @@ syncThemeBtn();
     const m = document.getElementById('kbdModal');
     if (m) m.hidden = true;
   });
-  const kModal = document.getElementById('kbdModal');
-  if (kModal) kModal.addEventListener('click', e => { if (e.target === kModal) kModal.hidden = true; });
   registerModalEsc('kbdModal', 20);
 
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -522,6 +547,7 @@ syncThemeBtn();
         ? '<svg viewBox="0 0 12 12"><rect x="2" y="3.5" width="6.5" height="6.5" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M4 3.5V2.5A1 1 0 0 1 5 1.5h4.5a1 1 0 0 1 1 1V7a1 1 0 0 1-1 1H8.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>'
         : '<svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
     };
+    window._syncWinMax = syncMaxIcon;
     const toggleMax = () => Promise.resolve(api.win_toggle_max()).then(r => { if (r && typeof r.maximized === 'boolean') syncMaxIcon(r.maximized); });
     ctrls.querySelector('[data-wc="min"]').addEventListener('click', () => api.win_minimize());
     maxBtn.addEventListener('click', toggleMax);

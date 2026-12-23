@@ -23,7 +23,7 @@ set "RULES_FILE=%ROOT%\记账\rules.example.json"
 echo [2/3] Building exe...
 if exist "%BUILD%" rmdir /s /q "%BUILD%"
 if "%STANDALONE%"=="1" (
-    echo       mode: standalone (includes pandas/akshare for zero-venv refresh)
+    echo       mode: standalone (includes pandas/akshare for zero-venv refresh^)
     "%VENV%\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onedir --windowed --name Prisvest ^
       --distpath "%ROOT%\dist" --workpath "%BUILD%\build" --specpath "%BUILD%" ^
       --icon "%ROOT%\icon.ico" ^

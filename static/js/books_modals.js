@@ -57,15 +57,11 @@ function promptZipPasswords(files) {
       modal.hidden = true;
       okBtn.removeEventListener('click', submit);
       cancelBtn.removeEventListener('click', cancel);
-      modal.removeEventListener('click', onBackdrop);
       if (activeZipPwdCancel === cancel) activeZipPwdCancel = null;
     }
     function cancel() {
       cleanup();
       resolve(null);
-    }
-    function onBackdrop(e) {
-      if (e.target === modal) cancel();
     }
     function submit() {
       const map = {};
@@ -88,7 +84,6 @@ function promptZipPasswords(files) {
     activeZipPwdCancel = cancel;
     okBtn.addEventListener('click', submit);
     cancelBtn.addEventListener('click', cancel);
-    modal.addEventListener('click', onBackdrop);
     modal.hidden = false;
   });
 }
@@ -231,7 +226,7 @@ if ($('#undoImportBtn')) $('#undoImportBtn').addEventListener('click', () => {
   const label = b ? `${b.at || ''}（共 ${b.count || 0} 笔）` : '最近一次导入';
   doUndoImport(b ? b.batch_id : '', label);
 });
-$('#importModal').addEventListener('click', e => { if (e.target === $('#importModal')) $('#importModal').hidden = true; });
+
 
 /* ---------- 拖拽导入账单 ---------- */
 (() => {
@@ -288,6 +283,11 @@ $('#importModal').addEventListener('click', e => { if (e.target === $('#importMo
       while (pending.length && token) {
         const pwds = await promptZipPasswords(pending);
         if (!pwds) {
+          fetch('/api/books/import_upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ upload_token: token, cancel: true }),
+          }).catch(() => {});
           pending.forEach(f => merged.files.push({name: f.name, error: '已跳过（未输入密码）'}));
           break;
         }
@@ -348,10 +348,18 @@ $('#importModal').addEventListener('click', e => { if (e.target === $('#importMo
 })();
 
 /* ---------- 手动记账 ---------- */
-const MAN_EXP_CATS = ['餐饮','交通','购物','日用','住房','水电燃气','通讯','娱乐','医疗','学习','旅行','订阅服务','人情往来','其他'];
-const MAN_INC_CATS = ['工资','差旅报销','代付回款','其他收入'];
+const FALLBACK_EXP_CATS = ['餐饮','交通','购物','日用','住房','水电燃气','通讯','娱乐','医疗','学习','旅行','订阅服务','人情往来','其他'];
+const FALLBACK_INC_CATS = ['工资','差旅报销','代付回款','其他收入'];
+function getSpendCats() {
+  const arr = state.data && state.data.spend_categories_allowed;
+  return (Array.isArray(arr) && arr.length) ? arr : FALLBACK_EXP_CATS;
+}
+function getIncomeCats() {
+  const arr = state.data && state.data.income_categories_allowed;
+  return (Array.isArray(arr) && arr.length) ? arr : FALLBACK_INC_CATS;
+}
 function syncManualCats() {
-  const list = $('#mType').value === 'income' ? MAN_INC_CATS : MAN_EXP_CATS;
+  const list = $('#mType').value === 'income' ? getIncomeCats() : getSpendCats();
   $('#mCat').innerHTML = list.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
 }
 $('#mType').addEventListener('change', syncManualCats);
@@ -365,10 +373,11 @@ $('#manualBtn').addEventListener('click', () => {
   $('#mNote').value = '';
   $('#manualModal').hidden = false;
 });
-$('#mCancel').addEventListener('click', () => { $('#manualModal').hidden = true; });
 if ($('#mCloseX')) $('#mCloseX').addEventListener('click', () => { $('#manualModal').hidden = true; });
-$('#manualModal').addEventListener('click', e => { if (e.target === $('#manualModal')) $('#manualModal').hidden = true; });
-$('#mSave').addEventListener('click', async () => {
+const _mSaveBtn = $('#mSave');
+let _mSaving = false;
+_mSaveBtn.addEventListener('click', async () => {
+  if (_mSaving) return;
   const payload = {
     date: $('#mDate').value,
     type: $('#mType').value,
@@ -377,6 +386,8 @@ $('#mSave').addEventListener('click', async () => {
     merchant: $('#mMerch').value,
     note: $('#mNote').value,
   };
+  _mSaving = true;
+  _mSaveBtn.disabled = true;
   try {
     const res = await fetch('/api/books/manual', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
@@ -390,51 +401,103 @@ $('#mSave').addEventListener('click', async () => {
     else await reloadCurrent();
   } catch (err) {
     toast('保存失败：' + err.message);
+  } finally {
+    _mSaving = false;
+    _mSaveBtn.disabled = false;
   }
 });
 
-/* ---------- 月度预算 ---------- */
-if ($('#budgetBtn')) $('#budgetBtn').addEventListener('click', () => {
+/* ---------- 记账设置（预算上限 / 消费分类 / 商家规则 / 内部划转） ---------- */
+function updateBudgetSummary() {
+  const sumEl = $('#budgetSummary');
+  let cnt = 0, total = 0;
+  document.querySelectorAll('#budgetGrid input[data-bcat]').forEach(inp => {
+    const v = parseFloat(inp.value);
+    const has = Number.isFinite(v) && v > 0;
+    const row = inp.closest('.budget-item');
+    if (row) row.classList.toggle('has-val', has);
+    if (has) { cnt += 1; total += v; }
+  });
+  if (sumEl) {
+    sumEl.textContent = cnt > 0 ? `已设 ${cnt} 项 · 合计 ¥${Math.round(total).toLocaleString('zh-CN')}/月` : '暂未设置分类上限';
+  }
+}
+function renderBudgetGrid(preserveDrafts) {
   const grid = $('#budgetGrid');
+  if (!grid) return;
+  const drafts = {};
+  if (preserveDrafts) {
+    grid.querySelectorAll('input[data-bcat]').forEach(inp => { drafts[inp.dataset.bcat] = inp.value; });
+  }
   const cur = (state.data && state.data.budgets) || {};
-  grid.innerHTML = MAN_EXP_CATS.map(c => `<label><span>${esc(c)}</span><input type="number" min="0" step="50" data-bcat="${esc(c)}" value="${cur[c] > 0 ? cur[c] : ''}" placeholder="不限"></label>`).join('');
-  $('#budgetModal').hidden = false;
+  grid.innerHTML = getSpendCats().map(c => {
+    const val = (preserveDrafts && Object.prototype.hasOwnProperty.call(drafts, c))
+      ? drafts[c]
+      : (cur[c] > 0 ? cur[c] : '');
+    const has = parseFloat(val) > 0;
+    return `<label class="budget-item${has ? ' has-val' : ''}"><span class="budget-cat">${esc(c)}</span><span class="budget-inp-wrap"><span class="budget-yen">¥</span><input type="number" min="0" step="50" data-bcat="${esc(c)}" value="${esc(String(val))}" placeholder="不限"></span></label>`;
+  }).join('');
+  updateBudgetSummary();
+}
+if ($('#budgetGrid')) $('#budgetGrid').addEventListener('input', e => {
+  if (e.target && e.target.matches('input[data-bcat]')) updateBudgetSummary();
 });
-if ($('#budgetCancel')) $('#budgetCancel').addEventListener('click', () => { $('#budgetModal').hidden = true; });
-if ($('#budgetCloseX')) $('#budgetCloseX').addEventListener('click', () => { $('#budgetModal').hidden = true; });
-if ($('#budgetModal')) $('#budgetModal').addEventListener('click', e => { if (e.target === $('#budgetModal')) $('#budgetModal').hidden = true; });
-if ($('#budgetSave')) $('#budgetSave').addEventListener('click', async () => {
+if ($('#budgetClear')) $('#budgetClear').addEventListener('click', () => {
+  document.querySelectorAll('#budgetGrid input[data-bcat]').forEach(inp => { inp.value = ''; });
+  updateBudgetSummary();
+});
+const _budgetSaveBtn = $('#budgetSave');
+let _budgetSaving = false;
+if (_budgetSaveBtn) _budgetSaveBtn.addEventListener('click', async () => {
+  if (_budgetSaving) return;
   const budgets = {};
   document.querySelectorAll('#budgetGrid input[data-bcat]').forEach(inp => {
     const v = parseFloat(inp.value);
     if (v > 0) budgets[inp.dataset.bcat] = v;
   });
+  _budgetSaving = true;
+  _budgetSaveBtn.disabled = true;
   try {
     const res = await fetch('/api/books/budgets', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({budgets}),
     });
     const out = await res.json();
     if (!out.ok) throw new Error(out.err || '保存失败');
-    $('#budgetModal').hidden = true;
     apiCache.clear();
     if (state.data) { state.data.budgets = out.budgets; renderCategoryBars(state.data); }
     toast('已保存月度预算上限');
   } catch (e) { toast('保存失败：' + e.message); }
+  finally { _budgetSaving = false; _budgetSaveBtn.disabled = false; }
 });
 
 /* ---- In-app update check & backup modals (shared via common.js) ---- */
-initUpdateModal('1.0.0');
+initUpdateModal(window.__PRISVEST_VERSION__ || '1.0.0');
 initBackupModal(async () => { apiCache.clear(); await load(); });
 
-/* ---------- 商家分类规则与自转钱包关键词管理弹窗 ---------- */
+/* ---------- 统一记账设置弹窗控制器 ---------- */
 (function initRulesModal() {
-  const btn = $('#rulesBtn');
   const modal = $('#rulesModal');
-  if (!btn || !modal) return;
+  if (!modal) return;
+  const settingsBtn = $('#booksSettingsBtn');
+  const budgetBtn = $('#budgetBtn');
+  const tabBudget = $('#rulesTabBudget');
   const tabMerch = $('#rulesTabMerch');
   const tabWallet = $('#rulesTabWallet');
+  const tabCats = $('#rulesTabCats');
+  const paneBudget = $('#rulesPaneBudget');
   const paneMerch = $('#rulesPaneMerch');
   const paneWallet = $('#rulesPaneWallet');
+  const paneCats = $('#rulesPaneCats');
+  const paneTitleEl = $('#bkPaneTitle');
+  const paneSubEl = $('#bkPaneSub');
+  const bodyEl = modal.querySelector('.bk-body');
+  const budgetFoot = $('#bkBudgetFoot');
+  const rulesFoot = $('#bkRulesFoot');
+  const catPresetsEl = $('#catPresets');
+  const catNameInput = $('#catNameInput');
+  const catKwInput = $('#catKwInput');
+  const catAddBtn = $('#catAddBtn');
+  const catListEl = $('#catList');
   const matchSel = $('#ruleMatchSel');
   const merchInput = $('#ruleMerchInput');
   const catSel = $('#ruleCatSel');
@@ -452,14 +515,81 @@ initBackupModal(async () => { apiCache.clear(); await load(); });
 
   let rulesCache = [];
   let catsCache = [];
+  let spendCatsCache = [];
   let swCache = [];
 
+  const CAT_PRESETS = [
+    { name: '汽车养车', kw: '加油,中石油,中石化,充电桩,特来电,停车,高速,ETC,保养,洗车,车险' },
+    { name: '宠物', kw: '宠物,猫粮,狗粮,猫砂,动物医院,兽医,驱虫' },
+    { name: '运动健身', kw: '健身,游泳,羽毛球,瑜伽,运动馆,私教,球馆' },
+    { name: '服饰美容', kw: '服装,鞋,理发,美发,剪发,美容,护肤,彩妆,优衣库' },
+    { name: '数码家电', kw: '数码,手机,电脑,键盘,耳机,家电,苹果,小米,京东自营' },
+    { name: '亲子家庭', kw: '母婴,奶粉,尿不湿,玩具,学费,托育,早教,辅导' },
+    { name: '商业保险', kw: '保险,保费,重疾,百万医疗,意外险,车险' },
+  ];
+
+  const BK_PANE_META = {
+    budget: { title: '预算上限', sub: '留空或填 0 表示不设上限；≥90% 标黄，超支标红' },
+    cats: { title: '消费分类', sub: '新增或删除分类，手动记账、预算与明细下拉即时同步' },
+    merch: { title: '商家规则', sub: '按精确名称或关键词自动归类新导入账单' },
+    wallet: { title: '内部划转', sub: '匹配关键词的账户互转自动排除出日常消费' },
+  };
+
   function switchRulesTab(name) {
-    const isM = name === 'merch';
+    const target = BK_PANE_META[name] ? name : 'budget';
+    const isB = target === 'budget';
+    const isM = target === 'merch';
+    const isW = target === 'wallet';
+    const isC = target === 'cats';
+    if (tabBudget) tabBudget.classList.toggle('on', isB);
     if (tabMerch) tabMerch.classList.toggle('on', isM);
-    if (tabWallet) tabWallet.classList.toggle('on', !isM);
+    if (tabWallet) tabWallet.classList.toggle('on', isW);
+    if (tabCats) tabCats.classList.toggle('on', isC);
+    if (paneBudget) paneBudget.hidden = !isB;
     if (paneMerch) paneMerch.hidden = !isM;
-    if (paneWallet) paneWallet.hidden = isM;
+    if (paneWallet) paneWallet.hidden = !isW;
+    if (paneCats) paneCats.hidden = !isC;
+    if (paneTitleEl) paneTitleEl.textContent = BK_PANE_META[target].title;
+    if (paneSubEl) paneSubEl.textContent = BK_PANE_META[target].sub;
+    if (budgetFoot) budgetFoot.hidden = !isB;
+    if (rulesFoot) rulesFoot.hidden = isB;
+    if (bodyEl) bodyEl.scrollTop = 0;
+  }
+
+  function syncCatsToState(out) {
+    if (out.categories) catsCache = out.categories;
+    if (out.spend_categories) spendCatsCache = out.spend_categories;
+    if (state.data) {
+      if (out.spend_categories) state.data.spend_categories_allowed = out.spend_categories;
+      if (out.income_categories) state.data.income_categories_allowed = out.income_categories;
+      if (out.categories) state.data.categories_allowed = out.categories;
+    }
+    fillCatSelect(catSel, catsCache.includes(catSel.value) ? catSel.value : (catsCache[0] || ''));
+    renderList();
+    renderCatsPanel();
+    renderBudgetGrid(true);
+    if (typeof syncBulkCatOptions === 'function') syncBulkCatOptions();
+    if (state.data) {
+      renderCategoryFilter(state.data);
+      renderTable();
+      if (state.drawerFilter) openDrawer(state.drawerFilter);
+    }
+    apiCache.clear();
+  }
+
+  function renderCatsPanel() {
+    if (catPresetsEl) {
+      const existing = new Set(spendCatsCache);
+      catPresetsEl.innerHTML = CAT_PRESETS.map(p => {
+        const added = existing.has(p.name);
+        return `<button type="button" class="cat-preset-btn${added ? ' is-added' : ''}" data-pname="${esc(p.name)}" data-pkw="${esc(p.kw)}"${added ? ' disabled' : ''}>${added ? '✓ ' : '+ '}${esc(p.name)}</button>`;
+      }).join('');
+    }
+    if (catListEl) {
+      catListEl.innerHTML = spendCatsCache.map(c =>
+        `<span class="sw-chip" data-cat="${esc(c)}">${esc(c)}${c === '其他' ? '' : '<button type="button" class="cat-del" aria-label="删除分类">×</button>'}</span>`
+      ).join('');
+    }
   }
 
   function fillCatSelect(el, selected) {
@@ -507,10 +637,12 @@ initBackupModal(async () => { apiCache.clear(); await load(); });
       if (!res.ok || !out.ok) throw new Error(out.err || '加载失败');
       rulesCache = out.rules || [];
       catsCache = out.categories || [];
+      spendCatsCache = out.spend_categories || getSpendCats();
       swCache = out.self_wallet_keywords || [];
       fillCatSelect(catSel, catsCache[0] || '');
       renderList();
       renderWalletList();
+      renderCatsPanel();
     } catch (e) {
       listEl.innerHTML = `<div class="rules-empty">加载失败：${esc(e.message)}</div>`;
     }
@@ -554,18 +686,94 @@ initBackupModal(async () => { apiCache.clear(); await load(); });
     }
   }
 
-  btn.addEventListener('click', () => {
+  window.openBooksSettings = tab => {
+    const target = tab || 'budget';
+    renderBudgetGrid(false);
     modal.hidden = false;
-    switchRulesTab('merch');
-    searchInput.value = '';
+    switchRulesTab(target);
+    if (searchInput) searchInput.value = '';
     fetchRules();
-    setTimeout(() => merchInput.focus(), 20);
-  });
+    if (target === 'cats' && catNameInput) setTimeout(() => catNameInput.focus(), 20);
+    else if (target === 'wallet' && swInput) setTimeout(() => swInput.focus(), 20);
+    else if (target === 'merch' && merchInput) setTimeout(() => merchInput.focus(), 20);
+  };
+  window.openRulesModalTab = window.openBooksSettings;
+  if (settingsBtn) settingsBtn.addEventListener('click', () => window.openBooksSettings('budget'));
+  if (budgetBtn) budgetBtn.addEventListener('click', () => window.openBooksSettings('budget'));
+  if (tabBudget) tabBudget.addEventListener('click', () => switchRulesTab('budget'));
   if (tabMerch) tabMerch.addEventListener('click', () => switchRulesTab('merch'));
   if (tabWallet) tabWallet.addEventListener('click', () => switchRulesTab('wallet'));
+  if (tabCats) tabCats.addEventListener('click', () => switchRulesTab('cats'));
+
+  async function addCategory(name, kw) {
+    const res = await fetch('/api/books/categories', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'add', name, keywords: kw || '' }),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) throw new Error(out.err || '添加失败');
+    syncCatsToState(out);
+    toast(`已添加分类「${out.name}」`);
+  }
+
+  if (catPresetsEl) {
+    catPresetsEl.addEventListener('click', async e => {
+      const b = e.target.closest('.cat-preset-btn');
+      if (!b || b.disabled) return;
+      b.disabled = true;
+      try {
+        await addCategory(b.dataset.pname, b.dataset.pkw);
+      } catch (err) {
+        toast('添加失败：' + err.message);
+        b.disabled = false;
+      }
+    });
+  }
+  if (catAddBtn && catNameInput) {
+    catAddBtn.addEventListener('click', async () => {
+      const name = catNameInput.value.trim();
+      if (!name) { toast('请输入分类名称'); catNameInput.focus(); return; }
+      catAddBtn.disabled = true;
+      try {
+        await addCategory(name, catKwInput ? catKwInput.value.trim() : '');
+        catNameInput.value = '';
+        if (catKwInput) catKwInput.value = '';
+      } catch (err) {
+        toast('添加失败：' + err.message);
+      } finally {
+        catAddBtn.disabled = false;
+      }
+    });
+  }
+  if (catListEl) {
+    catListEl.addEventListener('click', async e => {
+      const del = e.target.closest('.cat-del');
+      if (!del) return;
+      const chip = del.closest('.sw-chip');
+      const name = chip && chip.dataset.cat;
+      if (!name) return;
+      const ok = await uiConfirm(`删除消费分类「${name}」？（已入账的历史流水不会被删除）`, { title: '删除分类', okText: '删除', danger: true });
+      if (!ok) return;
+      del.disabled = true;
+      try {
+        const res = await fetch('/api/books/categories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'delete', name }),
+        });
+        const out = await res.json();
+        if (!res.ok || !out.ok) throw new Error(out.err || '删除失败');
+        syncCatsToState(out);
+        toast(`已删除分类「${name}」`);
+      } catch (err) {
+        toast('删除失败：' + err.message);
+        del.disabled = false;
+      }
+    });
+  }
   closeBtn.addEventListener('click', () => { modal.hidden = true; });
   if (closeX) closeX.addEventListener('click', () => { modal.hidden = true; });
-  modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
   searchInput.addEventListener('input', renderList);
 
   addBtn.addEventListener('click', async () => {

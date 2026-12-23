@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -166,7 +167,7 @@ def atomic_write_json(path, data, *, indent=2, ensure_ascii=False):
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(data, f, ensure_ascii=ensure_ascii, indent=indent)
+                json.dump(data, f, ensure_ascii=ensure_ascii, indent=indent, allow_nan=False)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
@@ -195,6 +196,17 @@ def asset_category(a):
     if k == "cash" or name in ("现金/余额宝", "现金/货币基金", "现金/应急金"):
         return "cash"
     return "other"
+
+
+def compute_equity_pct(assets, cfg=None):
+    """统一权益占比口径：有 5 类 allocation 时按总资产占比，否则回退股+债 2 类占比。"""
+    eq = sum(float(x.get("value") or 0) for x in assets if asset_category(x) == "equity")
+    alloc = ((cfg or {}).get("targets") or {}).get("allocation")
+    if isinstance(alloc, dict) and alloc:
+        total = sum(float(x.get("value") or 0) for x in assets)
+        return round(eq / total * 100, 1) if total > 0 else None
+    bond = sum(float(x.get("value") or 0) for x in assets if asset_category(x) == "bond")
+    return round(eq / (eq + bond) * 100, 1) if (eq + bond) > 0 else None
 
 
 def parse_iso_date_prefix(s):
@@ -255,8 +267,59 @@ def _fi_age_for(target, fi_base, annual_save, repay, rate, start_age, end_age):
     return None
 
 
+DEFAULT_PREFERENCES = {
+    "goal_mode": "none",  # "none" | "custom" | "fire"
+    "custom_goal_name": "储蓄目标",
+    "custom_goal_amount": 500000,
+    "modules": {
+        "action_plan": True,
+        "rebalance_hint": True,
+        "valuation_ref": False,
+        "badges": False,
+        "projection": False,
+        "post_fi": False,
+        "scenarios": False,
+        "stress_test": False,
+        "strategy_notes": False,
+    },
+    "strategy_memo": "",
+}
+
+
+def normalize_preferences(cfg):
+    """安全补齐 preferences 字段，向后兼容旧 config.json。"""
+    raw = ((cfg or {}).get("preferences") or {}) if isinstance(cfg, dict) else {}
+    mode = str(raw.get("goal_mode") or DEFAULT_PREFERENCES["goal_mode"]).strip().lower()
+    if mode not in ("none", "custom", "fire"):
+        mode = "none"
+    name = str(raw.get("custom_goal_name") or "").strip()[:40] or DEFAULT_PREFERENCES["custom_goal_name"]
+    try:
+        amt = float(raw.get("custom_goal_amount", DEFAULT_PREFERENCES["custom_goal_amount"]))
+        if not math.isfinite(amt) or amt < 0:
+            amt = float(DEFAULT_PREFERENCES["custom_goal_amount"])
+    except (TypeError, ValueError):
+        amt = float(DEFAULT_PREFERENCES["custom_goal_amount"])
+    raw_mods = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
+    mods = {}
+    for k, dv in DEFAULT_PREFERENCES["modules"].items():
+        mods[k] = bool(raw_mods[k]) if k in raw_mods else dv
+    memo = str(raw.get("strategy_memo") or "")[:2000]
+    return {
+        "goal_mode": mode,
+        "custom_goal_name": name,
+        "custom_goal_amount": round(amt, 2),
+        "modules": mods,
+        "strategy_memo": memo,
+    }
+
+
 def recompute_fi_derived(data, cfg):
-    """由原始参数（config.fi + 近12月记账实际 + hero.fi_base）统一重算全部 FI 派生字段。"""
+    """由原始参数（config.fi + 近12月记账实际 + hero.fi_base）统一重算全部 FI 与目标派生字段。"""
+    prefs = normalize_preferences(cfg)
+    hero_init = data.setdefault("hero", {})
+    hero_init["goal_mode"] = prefs["goal_mode"]
+    hero_init["custom_goal_name"] = prefs["custom_goal_name"]
+    hero_init["custom_goal_amount"] = prefs["custom_goal_amount"]
     fi = (cfg or {}).get("fi") or {}
     if not fi:
         return
@@ -326,9 +389,9 @@ def recompute_fi_derived(data, cfg):
 
     med_suffix = "（含医保）" if medical > 0 else ""
     data["milestones"] = [
-        {"name": "灯塔一 · 25×年储蓄", "target": round(annual_save * 25)},
-        {"name": f"灯塔二 · 4% 动态提款{med_suffix}", "target": fi_target_40},
-        {"name": f"灯塔三 · 3.5% 主目标{med_suffix}", "target": fi_target},
+        {"name": "阶段一 · 25×年储蓄", "target": round(annual_save * 25)},
+        {"name": f"阶段二 · 4% 提款目标{med_suffix}", "target": fi_target_40},
+        {"name": f"主目标 · 3.5% 安全提款{med_suffix}", "target": fi_target},
     ]
 
     if "scenario_nominal_rates" in cfg:
@@ -347,19 +410,14 @@ def format_signal_note(sig):
     target = sig.get("target_pct")
     if eq is None or target is None:
         return None
-    buy_txt = "沪深300 与红利均按固定金额定投。"
+    buy_txt = "按既定计划固定金额定投。"
     gap = round(target - eq, 1)
-    if sig.get("exit_on"):
-        note = (f"L4 止盈生效中：沪深300 目标降半（总权益目标 {target}%，当前 {eq}%）；"
-                f"沪深300 暂停新增买入转债/货基，中证红利固定定投；年度再平衡服从 L4 目标。")
-    elif gap >= 1:
+    if gap >= 1:
         note = f"{buy_txt}权益低配 {gap}pp，暂停债券定投，靠新增资金回补。"
     elif gap <= -1:
         note = f"{buy_txt}权益超配 {abs(gap)}pp，后续新增资金优先补债券。"
     else:
         note = f"{buy_txt}权益 {eq}% 接近目标 {target}%，按计划定投。"
-    if sig.get("l4_guard_blocked"):
-        note += "（盈利杀护栏生效：CAPE 分位偏低，暂不触发 L4 卖出）"
     sig["note"] = note
     return note
 
@@ -412,6 +470,66 @@ def fetch_bond_10y_latest(timeout=8):
         if v is not None and str(v).strip() != "":
             return float(v)
     raise ValueError("10Y 国债数据为空")
+
+
+def infer_fund_meta(name, ftype=""):
+    """根据基金简称与类型推断 category / key / index（纯函数）。"""
+    s = f"{name or ''} {ftype or ''}".upper()
+    n = str(name or "")
+    idx = None
+    key = "equity"
+    cat = "equity"
+
+    if any(k in s for k in ("货币", "现金", "理财")):
+        return {"category": "cash", "key": "cash", "index": None}
+    if any(k in s for k in ("黄金", "金ETF", "上海金", "AU9999")):
+        return {"category": "gold", "key": "gold", "index": None}
+    if any(k in s for k in ("REIT", "基础设施")):
+        return {"category": "other", "key": "other", "index": None}
+    if any(k in s for k in ("债", "纯债", "短债", "国债", "政金债", "同业存单")) and not any(k in n for k in ("可转债",)):
+        return {"category": "bond", "key": "bond", "index": "H11001"}
+
+    if "沪深300" in n or ("300" in n and "沪深" in n):
+        key, idx = "equity", "sh000300"
+    elif "中证红利" in n or ("红利" in n and "低波" not in n and "港股" not in n):
+        key, idx = "equity", "sh000922"
+    elif "中证500" in n:
+        key, idx = "equity", "sh000905"
+    elif "上证50" in n:
+        key, idx = "equity", "sh000016"
+    elif any(k in s for k in ("纳斯达克", "纳指", "NASDAQ")):
+        key, idx = "overseas", "usIXIC"
+    elif any(k in s for k in ("标普500", "标普", "S&P")):
+        key, idx = "overseas", "usINX"
+    elif any(k in s for k in ("恒生", "港股", "HSI")):
+        key, idx = "overseas", "hkHSI"
+    elif any(k in s for k in ("QDII", "海外", "美股", "日经", "德国", "全球", "亚太")):
+        key, idx = "overseas", None
+    return {"category": cat, "key": key, "index": idx}
+
+
+def fetch_fund_info(code, timeout=6):
+    """纯标准库查询东财基金基本信息，返回简称、类型及推断的资产类别与基准指数。"""
+    url = (
+        "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
+        f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code}"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    j = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+    d = j.get("Datas") or {}
+    name = str(d.get("SHORTNAME") or d.get("FULLNAME") or "").strip()
+    if not name:
+        raise ValueError(f"未查到基金 {code} 的名称信息")
+    ftype = str(d.get("FTYPE") or "").strip()
+    meta = infer_fund_meta(name, ftype)
+    return {
+        "code": str(code),
+        "name": name,
+        "type": ftype,
+        "category": meta["category"],
+        "key": meta["key"],
+        "index": meta["index"],
+    }
 
 
 def fetch_sp500_otc_limits(otc_specs, timeout=8):

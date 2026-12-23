@@ -36,7 +36,9 @@ function visibleTxns() {
 
 function catCellHtml(t) {
   if (t.dup_of) return `<span class="chip">${esc(t.cat)}</span>`;
-  return `<button type="button" class="cat-btn" data-id="${esc(t.id)}" data-cat="${esc(t.cat)}">${esc(t.cat)} ▾</button>`;
+  const baseCats = (state.data && state.data.categories_allowed) || [];
+  const cats = baseCats.includes(t.cat) ? baseCats : [t.cat, ...baseCats];
+  return `<select class="cat-sel" data-id="${esc(t.id)}" aria-label="修改分类">${cats.map(c => `<option value="${esc(c)}"${c === t.cat ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select>`;
 }
 
 function badgeHtml(t) {
@@ -106,6 +108,14 @@ function appendTableChunk() {
   else body.insertAdjacentHTML('beforeend', html);
 }
 
+function syncBulkCatOptions() {
+  const bc = $('#bulkCat');
+  if (!bc || !state.data || !Array.isArray(state.data.categories_allowed)) return;
+  const prev = bc.value;
+  bc.innerHTML = state.data.categories_allowed.map(c => `<option>${esc(c)}</option>`).join('');
+  if (prev && state.data.categories_allowed.includes(prev)) bc.value = prev;
+}
+
 function syncBulkBar() {
   const bar = $('#bulkBar');
   if (!bar) return;
@@ -115,10 +125,7 @@ function syncBulkBar() {
   let sum = 0;
   state.selected.forEach(v => { sum += v.amount || 0; });
   $('#bulkInfo').textContent = `已选 ${n} 笔 · 合计 ${money(sum)}`;
-  const bc = $('#bulkCat');
-  if (bc && !bc.options.length && state.data && state.data.categories_allowed) {
-    bc.innerHTML = state.data.categories_allowed.map(c => `<option>${esc(c)}</option>`).join('');
-  }
+  syncBulkCatOptions();
 }
 
 function exportFilteredCsv() {
@@ -169,7 +176,7 @@ function renderTable() {
   const allowInReimb = (!$('#search').value.trim() && !catSel && !$('#platFilter').value && !state.dayFilter && state.data.totals && state.data.totals.reimb_allowance) || 0;
   const hiddenTransfers = (state.data.unconfirmed || []).length;
   let info = `${rows.length} 笔${dupCount ? `（含已核对 ${dupCount}）` : ''} · 净支出 ${money(shownTotal)}${shownInc > 0 ? ` · 收入 ${money(shownInc)}` : ''}${shownReimb > 0 ? ` · 差旅报销 ${money(shownReimb)}${allowInReimb > 0 ? `（含补贴 ${money0(allowInReimb)}）` : ''}` : ''}${shownOffset > 0 ? ` · 代付回款 ${money(shownOffset)}` : ''}`;
-  if (catSel) info += ` · ${catSel} ${crCount} 笔 ${money(crNet)}`;
+  if (catSel) info += ` · ${esc(catSel)} ${crCount} 笔 ${money(crNet)}`;
   $('#dayChip').hidden = !state.dayFilter;
   if (state.dayFilter) $('#dayChip').textContent = `${state.dayFilter.slice(5)} ×`;
   if (hiddenTransfers && $('#typeFilter').value !== 'all') {
@@ -301,16 +308,19 @@ function startNoteEdit(span) {
   span.replaceWith(inp);
   inp.focus();
   let done = false;
+  const cancelEdit = () => {
+    if (inp.isConnected) inp.replaceWith(span);
+  };
   const commit = () => {
     if (done) return;
     done = true;
     const val = inp.value.trim();
     if (val !== oldVal) updateNote(id, val);
-    else { renderTable(); if (state.drawerFilter) openDrawer(state.drawerFilter); }
+    else cancelEdit();
   };
   inp.addEventListener('keydown', e => {
     if (e.key === 'Enter') commit();
-    else if (e.key === 'Escape') { e.stopPropagation(); done = true; renderTable(); if (state.drawerFilter) openDrawer(state.drawerFilter); }
+    else if (e.key === 'Escape') { e.stopPropagation(); done = true; cancelEdit(); }
   });
   inp.addEventListener('blur', commit);
 }

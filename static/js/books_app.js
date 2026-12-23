@@ -78,7 +78,6 @@ if ($('#bulkApply')) $('#bulkApply').addEventListener('click', async () => {
 registerEscHandler(() => { if (activeZipPwdCancel) { activeZipPwdCancel(); return true; } return false; }, 60);
 registerModalEsc('importModal', 50);
 registerModalEsc('manualModal', 40);
-registerModalEsc('budgetModal', 40);
 registerModalEsc('rulesModal', 40);
 registerEscHandler(() => {
   const d = $('#drawer');
@@ -178,34 +177,19 @@ document.addEventListener('click', async e => {
   }
   const lm = e.target.closest('#loadMoreRow');
   if (lm) { appendTableChunk(); return; }
-  const cb = e.target.closest('.cat-btn[data-id]');
-  if (cb) {
-    const id = cb.dataset.id, cur = cb.dataset.cat;
-    const cats = (state.data && state.data.categories_allowed) || [];
-    const sel = document.createElement('select');
-    sel.dataset.id = id;
-    sel.innerHTML = cats.map(c => `<option ${c === cur ? 'selected' : ''}>${esc(c)}</option>`).join('');
-    cb.replaceWith(sel);
-    sel.focus();
-    const restore = () => {
-      if (!sel.parentNode) return;
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = 'cat-btn'; b.dataset.id = id; b.dataset.cat = sel.value || cur;
-      b.textContent = (sel.value || cur) + ' ▾';
-      sel.replaceWith(b);
-    };
-    sel.addEventListener('change', () => { updateCat(id, sel.value); restore(); });
-    sel.addEventListener('blur', restore);
-    return;
-  }
   const sp = e.target.closest('.note-tag[data-note-id]');
   if (sp) startNoteEdit(sp);
+});
+document.addEventListener('change', e => {
+  const sel = e.target.closest('.cat-sel[data-id]');
+  if (sel) updateCat(sel.dataset.id, sel.value);
 });
 $('#drawerClose').addEventListener('click', closeDrawer);
 $('#drawerMask').addEventListener('click', closeDrawer);
 document.addEventListener('keydown', e => {
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
   if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if (document.querySelector('.modal:not([hidden]), .drawer.open')) return;
   if (e.key === '1') location.href = '/invest';
   else if (e.key === '2') location.href = '/books';
   else if (e.key === 'd' || e.key === 'D') applyThemeBtn();

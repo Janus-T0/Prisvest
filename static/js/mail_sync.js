@@ -7,9 +7,7 @@
   if (!btn || !modal) return;
 
   const tabLocal = $('#mailTabLocal');
-  const tabMail = $('#mailTabMail');
   const paneLocal = $('#mailPaneLocal');
-  const paneMail = $('#mailPaneMail');
   const tabPending = $('#mailTabPending');
   const tabSettings = $('#mailTabSettings');
   const panePending = $('#mailPanePending');
@@ -141,24 +139,16 @@
     if (clearBtn) clearBtn.hidden = !list.length;
   }
 
-  function switchMainTab(name) {
-    const isLocal = name === 'local';
-    tabLocal.classList.toggle('on', isLocal);
-    tabMail.classList.toggle('on', !isLocal);
-    paneLocal.hidden = !isLocal;
-    paneMail.hidden = isLocal;
-    if (!isLocal) {
-      if (!cfgCache || !getAccounts(cfgCache).length) switchTab('settings');
-      else switchTab('pending');
-    }
-  }
-
   function switchTab(name) {
+    const isL = name === 'local';
     const isP = name === 'pending';
+    const isS = name === 'settings';
+    tabLocal.classList.toggle('on', isL);
     tabPending.classList.toggle('on', isP);
-    tabSettings.classList.toggle('on', !isP);
+    tabSettings.classList.toggle('on', isS);
+    paneLocal.hidden = !isL;
     panePending.hidden = !isP;
-    paneSettings.hidden = isP;
+    paneSettings.hidden = !isS;
   }
 
   const EMAIL_SUFFIX = { qq: '@qq.com', '163': '@163.com', '126': '@126.com', gmail: '@gmail.com', custom: '' };
@@ -398,9 +388,11 @@
       fetch('/api/books/mail/config').then(r => r.json()),
       fetch('/api/books/mail/pending').then(r => r.json()),
     ]);
-    if (pendRes && pendRes.ok) pendCache = pendRes;
-    if (cfgRes && cfgRes.ok) fillConfigForm(cfgRes, resetForm);
-    if (pendRes && pendRes.ok) renderPending(pendRes);
+    if (!cfgRes || !cfgRes.ok) throw new Error((cfgRes && cfgRes.err) || '读取邮箱配置失败');
+    if (!pendRes || !pendRes.ok) throw new Error((pendRes && pendRes.err) || '读取待处理账单失败');
+    pendCache = pendRes;
+    fillConfigForm(cfgRes, resetForm);
+    renderPending(pendRes);
   }
 
   async function handleAccountSummaryClick(e) {
@@ -492,34 +484,30 @@
     statusEl.textContent = '';
     setSyncBanner('');
     cancelEditAccount();
+    const hasCachedAcc = !!(cfgCache && getAccounts(cfgCache).length);
+    switchTab(hasCachedAcc ? 'pending' : 'local');
+    let userSwitched = false;
+    const markSwitched = () => { userSwitched = true; };
+    tabLocal.addEventListener('click', markSwitched, { once: true });
+    tabPending.addEventListener('click', markSwitched, { once: true });
+    tabSettings.addEventListener('click', markSwitched, { once: true });
     modal.hidden = false;
     try {
       await refreshMailData();
-      if (cfgCache && getAccounts(cfgCache).length) {
-        switchMainTab('mail');
-        switchTab('pending');
-      } else {
-        switchMainTab('local');
+      if (!userSwitched) {
+        if (cfgCache && getAccounts(cfgCache).length) {
+          switchTab('pending');
+        } else {
+          if (cfgCache) fillConfigForm(cfgCache, true);
+          switchTab('local');
+        }
       }
     } catch (e) {
-      switchMainTab('local');
       toast('读取邮箱配置失败：' + e.message);
     }
   });
 
-  tabLocal.addEventListener('click', () => switchMainTab('local'));
-  tabMail.addEventListener('click', async () => {
-    switchMainTab('mail');
-    if (!cfgCache) {
-      try {
-        await refreshMailData();
-        if (!cfgCache || !getAccounts(cfgCache).length) switchTab('settings');
-        else switchTab('pending');
-      } catch (e) {
-        toast('读取邮箱配置失败：' + e.message);
-      }
-    }
-  });
+  tabLocal.addEventListener('click', () => switchTab('local'));
   $('#localImportPickBtn').addEventListener('click', () => {
     modal.hidden = true;
     doImport();
@@ -536,7 +524,6 @@
   $('#mailProvider').addEventListener('change', e => renderGuide(e.target.value));
   $('#mailEmail').addEventListener('input', () => syncEmailSuffixUI($('#mailProvider').value));
   $('#mailCloseBtn').addEventListener('click', () => { modal.hidden = true; });
-  modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
   registerModalEsc(modal, 45);
 
   $('#mailTestBtn').addEventListener('click', async () => {
@@ -733,14 +720,17 @@
       return;
     }
     if (e.target.classList.contains('mi-dismiss')) {
-      const res = await fetch('/api/books/mail/dismiss', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id }),
-      });
-      const out = await res.json();
-      if (out && out.ok) {
+      try {
+        const res = await fetch('/api/books/mail/dismiss', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        });
+        const out = await res.json();
+        if (!res.ok || !out || !out.ok) throw new Error((out && out.err) || '忽略失败');
         pwdDrafts.delete(id);
         await refreshMailData();
+      } catch (err) {
+        toast('忽略失败：' + err.message);
       }
       return;
     }

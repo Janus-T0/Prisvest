@@ -2,26 +2,35 @@ const rbtn=document.getElementById('refreshBtn');
 const rlbl=rbtn.querySelector('.btn-label');
 const rico=rbtn.querySelector('.ico-refresh');
 rlbl.textContent='刷新行情';
+let _lastRefreshDoneTs = 0;
+const REFRESH_COOLDOWN_MS = 3000;
 async function doRefresh(opts={}){
   const auto = !!opts.auto;
   if(rbtn.dataset.busy) return;
+  if(!auto && _lastRefreshDoneTs && (Date.now() - _lastRefreshDoneTs) < REFRESH_COOLDOWN_MS){
+    toast('刚刚已更新，请几秒后再试', 1600);
+    return;
+  }
   rbtn.dataset.busy='1';
+  rbtn.disabled=true;
   rlbl.textContent=auto?'自动更新中…':'更新中…';
   if(rico) rico.classList.add('spin');
   if(!auto) toast('正在抓取行情与净值…', 15000);
   const t0=Date.now();
   try{
     const res=await fetch(auto?'/api/refresh?auto=1':'/api/refresh',{method:'POST'});
-    if(res.status===404||res.status===405){ if(!auto) location.reload(); return; }
+    if(res.status===404||res.status===405){ rbtn.disabled=false; delete rbtn.dataset.busy; if(!auto) location.reload(); return; }
     const j=await res.json();
     if(!j.ok) throw new Error(j.err||'刷新失败');
+    _lastRefreshDoneTs = Date.now();
     if(auto){
       try{ sessionStorage.setItem('fplan-auto-refresh-ts', String(Date.now())); }catch(e){}
       rlbl.textContent='刷新行情';
       if(rico) rico.classList.remove('spin');
+      rbtn.disabled=false;
       delete rbtn.dataset.busy;
       if(!j.skipped && j.changed){
-        if(j.data) applyDashRefresh(j.data);
+        if(j.data) applyDashRefresh(j.data, {skipQuotes:true});
         else location.reload();
         toast('行情已自动更新');
       }
@@ -29,21 +38,23 @@ async function doRefresh(opts={}){
     }
     rlbl.textContent='刷新行情';
     if(rico) rico.classList.remove('spin');
+    rbtn.disabled=false;
     delete rbtn.dataset.busy;
-    if(j.data) applyDashRefresh(j.data);
+    if(j.data) applyDashRefresh(j.data, {skipQuotes:true});
     else setTimeout(()=>location.reload(), 450);
     toast(`更新完成（${((Date.now()-t0)/1000).toFixed(1)}s）`);
   }catch(e){
     if(auto){
       rlbl.textContent='刷新行情';
       if(rico) rico.classList.remove('spin');
+      rbtn.disabled=false;
       delete rbtn.dataset.busy;
       return;
     }
     toast('刷新失败：'+e.message, 3500);
     rlbl.textContent='刷新失败';
     if(rico) rico.classList.remove('spin');
-    setTimeout(()=>{rlbl.textContent='刷新行情'; delete rbtn.dataset.busy;},1500);
+    setTimeout(()=>{rlbl.textContent='刷新行情'; rbtn.disabled=false; delete rbtn.dataset.busy;},1500);
   }
 }
 rbtn.onclick=()=>doRefresh();
@@ -58,14 +69,30 @@ function renderHoldingsMarket(){
   const ALL=(m.groups||[]).flatMap(g=>g.rows||[]);
   const navDates = DATA.assets.filter(a=>a.fund_code).map(a=>a.nav_date).filter(Boolean);
   const newestNav = navDates.slice().sort().pop();
-  const yHead = '昨日收益<small>按净值日</small>';
+  const yHead = '昨日收益';
 
   const head=`<div class="hold-row hold-head">
     <span>名称</span><span title="指数点位/涨跌幅；股票指数实时，债券指数为最近交易日收盘">指数</span><span>我的市值</span><span>估值</span>
     <span class="hold-pct">历史分位</span><span class="hold-yhead">${yHead}</span><span>持有收益</span></div>`;
 
+  const inferAssetIndex = a => {
+    if (a.index) return a.index;
+    const n = String(a.name || '');
+    const s = n.toUpperCase();
+    if (n.includes('沪深300') || (n.includes('300') && n.includes('沪深'))) return 'sh000300';
+    if (n.includes('中证红利') || (n.includes('红利') && !n.includes('低波') && !n.includes('港股'))) return 'sh000922';
+    if (n.includes('中证500')) return 'sh000905';
+    if (n.includes('上证50')) return 'sh000016';
+    if (s.includes('纳斯达克') || s.includes('纳指') || s.includes('NASDAQ')) return 'usIXIC';
+    if (s.includes('标普500') || s.includes('标普') || s.includes('S&P')) return 'usINX';
+    if (s.includes('恒生') || s.includes('港股') || s.includes('HSI')) return 'hkHSI';
+    if ((n.includes('债') || n.includes('存单')) && !n.includes('可转债')) return 'H11001';
+    return null;
+  };
+
   const rows = DATA.assets.filter(a=>a.fund_code).map(a=>{
-    const mkt = a.index ? ALL.find(r=>r.code===a.index) : null;
+    const idxCode = inferAssetIndex(a);
+    const mkt = idxCode ? ALL.find(r=>r.code===idxCode) : null;
     let meta='—';
     if(mkt && mkt.pe!=null){ meta=`PE ${mkt.pe}`; if(mkt.div!=null) meta+=` · ${mkt.div}%`; }
     const isDiv = mkt && mkt.div_pct !== undefined;
@@ -89,11 +116,13 @@ function renderHoldingsMarket(){
           <span class="mkt-c ${mkt.chg>0?'up':(mkt.chg<0?'down':'')}">${mkt.chg!=null?`${mkt.chg>=0?'+':''}${mkt.chg.toFixed(2)}%`:'—'}</span>
         </span>`
       : `<span class="hold-idx"><span class="mkt-v">—</span></span>`;
+    const hasEst = a.est_value!=null && a.shares>0 && a.nav>0 && a.nav_index>0 && mkt && /^(sh|sz|hk|us)/i.test(mkt.code||'');
+    const estHtml = hasEst ? `<small class="est-sub on">估 ${fmt2(a.est_value)}</small>` : '<small class="est-sub"></small>';
     return `<div class="hold-row"${dc}${dv} data-fund="${esc(a.fund_code||'')}" title="点击快捷校准 ${esc(a.name)}">
       <span class="hold-name">${esc(a.name)}<small>${esc(a.fund_code||'')}</small></span>${idx}
-      <span class="hold-val" title="${a.nav_date?`净值基准 ${a.nav_date}`:''}"><span class="val-num">${fmt2(a.value)}</span><small class="est-sub"></small></span>
+      <span class="hold-val" title="${a.nav_date?`净值基准 ${esc(a.nav_date)}`:''}"><span class="val-num">${fmt2(a.value)}</span>${estHtml}</span>
       <span class="hold-meta">${meta}</span>${bar}
-      <span class="hold-yest ${ycls}" title="${a.nav_date?`净值日 ${a.nav_date}`:''}"><span class="y-num">${num(a.yesterday_pnl)}</span><small class="y-date ${a.nav_date&&newestNav&&a.nav_date!==newestNav?'stale':''}">${a.nav_date?a.nav_date.slice(5):''}</small></span>
+      <span class="hold-yest ${ycls}" title="${a.nav_date?`净值日 ${esc(a.nav_date)}`:''}"><span class="y-num">${num(a.yesterday_pnl)}</span><small class="y-date ${a.nav_date&&newestNav&&a.nav_date!==newestNav?'stale':''}">${a.nav_date?esc(String(a.nav_date).slice(5)):''}</small></span>
       <span class="hold-ret ${hpCls}">${num(hp)}${rTxt}</span></div>`;
   }).join('');
 
@@ -143,7 +172,7 @@ function renderHistoryPills(){
   const hist = DATA.history || [];
   if(hintEl) hintEl.textContent = hist.length ? `月度快照 ${hist[0].month} ~ ${hist[hist.length-1].month}（共 ${hist.length} 期）` : '暂无月度快照';
   if(hist.length < 2){
-    chartEl.innerHTML = '<p class="note" style="margin:4px 0 0">自 2026-12 起每月自动追加净资产、FI 基数与投入本金快照；满 2 个月后自动绘出累计走势对比图。</p>';
+    chartEl.innerHTML = '<p class="note" style="margin:4px 0 0">每月自动追加净资产、FI 基数与投入本金快照；满 2 个月后自动绘出累计走势对比图。</p>';
     if(noteEl) noteEl.textContent = '';
     return;
   }
@@ -159,9 +188,9 @@ function renderHistoryPills(){
   const gy = [0, maxY/2, maxY].map(v => `<line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="var(--grid)"/><text class="pv-svg" x="${L-6}" y="${y(v)+3}" text-anchor="end" font-size="10" fill="var(--ink2)">${(v/1e4).toFixed(1)}万</text>`).join('');
   const pathOf = key => hist.map((p,i)=>`${i?'L':'M'}${x(i).toFixed(1)},${y(p[key]||0).toFixed(1)}`).join(' ');
   const xTicks = hist.map((p,i) => (i===0 || i===hist.length-1 || i%Math.max(1,Math.floor(hist.length/5))===0)
-    ? `<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="10" fill="var(--ink2)">${p.month.slice(2)}</text>` : '').join('');
+    ? `<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="10" fill="var(--ink2)">${esc(String(p.month || '').slice(2))}</text>` : '').join('');
   chartEl.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><path d="${pathOf('cost')}" fill="none" stroke="var(--s2)" stroke-width="1.5" stroke-dasharray="4 4"/>${gy}${xTicks}<path d="${pathOf('net_worth')}" fill="none" stroke="var(--s1)" stroke-width="2"/><path d="${pathOf('fi_base')}" fill="none" stroke="var(--s3)" stroke-width="2"/></svg>`;
-  if(noteEl) noteEl.textContent = '基于支付宝投资记录估算，不代表全账户实际年化收益；仅在现金流与当前持仓成本偏差 ≤25% 且跨度 ≥14 天时计算。';
+  if(noteEl) noteEl.textContent = '基于已导入的投资流水估算，不代表全账户实际年化收益；仅在现金流与当前持仓成本偏差 ≤25% 且跨度 ≥14 天时计算。';
 })();
 
 /* ---- live quotes (via local backend proxy) ---- */
@@ -225,16 +254,26 @@ function maybeAutoRefresh(){
 window.addEventListener('load',()=>{ loadLiveQuotes(false); maybeAutoRefresh(); });
 
 /* ---- signals ---- */
-function applyDashRefresh(freshData){
+function applyDashRefresh(freshData, opts={}){
   if(!freshData || typeof freshData !== 'object') return false;
+  const prevHero = DATA.hero || {};
+  const nextHero = freshData.hero || {};
+  const coreChanged = prevHero.fi_base !== nextHero.fi_base
+    || prevHero.net_worth !== nextHero.net_worth
+    || prevHero.fi_target !== nextHero.fi_target
+    || JSON.stringify(DATA.projection || null) !== JSON.stringify(freshData.projection || null);
   Object.assign(DATA, freshData);
+  if(coreChanged && typeof location !== 'undefined' && typeof location.reload === 'function'){
+    location.reload();
+    return true;
+  }
   if(typeof renderHeaderMeta === 'function') renderHeaderMeta();
   if(typeof renderSidebarBadgesDash === 'function') renderSidebarBadgesDash();
   if(typeof renderHeroLive === 'function') renderHeroLive();
   if(typeof renderHoldingsMarket === 'function') renderHoldingsMarket();
   if(typeof renderHistoryPills === 'function') renderHistoryPills();
   if(typeof renderSignalsAndRadars === 'function') renderSignalsAndRadars();
-  loadLiveQuotes(false);
+  if(!opts.skipQuotes) loadLiveQuotes(false);
   return true;
 }
 
@@ -243,106 +282,169 @@ function renderSignalsAndRadars(){
   const s=DATA.signal;
   // 用当前资产值现算权益占比，避免与显示的市值脱节
   const _assets = DATA.assets || [];
-  const _eq = _assets.filter(x => assetCat(x) === 'equity').reduce((acc, x) => acc + (Number(x.value) || 0), 0);
-  const _bd = _assets.filter(x => assetCat(x) === 'bond').reduce((acc, x) => acc + (Number(x.value) || 0), 0);
-  const equityPct = (_eq + _bd) ? +(_eq / (_eq + _bd) * 100).toFixed(1) : s.equity_pct;
+  const _assetTotal = _assets.reduce((acc, x) => acc + (Number(x.value) || 0), 0);
+  const equityPct = (() => {
+    const v = (typeof computeEquityPct === 'function') ? computeEquityPct(_assets) : null;
+    return v != null ? v : s.equity_pct;
+  })();
   const dev=equityPct-s.target_pct;
-  const exitTarget=Math.round(TGT.equity_ratio*(TGT.hs300_share_of_equity*(PAR.exit_hs300_scale||0.5)+(1-TGT.hs300_share_of_equity))*100);
-  const bondBase=(RULES.monthly && (RULES.monthly.bond>0 ? RULES.monthly.bond : RULES.monthly.normal_bond)) || 500;
+  const bondBase=(RULES.monthly && (RULES.monthly.bond>0 ? RULES.monthly.bond : (RULES.monthly.normal_bond||0))) || 0;
   const dcaPhrase = '固定金额定投';
-  let todo, tone='';
-  if(s.exit_on){
-    todo = equityPct > exitTarget + 0.5
-      ? `触发 L4 止盈：把权益从 ${equityPct}% 降到 ${exitTarget}%`
-      : `L4 止盈生效中：权益目标 ${exitTarget}%（当前 ${equityPct}%），分位回落到 <${PAR.exit_low_pct||50}% 再恢复 ${Math.round((TGT.equity_ratio||0.9)*100)}%`;
-    tone='warn';
+  const showRebal = (typeof MODS === 'undefined') ? true : Boolean(MODS.rebalance_hint);
+  const showValRef = (typeof MODS === 'undefined') ? true : Boolean(MODS.valuation_ref);
+  const rebalBand = (PAR && PAR.rebalance_band_pp != null) ? Number(PAR.rebalance_band_pp) : 5;
+  const has5Class = !!(TGT.allocation && typeof TGT.allocation === 'object' && Object.keys(TGT.allocation).length && _assetTotal > 0);
+  let worst5 = null, need5 = null, allocSummary5 = '';
+  if(has5Class){
+    const catNames = [['equity','权益'],['bond','债券'],['gold','黄金'],['cash','现金'],['other','其他']];
+    const byCat = {equity:0, bond:0, gold:0, cash:0, other:0};
+    _assets.forEach(a => { const c = assetCat(a); byCat[c] = (byCat[c] || 0) + (Number(a.value) || 0); });
+    const activeCats = catNames.filter(([k]) => Number(TGT.allocation[k]) > 0 || byCat[k] > 0);
+    allocSummary5 = activeCats.map(([k, lbl]) => {
+      const curP = byCat[k] / _assetTotal * 100;
+      const tgtP = Number(TGT.allocation[k]) || 0;
+      const diff = curP - tgtP;
+      if(!worst5 || Math.abs(diff) > Math.abs(worst5.diff)) worst5 = {lbl, diff};
+      if(!need5 || diff < need5.diff) need5 = {lbl, diff};
+      return `${lbl} ${curP.toFixed(0)}%/${tgtP}%`;
+    }).join(' · ');
   }
-  else if(Math.abs(dev)<=1){
-    todo=`权益已回到目标 ${s.target_pct}%（当前 ${equityPct}%），可以把债券定投恢复为 ¥${fmt(bondBase)}/月`;
+  let todo, tone='';
+  if(!showRebal){
+    todo = `当前总资产 ¥${fmt(_assetTotal)}，按既定计划记录与复盘`;
+    tone = '';
+  } else if(has5Class && worst5){
+    if(Math.abs(worst5.diff) <= 1){
+      todo = '各类别配置均衡（最大偏离 ≤1pp），按既定计划定投。';
+      tone = 'ok';
+    } else if(worst5.diff > 0){
+      tone = (rebalBand > 0 && worst5.diff > rebalBand) ? 'warn' : '';
+      todo = `按既定计划固定金额定投。${worst5.lbl}超配 ${worst5.diff.toFixed(1)}pp，后续新增资金优先补${need5 && need5.diff < -0.5 ? need5.lbl : '低配类别'}。`;
+    } else {
+      tone = '';
+      todo = `按既定计划固定金额定投。${worst5.lbl}低配 ${Math.abs(worst5.diff).toFixed(1)}pp，后续新增资金优先回补${worst5.lbl}。`;
+    }
+  } else if(Math.abs(dev)<=1){
+    todo=bondBase>0
+      ? `权益已回到目标 ${s.target_pct}%（当前 ${equityPct}%），维持既定定投节奏`
+      : `权益已回到目标 ${s.target_pct}%（当前 ${equityPct}%），维持既定配置`;
     tone='ok';
   }
-  else if(dev<-5){ todo=`${dcaPhrase}。权益低配 ${Math.abs(dev).toFixed(1)}pp，靠新增资金自然回补`; }
-  else if(dev>5){ todo=`权益超配 ${dev.toFixed(1)}pp，新增资金优先补债券，12 月再平衡回目标`; tone='warn'; }
+  else if(rebalBand > 0 && dev < -rebalBand){ todo=`${dcaPhrase}。权益低配 ${Math.abs(dev).toFixed(1)}pp，靠新增资金自然回补`; }
+  else if(rebalBand > 0 && dev > rebalBand){ todo=`权益超配 ${dev.toFixed(1)}pp，新增资金可优先补低配类别`; tone='warn'; }
   else if(dev<0){ todo=`${dcaPhrase}。距目标还差 ${Math.abs(dev).toFixed(1)}pp`; }
   else { todo=`${dcaPhrase}。已超目标 ${dev.toFixed(1)}pp，暂不加码`; tone='warn'; }
   const t=document.getElementById('actTitle');
-  t.textContent=todo; t.className='act-title '+tone;
+  t.textContent = (showRebal && !has5Class) ? ((s.note && String(s.note).trim()) || todo) : todo;
+  t.className='act-title '+tone;
   const actCard=t.closest('.act-card');
   if(actCard){ actCard.classList.toggle('is-warn', tone==='warn'); actCard.classList.toggle('is-ok', tone==='ok'); }
-  document.getElementById('sigHint').textContent='更新于 '+s.as_of+(s.l4_as_of?` · L4 按 ${s.l4_as_of.slice(5)} 决策日`:'');
-  const _now=new Date();
-  const _cur=_now.getFullYear()+'-'+String(_now.getMonth()+1).padStart(2,'0');
-  const todos=(DATA.checklist||[]).map((c,i)=>({c,i})).filter(({c})=>{
-    if(!c.todo && c.status==='done') return false;
-    if(c.due){
-      if(c.status==='done') return c.due===_cur;  // 本月完成的保留成绿胶囊
-      return c.due<=_cur;                         // 本月及逾期未办的显示
-    }
-    return true;
-  });
+  document.getElementById('sigHint').textContent='更新于 '+s.as_of;
   const actTodos=document.getElementById('actTodos');
   if(actTodos){
-    actTodos.innerHTML = todos.length
-      ? `<span class="t">本月待办</span>` + todos.map(({c,i})=>{
-          const done=c.status==='done';
-          return `<button class="chip ${done?'done':''}" data-i="${i}" data-done="${done}" title="${esc(done?'已完成，点击撤销':c.text)}">${done?'✓ ':''}${esc(c.short||c.text)}</button>`;
-        }).join('')
-      : '';
-    actTodos.querySelectorAll('.chip').forEach(btn=>{
-      btn.addEventListener('click', async ()=>{
-        const i=+btn.dataset.i, done=btn.dataset.done!=='true';
-        btn.disabled=true;
-        try{
-          const res=await fetch('/api/checklist',{
-            method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({index:i,done}),
-          });
-          const out=await res.json();
-          if(!out.ok) throw new Error(out.err||'保存失败');
-          const c=DATA.checklist[i];
-          c.status=done?'done':'pending';
-          btn.dataset.done=String(done);
-          btn.classList.toggle('done',done);
-          btn.textContent=(done?'✓ ':'')+(c.short||c.text);
-          btn.title=done?'已完成，点击撤销':c.text;
-          const sb = DATA.sidebar_badges || {};
-          sb.invest_todos = Math.max(0, (sb.invest_todos || 0) + (done ? -1 : 1));
-          const ib = document.getElementById('navInvestBadge');
-          if(ib){
-            const b = formatInvestBadge(sb);
-            ib.hidden = b.n <= 0;
-            if(b.n > 0){
-              ib.textContent = b.text;
-              ib.classList.toggle('alert', b.alert);
-              ib.title = b.title;
-            }
-          }
-        }catch(e){
-          btn.title='保存失败：'+e.message;
-        }finally{
-          btn.disabled=false;
-        }
+    const quickTodos = [];
+    const investAssets = (DATA.assets || []).filter(a => assetCat(a) !== 'cash');
+    const hasDemoAssets = investAssets.length === 0 || investAssets.some(a => String(a.name || '').includes('示例'));
+    if (hasDemoAssets) {
+      quickTodos.push({
+        id: 'setup',
+        tag: '待办',
+        msg: '当前仍为示例持仓，请配置你的真实持仓与定投计划',
+        action: '初始化持仓 →',
+        run: () => { if (window.openInvestSettings) window.openInvestSettings('holdings'); else { const b = document.getElementById('prefsBtn'); if (b) b.click(); } },
+      });
+    }
+    const cfMonths = Number((DATA.cashflow_actual && DATA.cashflow_actual.months) || 0);
+    if (cfMonths < 6) {
+      quickTodos.push({
+        id: 'books',
+        tag: '待办',
+        msg: cfMonths > 0
+          ? `当前记账数据仅 ${cfMonths} 个月，满 6 个月后将自动替代预算基线计算年收支`
+          : '尚未导入记账数据，导入满 6 个月账单后将自动统计年收支（当前使用预算基线）',
+        action: '前往记账 →',
+        run: () => { location.href = '/books'; },
+      });
+    }
+    actTodos.innerHTML = quickTodos.map((q, idx) =>
+      `<button type="button" class="notice-pill warn clickable" data-qi="${idx}">` +
+        `<span class="ntag">${esc(q.tag)}</span>` +
+        `<span>${esc(q.msg)}</span>` +
+        `<span class="nact">${esc(q.action)}</span>` +
+      `</button>`
+    ).join('');
+    actTodos.querySelectorAll('.notice-pill[data-qi]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const item = quickTodos[Number(btn.dataset.qi)];
+        if (item && typeof item.run === 'function') item.run();
       });
     });
   }
-  document.getElementById('signals').innerHTML=`
-    <div class="sig"><span class="sig-k">沪深300</span><span class="sig-v">PE ${s.hs300_pe} · 历史分位 ${s.hs300_pct}%${s.hs300_as_of?`（${s.hs300_as_of.slice(5)} ${s.hs300_basis||'日频'}）`:''}</span><span class="sig-a">${s.exit_on?'L4 生效 · 停买转债/货基':`固定 ¥${fmt(s.hs300_amt)}/月`}</span></div>
-    <div class="sig"><span class="sig-k">中证红利</span><span class="sig-v">股息率 ${s.div_yield}% · 历史分位 ${s.div_pct}%</span><span class="sig-a">固定 ¥${fmt(s.div_amt)}/月</span></div>
-    <div class="sig"><span class="sig-k">权益占比</span><span class="sig-v">${equityPct}% / 目标 ${s.target_pct}%</span><span class="sig-a ${Math.abs(dev)<=1?'ok':''}">${Math.abs(dev)<=1?'✓ 已达标':(dev<0?`还差 ${Math.abs(dev).toFixed(1)}pp`:`超 ${dev.toFixed(1)}pp`)}</span></div>`;
+  const dcaItems = ((DATA.dca && DATA.dca.items) || []).filter(i => Number(i.amount) > 0);
+  const mCfg = RULES.monthly || {};
+  const dcaTotal = dcaItems.length
+    ? dcaItems.reduce((sum, i) => sum + Number(i.amount || 0), 0)
+    : (Number(mCfg.base_equity || 0) + Number(mCfg.bond || 0));
+  const pauseBondHint = !has5Class && String(s.note || '').includes('暂停债券定投')
+    && dcaItems.some(i => {
+      const matched = _assets.find(a => (i.fund_code && a.fund_code === i.fund_code) || (i.key && a.key === i.key) || a.name === i.name);
+      return matched && assetCat(matched) === 'bond';
+    });
+  const dcaDesc = dcaItems.length
+    ? dcaItems.map(i => `${esc(i.name)} ¥${fmt(i.amount)}`).join(' · ') + (pauseBondHint ? '（已配置计划，可按上方建议暂缓债券）' : '')
+    : `权益 ¥${fmt(mCfg.base_equity || 0)} · 债券 ¥${fmt(mCfg.bond || 0)}`;
+  const dcaDay = (DATA.dca && DATA.dca.day) || 1;
+  const valParts = [];
+  if(showValRef){
+    if(s.hs300_pe != null) valParts.push(`沪深300 PE ${s.hs300_pe}（${s.hs300_pct}%分位）`);
+    if(s.div_yield != null) valParts.push(`中证红利股息率 ${s.div_yield}%（${s.div_pct}%分位）`);
+  }
+  let allocSigHtml = '';
+  if(showRebal){
+    if(has5Class){
+      const ok = worst5 && Math.abs(worst5.diff) <= Math.max(1, rebalBand || 5);
+      const badge = worst5 ? (Math.abs(worst5.diff) <= 1 ? '✓ 均衡' : `${worst5.lbl}${worst5.diff > 0 ? '超' : '缺'} ${Math.abs(worst5.diff).toFixed(1)}pp`) : '—';
+      allocSigHtml = `<div class="sig"><span class="sig-k">配置偏离</span><span class="sig-v">${allocSummary5}</span><span class="sig-a ${ok?'ok':''}">${badge}</span></div>`;
+    } else {
+      allocSigHtml = `<div class="sig"><span class="sig-k">权益占比</span><span class="sig-v">${equityPct}% / 目标 ${s.target_pct}%</span><span class="sig-a ${Math.abs(dev)<=1?'ok':''}">${Math.abs(dev)<=1?'✓ 已达标':(dev<0?`还差 ${Math.abs(dev).toFixed(1)}pp`:`超 ${dev.toFixed(1)}pp`)}</span></div>`;
+    }
+  }
+  document.getElementById('signals').innerHTML=
+    allocSigHtml +
+    `<div class="sig"><span class="sig-k">${pauseBondHint ? '已配定投' : `每月 ${dcaDay} 日`}</span><span class="sig-v">${dcaDesc}</span><span class="sig-a">¥${fmt(dcaTotal)}/月</span></div>` +
+    (valParts.length ? `<div class="sig"><span class="sig-k">大盘估值参考</span><span class="sig-v">${valParts.join(' · ')}</span><span class="sig-a">仅供参考</span></div>` : '');
 
   const noticesEl = document.getElementById('sigNotices');
   if(noticesEl){
     const pills = [];
-    if(s.note) pills.push(['策略', s.note, 'info']);
     if(DATA.reconcile_alert && DATA.reconcile_alert.alert && DATA.reconcile_alert.message){
-      pills.push(['对账', DATA.reconcile_alert.message, 'warn']);
+      pills.push({
+        tag: '对账',
+        msg: DATA.reconcile_alert.message,
+        cls: 'warn',
+        action: '去校准 →',
+        run: () => {
+          if (typeof openCalModal === 'function') {
+            calMode = 'reconcile';
+            document.querySelectorAll('#calTabs button').forEach(x => x.classList.toggle('on', x.dataset.mode === 'reconcile'));
+            openCalModal();
+          }
+        },
+      });
     }
     if(DATA.cashflow_actual && DATA.cashflow_actual.core_spend_alert && DATA.cashflow_actual.core_spend_note){
-      pills.push(['消费', DATA.cashflow_actual.core_spend_note, 'warn']);
+      pills.push({ tag: '消费', msg: DATA.cashflow_actual.core_spend_note, cls: 'warn' });
     }
-    noticesEl.innerHTML = pills.map(([tag, msg, cls]) =>
-      `<div class="notice-pill ${cls}"><span class="ntag">${tag}</span><span>${esc(msg)}</span></div>`
+    noticesEl.innerHTML = pills.map((p, idx) => p.run
+      ? `<button type="button" class="notice-pill ${p.cls} clickable" data-ni="${idx}"><span class="ntag">${p.tag}</span><span>${esc(p.msg)}</span><span class="nact">${esc(p.action)}</span></button>`
+      : `<div class="notice-pill ${p.cls}"><span class="ntag">${p.tag}</span><span>${esc(p.msg)}</span></div>`
     ).join('');
+    noticesEl.querySelectorAll('.notice-pill[data-ni]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const p = pills[Number(btn.dataset.ni)];
+        if (p && typeof p.run === 'function') p.run();
+      });
+    });
   }
 
   const ovCfg = (RULES.overseas || {});
@@ -389,8 +491,12 @@ renderSignalsAndRadars();
 /* ---- stress test ---- */
 {
   const s=DATA.signal, base=DATA.hero.fi_base || DATA.hero.net_worth;
-  const eqShare=EQUITY_PCT/100;
-  const bondValue=base*(1-eqShare);
+  const eqVal=(DATA.assets||[]).filter(x=>assetCat(x)==='equity').reduce((acc,x)=>acc+(Number(x.value)||0),0);
+  const eqShare=base>0?Math.min(1,eqVal/base):0;
+  const nonEqVal=Math.max(0,base-eqVal);
+  const has5Class=!!(TGT.allocation && typeof TGT.allocation === 'object' && Object.keys(TGT.allocation).length);
+  const allTotal=(DATA.assets||[]).reduce((acc,x)=>acc+(Number(x.value)||0),0);
+  const ratioBefore=has5Class ? (allTotal>0 ? eqVal/allTotal*100 : 0) : eqShare*100;
   const targetPct=(s && s.target_pct) || 90;
   const anxDrop=eqShare ? 30/eqShare : 40.6;   // 可投资金 −30% 对应的权益跌幅
   const scaleTicks=[5,20,30,50].map(v=>{
@@ -405,18 +511,18 @@ renderSignalsAndRadars();
       <div class="stress-scale">${scaleTicks}</div>
     </div>
     <div id="sRows"></div>
-    <p class="note" id="sAnx"></p>
-    <div id="sL4"></div>`;
+    <p class="note" id="sAnx"></p>`;
   function renderStress(d){
     document.getElementById('sDrop').textContent=d+'%';
-    const loss=base*eqShare*d/100, after=base-loss, acct=loss/base*100;
-    const eqAfter=base*eqShare*(1-d/100);
-    const ratio=eqAfter/(eqAfter+bondValue)*100;
-    const buy=Math.max(0, after*targetPct/100 - eqAfter);
+    const loss=eqVal*d/100, after=Math.max(0,base-loss), acct=base>0 ? (loss/base*100) : 0;
+    const eqAfter=eqVal*(1-d/100);
+    const refAfter=has5Class ? Math.max(0,allTotal-loss) : (eqAfter+nonEqVal);
+    const ratio=refAfter>0 ? (eqAfter/refAfter*100) : 0;
+    const buy=Math.max(0, refAfter*targetPct/100 - eqAfter);
     const rows=[
       ['浮亏', `¥${fmt(loss)}`],
       ['剩余可投资金', `¥${fmt(after)}（−${acct.toFixed(1)}%）`],
-      ['权益占比', `${(eqShare*100).toFixed(1)}% → ${ratio.toFixed(1)}%`],
+      ['权益占比', `${ratioBefore.toFixed(1)}% → ${ratio.toFixed(1)}%`],
       ['回补到目标', buy>0 ? `需买入权益 ¥${fmt(buy)}` : '无需回补'],
     ];
     document.getElementById('sRows').innerHTML=rows.map(([k,v])=>
@@ -428,16 +534,4 @@ renderSignalsAndRadars();
   }
   document.getElementById('sRange').addEventListener('input', e=>renderStress(+e.target.value));
   renderStress(30);
-  let l4note='';
-  const l4=DATA.market && DATA.market.l4;
-  if(l4 && l4.trigger_close!=null){
-    const baseEq=TGT.equity_ratio||0.9, hsSh=TGT.hs300_share_of_equity||0.7, hsSc=PAR.exit_hs300_scale??0.5;
-    const hi=PAR.exit_high_pct||80, tgt=Math.round(baseEq*(hsSh*hsSc+(1-hsSh))*100);
-    const sigPct=(s && s.l4_pct!=null? s.l4_pct : l4.pct);
-    const basis=(s && s.l4_as_of)? ` ${s.l4_as_of.slice(5)} 决策日` : '';
-    const done=(sigPct!=null && sigPct>hi);
-    l4note=`<p class="note" style="color:var(--s2)">L4 止盈（上涨触发，按${basis||'决策日'}分位）：分位 ${sigPct}% → >${hi}% 约对应 ${fmt2(l4.trigger_close)} 点（按最新 PE 估算，较现价 ${l4.upside_pct>=0?'+':''}${l4.upside_pct}%）`+
-      (done?`，已触发，权益目标 ${tgt}%。`:`，届时权益目标 ${tgt}%。`)+`</p>`;
-  }
-  document.getElementById('sL4').innerHTML=l4note;
 }

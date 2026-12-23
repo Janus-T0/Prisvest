@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """记账 API 路由（从 serve_dashboard.py 拆分）。"""
+import atexit
 import base64
 import contextlib
 import copy
@@ -39,6 +40,17 @@ def _evict_upload_stage(token):
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _cleanup_all_upload_stages():
+    with _UPLOAD_LOCK:
+        dirs = list(_UPLOAD_STAGES.values())
+        _UPLOAD_STAGES.clear()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_all_upload_stages)
+
+
 def _create_upload_stage():
     token = "up_" + uuid.uuid4().hex[:12]
     stage_dir = Path(tempfile.mkdtemp(prefix="prisvest_drop_"))
@@ -63,6 +75,9 @@ def handle_import_upload(req, ledger, sync_cashflow_actual):
     upload_token = str(req.get("upload_token") or "").strip()
 
     if upload_token:
+        if req.get("cancel"):
+            _evict_upload_stage(upload_token)
+            return {"ok": True, "canceled": True}
         with _UPLOAD_LOCK:
             stage_dir = _UPLOAD_STAGES.get(upload_token)
         if not stage_dir or not stage_dir.exists():
@@ -113,7 +128,11 @@ def handle_import_upload(req, ledger, sync_cashflow_actual):
             _evict_upload_stage(token)
             raise
 
-    rep = ledger.import_files(staged_paths, passwords=passwords)
+    try:
+        rep = ledger.import_files(staged_paths, passwords=passwords)
+    except Exception:
+        _evict_upload_stage(token)
+        raise
     if rep.get("ok") and (rep.get("added") or rep.get("matched") or rep.get("rematched")):
         sync_cashflow_actual()
     if rep.get("need_password_files"):
@@ -656,6 +675,26 @@ def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=Non
             )
             if out.get("ok") and out.get("updated_txns"):
                 sync_cashflow_actual()
+            handler._json(out)
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/books/categories":
+        if ledger is None:
+            handler._json({"ok": False, "err": "记账模块未加载"}, 500)
+            return True
+        try:
+            req = json.loads(body.decode("utf-8"))
+            act = str(req.get("action") or "").strip().lower()
+            if act == "add":
+                out = ledger.add_spend_category(req.get("name"), req.get("keywords"))
+            elif act == "delete":
+                out = ledger.delete_spend_category(req.get("name"))
+            else:
+                raise ValueError("无效操作")
             handler._json(out)
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)

@@ -128,18 +128,24 @@
         big.push({name:sName,value:small.reduce((s,x)=>s+x.value,0),detail:small.map(x=>`${x.name} ¥${fmt(x.value)}`).join(' / ')});
       }
       const monthly=RULES.monthly||{};
-      baseEq=monthly.base_equity!=null?monthly.base_equity:3500;
+      baseEq=monthly.base_equity!=null?monthly.base_equity:0;
       baseBond=monthly.bond||0;
-      const hsShare=TGT.hs300_share_of_equity!=null?TGT.hs300_share_of_equity:0.7;
-      const divShare=TGT.dividend_share_of_equity!=null?TGT.dividend_share_of_equity:0.3;
-      let hs=baseEq*hsShare*12, dv=baseEq*divShare*12, bd=baseBond*12;
-      const inv=hs+dv+bd;
-      if(inv>save && inv>0){ const k=save/inv; hs*=k; dv*=k; bd*=k; }
-      const cash=Math.max(0, save-hs-dv-bd);
+      const dcaItems=((DATA.dca&&DATA.dca.items)||[]).filter(i=>Number(i.amount)>0);
+      let planItems=dcaItems.length
+        ? dcaItems.map(i=>({name:`${i.name} 定投`,value:Number(i.amount)*12}))
+        : [
+            ...(baseEq>0?[{name:'权益定投',value:baseEq*12}]:[]),
+            ...(baseBond>0?[{name:'债券定投',value:baseBond*12}]:[]),
+          ];
+      const inv=planItems.reduce((s,x)=>s+x.value,0);
+      if(inv>save && inv>0){
+        const k=save/inv;
+        planItems=planItems.map(x=>({...x,value:x.value*k}));
+      }
+      const invUsed=planItems.reduce((s,x)=>s+x.value,0);
+      const cash=Math.max(0, save-invUsed);
       if(save>0){
-        if(hs>0) dest.push({name:'沪深300 定投',value:hs,color:'var(--s1)',pctBase:save});
-        if(dv>0) dest.push({name:'中证红利 定投',value:dv,color:'var(--s1)',pctBase:save});
-        if(bd>0) dest.push({name:'债券定投',value:bd,color:'var(--s1)',pctBase:save});
+        planItems.forEach(x=>{ if(x.value>0) dest.push({name:x.name,value:x.value,color:'var(--s1)',pctBase:save}); });
         if(cash>0) dest.push({name:'现金留存',value:cash,color:'var(--ink3)',pctBase:save});
       }
       if(deficit===0){
@@ -207,19 +213,19 @@
       const titleTxt=n.detail?`${n.name} ¥${fmt(n.value)}（${n.detail}）`:`${n.name} ¥${fmt(n.value)}`;
       parts.push(`<rect x="${n.x}" y="${n.y.toFixed(1)}" width="${NW}" height="${Math.max(2,n.h).toFixed(1)}" rx="3" fill="${n.color}" data-tip="${esc(titleTxt)}"></rect>`);
       if(ci===0 && col.length===1){
-        parts.push(`<text x="${n.x}" y="${Math.max(12,n.y-9)}" font-size="11" font-weight="600" fill="var(--ink)" style="pointer-events:none">${n.name} <tspan class="pv-svg">¥${fmt(n.value)}</tspan></text>`);
+        parts.push(`<text x="${n.x}" y="${Math.max(12,n.y-9)}" font-size="11" font-weight="600" fill="var(--ink)" style="pointer-events:none">${esc(n.name)} <tspan class="pv-svg">¥${fmt(n.value)}</tspan></text>`);
       }else if(ci===0){
         const y=Math.max(11,Math.min(H-4,n.y+n.h/2+4));
-        parts.push(`<text x="${n.x+NW+8}" y="${y.toFixed(1)}" font-size="11" font-weight="600" fill="var(--ink)" style="paint-order:stroke;pointer-events:none" stroke="var(--surface)" stroke-width="3" stroke-linejoin="round">${n.name} <tspan class="pv-svg" fill="var(--ink2)" font-weight="400">¥${fmt(n.value)}</tspan></text>`);
+        parts.push(`<text x="${n.x+NW+8}" y="${y.toFixed(1)}" font-size="11" font-weight="600" fill="var(--ink)" style="paint-order:stroke;pointer-events:none" stroke="var(--surface)" stroke-width="3" stroke-linejoin="round">${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)" font-weight="400">¥${fmt(n.value)}</tspan></text>`);
       }else{
         const y=Math.max(11,Math.min(H-4,n.y+n.h/2+4));
         let lblBody;
         if(n.subText){
-          lblBody=`${n.name} <tspan class="pv-svg" fill="var(--ink2)">${n.subText}</tspan>`;
+          lblBody=`${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)">${esc(n.subText)}</tspan>`;
         }else{
           const pBase=n.pctBase||rootVal;
           const pct=pBase?n.value/pBase*100:0;
-          lblBody=`${n.name} <tspan class="pv-svg" fill="var(--ink2)">¥${fmt(n.value)} · ${pct.toFixed(1)}%</tspan>`;
+          lblBody=`${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)">¥${fmt(n.value)} · ${pct.toFixed(1)}%</tspan>`;
         }
         parts.push(`<text x="${n.x+NW+8}" y="${y.toFixed(1)}" font-size="11" fill="var(--ink)" style="paint-order:stroke;pointer-events:none" stroke="var(--surface)" stroke-width="3" stroke-linejoin="round">${lblBody}</text>`);
       }
@@ -253,9 +259,9 @@
         clearTimeout(leaveTimer); leaveTimer=0;
         if(activeIdx!==i){
           activeIdx=i;
-          const extra=f.tgt.detail?`<br><span style="color:var(--ink2)">${f.tgt.detail}</span>`:'';
-          const head=f.flowTitle||`${f.src.name} → ${f.tgt.name}`;
-          tt.innerHTML=`${head}<br>¥${fmt(f.value)} · 占${f.parent} ${pct.toFixed(1)}%${extra}`;
+          const extra=f.tgt.detail?`<br><span style="color:var(--ink2)">${esc(f.tgt.detail)}</span>`:'';
+          const head=esc(f.flowTitle||`${f.src.name} → ${f.tgt.name}`);
+          tt.innerHTML=`${head}<br>¥${fmt(f.value)} · 占${esc(f.parent)} ${pct.toFixed(1)}%${extra}`;
           tt.classList.add('on');
           bands.forEach((b,bi)=>{ b.style.fillOpacity = bi===i ? '.62' : '.18'; });
         }
@@ -292,13 +298,15 @@
     }else{
       if(hintEl) hintEl.textContent='年度预算口径 · 收入 → 消费/储蓄 → 去向';
       if(snEl){
-        const hsShare=TGT.hs300_share_of_equity!=null?TGT.hs300_share_of_equity:0.7;
-        const divShare=TGT.dividend_share_of_equity!=null?TGT.dividend_share_of_equity:0.3;
-        const partsTxt=[];
-        if(baseEq*hsShare>0) partsTxt.push(`沪深300 ${fmt(baseEq*hsShare*12)}`);
-        if(baseEq*divShare>0) partsTxt.push(`中证红利 ${fmt(baseEq*divShare*12)}`);
-        if(baseBond>0) partsTxt.push(`债券 ${fmt(baseBond*12)}`);
-        const scaledNote=(baseEq+baseBond)*12>save && save>0?'（按可储蓄额等比缩减）':'';
+        const dcaItems=((DATA.dca&&DATA.dca.items)||[]).filter(i=>Number(i.amount)>0);
+        const partsTxt=dcaItems.length
+          ? dcaItems.map(i=>`${i.name} ${fmt(Number(i.amount)*12)}`)
+          : [
+              ...(baseEq>0?[`权益 ${fmt(baseEq*12)}`]:[]),
+              ...(baseBond>0?[`债券 ${fmt(baseBond*12)}`]:[]),
+            ];
+        const planAnnual=dcaItems.length?dcaItems.reduce((s,i)=>s+Number(i.amount)*12,0):(baseEq+baseBond)*12;
+        const scaledNote=planAnnual>save && save>0?'（按可储蓄额等比缩减）':'';
         snEl.textContent=`收入按当前口径 ¥${fmt(income)}，支出按年预算 ¥${fmt(spend)}；定投按当前月计划 × 12（${partsTxt.join(' + ')||'暂停'}）${scaledNote}；剩余为现金留存。`;
       }
     }
@@ -352,11 +360,11 @@
 const stripEl = document.getElementById('mileStrip');
 if(stripEl){
   stripEl.innerHTML = (DATA.milestones || []).map((m, i) => {
-    const p = FI_BASE / m.target * 100;
+    const p = m.target > 0 ? (FI_BASE / m.target * 100) : 0;
     const age = fiAge(m.target);
-    const short = m.name.split(' · ')[0];
-    return `<div class="ms" title="${m.name} · 目标 ¥${fmt(m.target)}">
-      <b><i style="background:var(--s${i+1})"></i>${short}</b>
+    const short = String(m.name || '').split(' · ')[0];
+    return `<div class="ms" title="${esc(m.name)} · 目标 ¥${fmt(m.target)}">
+      <b><i style="background:var(--s${i+1})"></i>${esc(short)}</b>
       <span>${p.toFixed(1)}%${age ? ` · ${age}岁` : ''}</span></div>`;
   }).join('');
 }
@@ -364,6 +372,8 @@ if(stripEl){
 /* ---- projection chart & What-If ---- */
 const prj = DATA.projection;
 let pts = [];
+const projTitleEl = document.getElementById('projCardTitle');
+if(projTitleEl) projTitleEl.textContent = (typeof PREFS !== 'undefined' && PREFS.goal_mode === 'fire') ? 'FI 增长曲线' : '资产增长曲线';
 
 function drawProjectionChart(annualSave, rate){
   let bal = FI_BASE || prj.balance;
@@ -374,7 +384,10 @@ function drawProjectionChart(annualSave, rate){
     bal = (bal + save) * (1 + rate);
     pts.push({age:a+1, value:bal});
   }
-  const mc = DATA.fi_mc;
+  const goalMode = (typeof PREFS !== 'undefined') ? PREFS.goal_mode : 'fire';
+  const chartTarget = goalMode === 'fire' ? (h.fi_target || 0) : (goalMode === 'custom' ? (PREFS.custom_goal_amount || 0) : 0);
+  const targetLabel = goalMode === 'fire' ? 'FI 主目标' : (PREFS.custom_goal_name || '目标');
+  const mc = goalMode === 'fire' ? DATA.fi_mc : null;
   document.getElementById('chartHint').textContent = `实际年化 ${(rate*100).toFixed(1)}% · 年存 ${(annualSave/1e4).toFixed(2)} 万`;
   const chartNoteEl = document.getElementById('chartNote');
   if (chartNoteEl) {
@@ -392,15 +405,18 @@ function drawProjectionChart(annualSave, rate){
 
   const W=560,H=240,L=48,R=16,T=12,B=30, PW=W-L-R, PH=H-T-B;
   const mcVals = (mc && mc.p75) ? mc.p75 : [];
-  const maxY=Math.max(h.fi_target, ...pts.map(p=>p.value), ...mcVals)*1.06;
-  const x=a=>L+(a-prj.start_age)/(prj.end_age-prj.start_age)*PW;
+  const maxY=Math.max(10000, chartTarget, ...pts.map(p=>p.value), ...mcVals)*1.06;
+  const ageSpan=Math.max(1, prj.end_age-prj.start_age);
+  const x=a=>L+(a-prj.start_age)/ageSpan*PW;
   const y=v=>T+(1-v/maxY)*PH;
 
-  const gridStep=500000;
-  const gridVals=[]; for(let v=0; v<=maxY; v+=gridStep) gridVals.push(v);
+  const rawStep=maxY/4, stepPow=Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const stepNorm=rawStep/stepPow;
+  const gridStep=(stepNorm<=1?1:stepNorm<=2?2:stepNorm<=5?5:10)*stepPow;
+  const gridVals=[]; for(let v=0; v<=maxY+1e-6; v+=gridStep) gridVals.push(v);
   const grid = gridVals.map(v=>`
     <line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="var(--grid)" stroke-width="1"/>
-    <text class="pv-svg" x="${L-8}" y="${y(v)+4}" text-anchor="end" font-size="10.5" fill="var(--ink2)">${v/1e4}万</text>`).join('');
+    <text class="pv-svg" x="${L-8}" y="${y(v)+4}" text-anchor="end" font-size="10.5" fill="var(--ink2)">${+(v/1e4).toFixed(1)}万</text>`).join('');
 
   const xTicks=[];
   for(let i=0;i<5;i++){
@@ -411,9 +427,9 @@ function drawProjectionChart(annualSave, rate){
 
   const line = pts.map((p,i)=>`${i?'L':'M'}${x(p.age).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
   const area = `${line} L${x(pts[pts.length-1].age).toFixed(1)},${y(0)} L${x(pts[0].age).toFixed(1)},${y(0)} Z`;
-  const hitPt = pts.find(p=>p.value>=h.fi_target);
+  const hitPt = chartTarget > 0 ? pts.find(p=>p.value>=chartTarget) : null;
   const lastPt = pts[pts.length-1];
-  const targetY=y(h.fi_target);
+  const targetY=chartTarget > 0 ? y(chartTarget) : 0;
 
   let mcBand='';
   if(mc && mc.ages && mc.p25 && mc.p75 && mc.ages.length === mc.p25.length){
@@ -437,15 +453,15 @@ function drawProjectionChart(annualSave, rate){
       </linearGradient>
     </defs>
     ${grid}${xTicksHtml}
-    <line x1="${L}" y1="${targetY}" x2="${W-R}" y2="${targetY}" stroke="var(--axis)" stroke-width="1"/>
-    <text x="${L+6}" y="${targetY-7}" font-size="10.5" fill="var(--ink2)">FI 主目标 ${(h.fi_target/1e4).toFixed(1)}万</text>
+    ${chartTarget > 0 ? `<line x1="${L}" y1="${targetY}" x2="${W-R}" y2="${targetY}" stroke="var(--axis)" stroke-width="1"/>
+    <text x="${L+6}" y="${targetY-7}" font-size="10.5" fill="var(--ink2)">${esc(targetLabel)} ${(chartTarget/1e4).toFixed(1)}万</text>` : ''}
     ${mcBand}
     <path d="${area}" fill="url(#ag)"/>
     <path d="${line}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
     ${hitPt
       ? `<circle cx="${x(hitPt.age)}" cy="${y(hitPt.value)}" r="5" fill="var(--s1)" stroke="var(--surface)" stroke-width="2"/>
          <text x="${Math.min(x(hitPt.age)+10, W-R-34)}" y="${y(hitPt.value)+4}" font-size="11" font-weight="600" fill="var(--ink)">${hitPt.age} 岁</text>`
-      : `<text x="${W-R-4}" y="${Math.max(T+12, y(lastPt.value)-8)}" text-anchor="end" font-size="10.5" fill="var(--ink2)">${prj.end_age} 岁未达标</text>`}
+      : (chartTarget > 0 ? `<text x="${W-R-4}" y="${Math.max(T+12, y(lastPt.value)-8)}" text-anchor="end" font-size="10.5" fill="var(--ink2)">${prj.end_age} 岁未达标</text>` : '')}
     <line class="xhair" x1="0" x2="0" y1="${T}" y2="${H-B}" stroke="var(--axis)" stroke-width="1" opacity="0"/>
     <circle class="xdot1" r="4" fill="var(--s1)" stroke="var(--surface)" stroke-width="2" opacity="0"/>
     <rect id="hit" x="${L}" y="${T}" width="${PW}" height="${PH}" fill="transparent"/>
@@ -481,9 +497,15 @@ function syncWhatIf(){
   drawProjectionChart(mSave*12, rPct/100);
 }
 function resetWhatIf(){
-  const mExact = Math.round(prj.annual_save / 12);
-  wiSave.value=Math.round(mExact/200)*200;
-  wiRate.value=(prj.rate*100).toFixed(1);
+  const mExact = Math.max(0, Math.round(prj.annual_save / 12));
+  const dynMax = Math.max(20000, Math.ceil(Math.max(1000, mExact) * 2.5 / 1000) * 1000);
+  wiSave.max = String(dynMax);
+  wiSave.value = Math.min(dynMax, Math.round(mExact/200)*200);
+  const rExact = +(prj.rate * 100).toFixed(1);
+  const rMin = (wiRate.min !== undefined && wiRate.min !== '') ? Number(wiRate.min) : 0;
+  const rMax = (wiRate.max !== undefined && wiRate.max !== '') ? Number(wiRate.max) : 12;
+  if(rExact > rMax) wiRate.max = String(Math.ceil(rExact + 2));
+  wiRate.value = Math.max(Number.isFinite(rMin) ? rMin : 0, rExact);
   document.getElementById('wiSaveVal').textContent='¥'+fmt(mExact)+'/月';
   document.getElementById('wiRateVal').textContent=(+wiRate.value).toFixed(1)+'%';
   drawProjectionChart(prj.annual_save, prj.rate);
@@ -615,7 +637,7 @@ resetWhatIf();
   const el=document.getElementById('postChart');
   if(!el) return;
   const PF = RULES.post_fi || {switch_age:60, end_age:85, early_rate:0.035, late_rate:0.12};
-  const FI=h.fi_target, R=prj.rate, START=fiAge(FI) || PF.start_age || 45, END=PF.end_age || 85, SWITCH=PF.switch_age || 60;
+  const FI=h.fi_target, R=prj.rate, START=fiAge(FI) || PF.start_age || 45, END=Math.max(START+1, PF.end_age || 85), SWITCH=PF.switch_age || 60;
   const SPEND = h.spend_fi || (DATA.cashflow && DATA.cashflow.spend) || 60000;
   const earlyPct=+(PF.early_rate*100).toFixed(1), latePct=+(PF.late_rate*100).toFixed(1);
   const ph=document.getElementById('postHint');
@@ -638,7 +660,7 @@ resetWhatIf();
   const keep=trace(SPEND, null);
   const burn=trace(SPEND, PF.late_rate);
 
-  const maxY=Math.max(...keep.map(p=>p.value),...burn.map(p=>p.value))*1.08;
+  const maxY=Math.max(10000, ...keep.map(p=>p.value), ...burn.map(p=>p.value))*1.08;
   const x=a=>L+(a-START)/Math.max(1,END-START)*PW;
   const y=v=>T+(1-v/maxY)*PH;
   const path=arr=>arr.map((p,i)=>`${i?'L':'M'}${x(p.age).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
@@ -704,7 +726,8 @@ resetWhatIf();
 
 /* ---- tables ---- */
 function buildTables(){
-  const rowsA = DATA.assets.map(a=>`<tr><td>${esc(a.name)}</td><td class="num">${fmt(a.value)}</td><td class="num">${pct(a.value,total).toFixed(1)}%</td></tr>`).join('');
+  const curTotal = (DATA.assets || []).reduce((s, a) => s + (Number(a.value) || 0), 0);
+  const rowsA = DATA.assets.map(a=>`<tr><td>${esc(a.name)}</td><td class="num">${fmt(a.value)}</td><td class="num">${pct(a.value,curTotal).toFixed(1)}%</td></tr>`).join('');
   const rowsE = expList.map(e=>`<tr><td>${esc(e.name)}</td><td class="num">${fmt(e.value)}</td><td class="num">${pct(e.value,expSum).toFixed(1)}%</td></tr>`).join('');
   const rowsP = pts.filter((p,i)=>i%2===0||i===pts.length-1).map(p=>`<tr><td>${p.age} 岁</td><td class="num">${fmt(p.value)}</td></tr>`).join('');
   document.getElementById('tables').innerHTML = `

@@ -7,9 +7,27 @@ import threading
 from urllib.parse import parse_qs
 
 
-def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes):
+def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, fetch_fund_info=None):
     if path == "/api/ping":
         handler._json({"ok": True})
+        return True
+
+    if path == "/api/fund_info":
+        q = parse_qs(parsed.query)
+        code = (q.get("code") or [""])[0].strip()
+        if not re.fullmatch(r"\d{6}", code):
+            handler._json({"ok": False, "err": "基金代码必须为 6 位数字"}, 400)
+            return True
+        if not callable(fetch_fund_info):
+            handler._json({"ok": False, "err": "基金查询服务不可用"}, 503)
+            return True
+        try:
+            info = fetch_fund_info(code, timeout=6)
+            handler._json({"ok": True, "info": info})
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:200]}, 404)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:200]}, 502)
         return True
 
     if path == "/api/update/check":
@@ -58,6 +76,7 @@ def handle_post(
     load_json_with_example,
     atomic_write_json,
     build_dashboard_data=None,
+    save_preferences=None,
 ):
     if path == "/api/refresh":
         q = parse_qs(parsed.query)
@@ -74,16 +93,16 @@ def handle_post(
             except Exception:
                 return None
 
-        before = _snap()
         with data_lock:
-            ok, err, skipped = run_refresh(auto=auto)
+            before = _snap()
+        ok, err, skipped = run_refresh(auto=auto)
         if ok:
-            after = _snap()
-            upd = after[0] if after else None
-            changed = bool(not skipped and before != after)
-            resp = {"ok": True, "updated": upd, "skipped": skipped, "changed": changed}
-            if callable(build_dashboard_data) and (not skipped or not auto):
-                with data_lock:
+            with data_lock:
+                after = _snap()
+                upd = after[0] if after else None
+                changed = bool(not skipped and before != after)
+                resp = {"ok": True, "updated": upd, "skipped": skipped, "changed": changed}
+                if callable(build_dashboard_data) and (not skipped or not auto):
                     resp["data"] = build_dashboard_data()
             handler._json(resp)
         else:
@@ -140,6 +159,19 @@ def handle_post(
             handler._json({"ok": False, "err": str(e)[:300]}, 500)
         return True
 
+    if path == "/api/preferences":
+        if not callable(save_preferences):
+            handler._json({"ok": False, "err": "preferences api unavailable"}, 503)
+            return True
+        try:
+            req = json.loads(body.decode("utf-8"))
+            handler._json(save_preferences(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
     if path == "/api/calibrate":
         try:
             req = json.loads(body.decode("utf-8"))
@@ -163,6 +195,8 @@ def handle_post(
                 items[idx]["status"] = "done" if done else "pending"
                 atomic_write_json(data_path, data)
             handler._json({"ok": True, "index": idx, "status": items[idx]["status"]})
+        except (ValueError, TypeError) as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
         except Exception as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 500)
         return True

@@ -22,8 +22,8 @@ function openKbdModal() {
 /* ---------- 工具 ---------- */
 const isBankPlat = p => p === '银行卡' || p === '建设银行';
 
-const money = n => '¥' + (Math.round(Number(n) * 100) / 100).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-const money0 = n => '¥' + Math.round(Number(n)).toLocaleString('zh-CN');
+const money = n => { const v = Math.round(Number(n) * 100) / 100; return (v < 0 ? '-' : '') + '¥' + Math.abs(v).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2}); };
+const money0 = n => { const v = Math.round(Number(n)); return (v < 0 ? '-' : '') + '¥' + Math.abs(v).toLocaleString('zh-CN'); };
 const compact = n => {
   const v = Math.abs(n);
   if (v >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
@@ -359,9 +359,9 @@ function renderReimbNotice(d) {
   if (!un.length) { box.hidden = true; return; }
   const total = un.reduce((s, t) => s + t.amount, 0);
   box.hidden = false;
-  box.innerHTML = `<span class="n-txt">有 <b>${un.length} 笔</b>公司「其他款项」（合计 ${money(total)}）待区分奖金（工资）或差旅报销。</span> <button id="showReimbs">去确认</button>`;
+  box.innerHTML = `<span class="n-txt">有 <b>${un.length} 笔</b>银行卡「其他款项」（合计 ${money(total)}）待确认入账类型（如奖金或报销）。</span> <button id="showReimbs">去确认</button>`;
   $('#showReimbs').addEventListener('click', () => {
-    openDrawer({title: '公司入账区分奖金/报销', platform: '银行卡', type: 'income', raw_cat: '其他款项', onlyUnreviewedReimb: true});
+    openDrawer({title: '银行卡入账类型确认', platform: '银行卡', type: 'income', raw_cat: '其他款项', onlyUnreviewedReimb: true});
   });
 }
 
@@ -420,7 +420,7 @@ function renderKpis(d) {
       ? `月均 ${money0(t.expense / d.range_months)} · 共 ${t.count} 笔消费`
       : `共 ${t.count} 笔消费`;
   }
-  $('#kBalance').textContent = (t.balance >= 0 ? '+' : '') + money0(t.balance);
+  $('#kBalance').textContent = (t.balance > 0 ? '+' : '') + money0(t.balance);
   $('#kBalance').className = 'value ' + (t.balance >= 0 ? 'pos' : 'neg');
   $('#kBalanceSub').textContent = reimb > 0 ? `含报销入账后真实净结余` : `收入 − 支出（净额）`;
   const n = d.neutral || {};

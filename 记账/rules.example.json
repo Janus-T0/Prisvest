@@ -237,8 +237,8 @@
   "bank_transfer_rent_amount": 0,
   "bank_transfer_rent_cat": "住房",
   "bank_transfer_other_cat": "餐饮",
-  "reimb_fixed_allowance_monthly": 300,
-  "reimb_fixed_allowance_label": "通讯补贴",
+  "reimb_fixed_allowance_monthly": 0,
+  "reimb_fixed_allowance_label": "固定补贴",
   "income_keywords": [
     "薪金报酬",
     "工资",

@@ -104,16 +104,15 @@ app\Prisvest\Prisvest.exe --selftest
 %LOCALAPPDATA%\FinanceModel\venv\Scripts\python.exe -I tests/test_finance_core.py
 ```
 
-覆盖在途确认、定投幂等、L4 滞回、决策日回退、市值/昨日收益重算和共享数学函数。
+覆盖在途确认、定投幂等、估值信号更新、市值/昨日收益重算和共享数学函数。
 
 ---
 
 ## 模型说明
 
-**1. 估值监控（仅参考）** — 沪深300 PE 历史分位（定投已改为固定金额，不按估值加权）
-- 数据：中证官方 `index_hist_csindex(H00300)`，**日度**，2011-06 起（与回测同口径）
+**1. 估值监控（仅参考）** — 沪深300 PE 历史分位（定投按固定金额执行，不主动择时止盈）
+- 数据：中证官方 `index_hist_csindex(H00300)`，**日度**，2011-06 起
 - 分位窗口默认近 10 年（2430 个交易日），可在 `config.json` 的 `pe_window_label` 改
-- **L4 估值止盈**（默认关闭，需在 `config.json` 将 `params.enable_l4` 设为 `true`）：PE 分位 >80%（经 `cape_guardrail` 确认）仅沪深300 降半，生效期沪深300 停买转债/货基；年度再平衡服从 L4 目标
 
 **2. 偏离监控与对账** — 权益占比偏离目标时的回补路径 + 支付宝投资流水月度金额对账告警（季度手动校准份额）
 - 阈值再平衡（±5pp 触发）在回测中无额外贡献，已停用，改用年度再平衡
@@ -141,8 +140,7 @@ app\Prisvest\Prisvest.exe --selftest
 `config.json` 只存规则/参数（目标配比、月度金额、阈值、post_fi、情景利率）。
 仓位在 `../data.json` 的 `assets`（含在途），大额变动后改那里并跑一次 `update_market.py`；
 `valuation.py` 每次运行都从 `data.json` 读取最新仓位，并使用 `market.updated` 做陈旧检查。
-`update_market.py` 还会回写 `signal.exit_on` / `signal.target_pct`（L4 滞回）、`signal.l4_as_of` / `signal.l4_pct`（定投前决策日基准）、`market.l4_decision`（决策日 PE/分位）和 `market.l4`（近 10 年 PE 80% 分位对应点位，假设盈利不变的估算值）。
-L4 决策日 = 每月 20 日或之前最后一个交易日（27 日定投前，留 7 天缓冲）；只在决策日推进时改状态，月中不因日频分位变化——与 `backtest_exit.py` 同口径。
+`update_market.py` 会同步回写指数行情、估值分位以及 `signal.target_pct`（目标权益占比）。
 
 ---
 

@@ -1160,6 +1160,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
         auto_dup = 0
         auto_unlocked = 0
         auto_files = []
+        auto_touched_months = set()
         parse_errors = []
         saved_pw_map = cfg.get("sender_passwords") or {}
         new_pending = []
@@ -1292,6 +1293,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
                                 auto_added += int(rep.get("added", 0))
                                 auto_matched += int(rep.get("matched", 0))
                                 auto_dup += int(rep.get("dup", 0))
+                                auto_touched_months.update(m for m in (rep.get("touched_months") or []) if m)
                                 auto_files.extend(files_rep)
 
                     new_seen[_seen_key(acc_id, h["message_id"])] = {
@@ -1361,6 +1363,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
                 "matched": auto_matched,
                 "dup": auto_dup,
                 "auto_unlocked": auto_unlocked,
+                "touched_months": sorted(auto_touched_months),
                 "files": auto_files,
             },
             "parse_errors": parse_errors,

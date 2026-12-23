@@ -1,15 +1,46 @@
 /* ---- calibrate modal ---- */
 const calModal=document.getElementById('calibrateModal'), calForm=document.getElementById('calForm'), calSaveBtn=document.getElementById('calSave');
-let calMode='balances';
+let calMode='trade';
 const getFunds = () => (DATA.assets || []).filter(a => a.fund_code);
+const _fundInfoCache = {};
+async function lookupFundInfo(code){
+  const c = String(code || '').trim();
+  if(!/^\d{6}$/.test(c)) return null;
+  if(_fundInfoCache[c]) return _fundInfoCache[c];
+  try{
+    const res = await fetch('/api/fund_info?code=' + encodeURIComponent(c));
+    if(!res.ok) return null;
+    const j = await res.json();
+    if(j && j.ok && j.info){ _fundInfoCache[c] = j.info; return j.info; }
+  }catch(e){}
+  return null;
+}
 function renderCalForm(preFund){
   const FUNDS = getFunds();
   if(calSaveBtn) calSaveBtn.textContent = calMode==='bonus' ? '去记申购' : '保存';
-  if(calMode==='balances'){
+  if(calMode==='emergency'){
+    const cashVal = CASH ? (CASH.value || 0) : 0;
+    const debtVal = h.debt || 0;
+    const moSpend = (DATA.cashflow && DATA.cashflow.spend) ? DATA.cashflow.spend / 12 : 0;
     calForm.innerHTML=`
-      <label>现金 / 余额宝（元）<input id="cfCash" type="number" step="0.01" value="${CASH?CASH.value:0}"></label>
-      <label>负债（固定借款，不含当期免息花呗，元）<input id="cfDebt" type="number" step="0.01" value="${h.debt||0}"></label>
-      <label>公积金（元）<input id="cfGjj" type="number" step="0.01" value="${h.gjj||0}"></label>`;
+      <label>应急金（元）<input id="cfEmCash" type="number" step="0.01" min="0" value="${cashVal}"></label>
+      <div id="cfEmPreview" style="font-size:12px;color:var(--ink2);margin-top:4px"></div>`;
+    const emCashEl = document.getElementById('cfEmCash');
+    const prevEl = document.getElementById('cfEmPreview');
+    const updPrev = () => {
+      if(!prevEl) return;
+      if(moSpend > 0){
+        const net = Math.max(0, (parseFloat(emCashEl.value) || 0) - debtVal);
+        prevEl.textContent = `按当前月均消费 ¥${fmt(moSpend)}，约覆盖 ${(net / moSpend).toFixed(1)} 个月`;
+      } else {
+        prevEl.textContent = '';
+      }
+    };
+    emCashEl.addEventListener('input', updPrev);
+    updPrev();
+  }else if(calMode==='debt'){
+    calForm.innerHTML=`
+      <label>负债（元）<input id="cfDebtOnly" type="number" step="0.01" min="0" value="${h.debt||0}"></label>`;
   }else if(calMode==='trade'){
     const opts=FUNDS.map(f=>`<option value="${f.fund_code}">${esc(f.name)} (${f.fund_code})</option>`).join('');
     const nowLocal=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');
@@ -24,45 +55,73 @@ function renderCalForm(preFund){
     const opts=FUNDS.map(f=>`<option value="${f.fund_code}" data-sh="${f.shares||0}" data-cost="${f.cost||0}" ${f===selFund?'selected':''}>${esc(f.name)} (${f.fund_code})</option>`).join('');
     calForm.innerHTML=`
       <label>基金<select id="cfFund">${opts}</select></label>
-      <label>支付宝实际份额<input id="cfShares" type="number" step="0.0001" value="${selFund?selFund.shares||0:0}"></label>
-      <label>持仓成本（留空不改）<input id="cfCost" type="number" step="0.01" placeholder="可选"></label>`;
+      <label>实际份额<input id="cfShares" type="number" step="0.0001" value="${selFund?selFund.shares||0:0}"></label>
+      <label>持仓成本<input id="cfCost" type="number" step="0.01" placeholder="可选"></label>`;
     document.getElementById('cfFund').addEventListener('change', e=>{
       const o=e.target.selectedOptions[0];
       document.getElementById('cfShares').value=o.dataset.sh||'0';
     });
   }else if(calMode==='add_fund'){
     calForm.innerHTML=`
-      <label>基金代码（6位）<input id="cfNewCode" type="text" maxlength="6" placeholder="例如 050025"></label>
-      <label>基金名称<input id="cfNewName" type="text" placeholder="例如 标普500"></label>
+      <label>基金代码（6位）<input id="cfNewCode" type="text" maxlength="6" placeholder="例如 050025，输完自动查名称"></label>
+      <label>基金名称（选填，自动识别可修改）<input id="cfNewName" type="text" placeholder="输入 6 位代码自动填充"></label>
       <label>资产类别<select id="cfNewKey">
+        <option value="equity">国内权益</option>
         <option value="overseas">海外权益（QDII）</option>
-        <option value="hs300">沪深300</option>
-        <option value="dividend">中证红利</option>
         <option value="bond">债券</option>
+        <option value="gold">黄金</option>
+        <option value="other">其他</option>
       </select></label>
       <label>跟踪指数（可选，用于盘中估值）<select id="cfNewIdx">
+        <option value="none">无（按净值日更新）</option>
+        <option value="sh000300">沪深300 (sh000300)</option>
+        <option value="sh000922">中证红利 (sh000922)</option>
+        <option value="sh000905">中证500 (sh000905)</option>
+        <option value="sh000016">上证50 (sh000016)</option>
         <option value="usINX">标普500 (usINX)</option>
         <option value="usIXIC">纳斯达克 (usIXIC)</option>
         <option value="hkHSI">恒生指数 (hkHSI)</option>
-        <option value="sh000300">沪深300 (sh000300)</option>
-        <option value="sh000922">中证红利 (sh000922)</option>
         <option value="H11001">中证全债 (H11001)</option>
-        <option value="none">无（按净值日更新）</option>
       </select></label>
       <label>已确认份额（新买填 0）<input id="cfNewShares" type="number" step="0.0001" value="0"></label>
       <label>持仓成本（元，含在途）<input id="cfNewCost" type="number" step="0.01" value="0"></label>
       <label>在途申购金额（元，可选）<input id="cfNewPending" type="number" step="0.01" value="0"></label>
       <label>月定投金额（元，0=不加入定投）<input id="cfNewDca" type="number" step="10" value="0"></label>
       <label>申购费率（%）<input id="cfNewFee" type="number" step="0.01" value="0.12"></label>`;
-    const defIdx = {overseas:'usINX', hs300:'sh000300', dividend:'sh000922', bond:'H11001'};
-    document.getElementById('cfNewKey').addEventListener('change', e=>{
-      document.getElementById('cfNewIdx').value = defIdx[e.target.value] || 'none';
+    const defIdx = {equity:'sh000300', overseas:'usINX', bond:'H11001'};
+    const keyEl = document.getElementById('cfNewKey');
+    const idxEl = document.getElementById('cfNewIdx');
+    const codeEl = document.getElementById('cfNewCode');
+    const nameEl = document.getElementById('cfNewName');
+    keyEl.addEventListener('change', e=>{
+      idxEl.value = defIdx[e.target.value] || 'none';
+    });
+    let _autoName = '';
+    let _reqSeq = 0;
+    codeEl.addEventListener('input', async () => {
+      const c = codeEl.value.trim();
+      if(!/^\d{6}$/.test(c)) return;
+      const seq = ++_reqSeq;
+      const oldPh = nameEl.placeholder;
+      if(!nameEl.value.trim()) nameEl.placeholder = '正在查询基金名称…';
+      const info = await lookupFundInfo(c);
+      if(seq !== _reqSeq) return;
+      nameEl.placeholder = oldPh;
+      if(!info) return;
+      if(!nameEl.value.trim() || nameEl.value.trim() === _autoName){
+        nameEl.value = info.name;
+        _autoName = info.name;
+      }
+      if(info.key && [...keyEl.options].some(o => o.value === info.key)){
+        keyEl.value = info.key;
+      }
+      idxEl.value = (info.index && [...idxEl.options].some(o => o.value === info.index)) ? info.index : 'none';
     });
   }else{
     const defRat = Math.round(((RULES.fi && RULES.fi.ratchet_ratio != null) ? RULES.fi.ratchet_ratio : 0.75) * 100);
     calForm.innerHTML=`
-      <label>到手奖金 / 13 薪 / 涨薪增量（元）<input id="cfBonus" type="number" step="10" value="5000"></label>
-      <label>棘轮投入比例 <b id="cfRatLbl">${defRat}%</b><input id="cfRat" type="range" min="50" max="90" step="5" value="${defRat}"></label>
+      <label>额外收入 / 奖金（元）<input id="cfBonus" type="number" step="10" value="5000"></label>
+      <label>追加投资比例 <b id="cfRatLbl">${defRat}%</b><input id="cfRat" type="range" min="0" max="100" step="5" value="${defRat}"></label>
       <div class="bonus-box" id="cfBonusRes"></div>`;
     const updBonus = () => {
       const gross = Math.max(0, parseFloat(document.getElementById('cfBonus').value) || 0);
@@ -70,30 +129,23 @@ function renderCalForm(preFund){
       document.getElementById('cfRatLbl').textContent = rPct + '%';
       const inv = Math.round(gross * rPct / 100);
       const keep = Math.max(0, Math.round(gross - inv));
-      const l4On = Boolean(DATA.signal && DATA.signal.exit_on);
       const eqFunds = FUNDS.filter(f => assetCat(f) === 'equity');
       const hsFund = FUNDS.find(f => f.key === 'hs300');
       const dvFund = FUNDS.find(f => f.key === 'dividend');
-      const bdFund = FUNDS.find(f => f.key === 'bond' || assetCat(f) === 'bond');
       const rows = [];
       let prefillAmt = inv;
-      let prefillCode = (l4On && bdFund) ? bdFund.fund_code : (FUNDS[0] && FUNDS[0].fund_code);
+      let prefillCode = FUNDS[0] && FUNDS[0].fund_code;
       if (hsFund && dvFund && TGT.hs300_share_of_equity != null) {
         const hsAmt = Math.round(inv * TGT.hs300_share_of_equity);
         const dvAmt = Math.max(0, inv - hsAmt);
-        const firstLbl = l4On
-          ? `转买 ${bdFund ? `${bdFund.name} (${bdFund.fund_code})` : '债券/货基'}（L4 止盈中）`
-          : `买入 ${hsFund.name} (${hsFund.fund_code})`;
-        rows.push([firstLbl, hsAmt]);
+        rows.push([`买入 ${hsFund.name} (${hsFund.fund_code})`, hsAmt]);
         rows.push([`买入 ${dvFund.name} (${dvFund.fund_code})`, dvAmt]);
         prefillAmt = hsAmt;
-        prefillCode = (l4On && bdFund) ? bdFund.fund_code : hsFund.fund_code;
-      } else if (l4On && bdFund) {
-        rows.push([`转买 ${bdFund.name} (${bdFund.fund_code})（L4 止盈中）`, inv]);
-        prefillCode = bdFund.fund_code;
+        prefillCode = hsFund.fund_code;
       } else if (eqFunds.length) {
         const dcaItems = (DATA.dca && DATA.dca.items) || [];
-        const dcaW = eqFunds.map(f => Number((dcaItems.find(d => d.key === f.key) || {}).amount) || 0);
+        const matchDca = f => (f.fund_code && dcaItems.find(d => d.fund_code === f.fund_code)) || (f.key && dcaItems.find(d => d.key === f.key)) || dcaItems.find(d => d.name === f.name);
+        const dcaW = eqFunds.map(f => Number((matchDca(f) || {}).amount) || 0);
         const dcaSum = dcaW.reduce((a, b) => a + b, 0);
         const valW = eqFunds.map(f => Math.max(0, Number(f.value) || 0));
         const valSum = valW.reduce((a, b) => a + b, 0);
@@ -119,12 +171,44 @@ function renderCalForm(preFund){
     updBonus();
   }
 }
-function openCalModal(preFund){ renderCalForm(preFund); calModal.hidden=false; }
+function openCalModal(preFund, mode){
+  const calTabsEl = document.getElementById('calTabs');
+  const calTitleEl = document.getElementById('calTitle');
+  const standaloneTitles = {add_fund: '新增基金', emergency: '修改应急金', debt: '修改负债'};
+  if(mode && standaloneTitles[mode]){
+    calMode = mode;
+    if(calTitleEl) calTitleEl.textContent = standaloneTitles[mode];
+    if(calTabsEl) calTabsEl.hidden = true;
+  } else {
+    if(mode) calMode = mode;
+    else if(standaloneTitles[calMode]) calMode = 'trade';
+    if(calTitleEl) calTitleEl.textContent = '校准 / 记一笔';
+    if(calTabsEl) calTabsEl.hidden = false;
+    document.querySelectorAll('#calTabs button').forEach(x=>x.classList.toggle('on', x.dataset.mode === calMode));
+  }
+  renderCalForm(preFund);
+  calModal.hidden=false;
+  if(calTabsEl && !calTabsEl.hidden && window._syncSegmented) requestAnimationFrame(() => window._syncSegmented());
+}
 document.getElementById('calBtn').addEventListener('click', ()=>openCalModal());
-document.getElementById('calCancel').addEventListener('click', ()=>{ calModal.hidden=true; });
+const addFundBtn = document.getElementById('addFundBtn');
+if(addFundBtn) addFundBtn.addEventListener('click', ()=>openCalModal(null, 'add_fund'));
+const heroMetricsEl = document.getElementById('heroMetrics');
+if(heroMetricsEl){
+  heroMetricsEl.addEventListener('click', e=>{
+    const hit = e.target.closest('[data-hm]');
+    if(hit) openCalModal(null, hit.dataset.hm);
+  });
+  heroMetricsEl.addEventListener('keydown', e=>{
+    const hit = e.target.closest('[data-hm]');
+    if((e.key === 'Enter' || e.key === ' ') && hit){
+      e.preventDefault();
+      openCalModal(null, hit.dataset.hm);
+    }
+  });
+}
 const calCloseX = document.getElementById('calCloseX');
 if (calCloseX) calCloseX.addEventListener('click', ()=>{ calModal.hidden=true; });
-calModal.addEventListener('click', e=>{ if(e.target===calModal) calModal.hidden=true; });
 document.getElementById('calTabs').addEventListener('click', e=>{
   const b=e.target.closest('button[data-mode]');
   if(!b) return;
@@ -132,9 +216,12 @@ document.getElementById('calTabs').addEventListener('click', e=>{
   document.querySelectorAll('#calTabs button').forEach(x=>x.classList.toggle('on', x===b));
   renderCalForm();
 });
-document.getElementById('calSave').addEventListener('click', async ()=>{
+let _calSaving = false;
+calSaveBtn.addEventListener('click', async ()=>{
+  if(_calSaving) return;
   if(calMode==='bonus'){
     const FUNDS = getFunds();
+    if(!FUNDS.length){ toast('请先添加基金持仓'); return; }
     const amt = window._bonusPrefill || 0;
     const fCode = window._bonusFundCode || (FUNDS[0] && FUNDS[0].fund_code);
     calMode = 'trade';
@@ -145,12 +232,14 @@ document.getElementById('calSave').addEventListener('click', async ()=>{
     return;
   }
   let payload={mode:calMode};
-  if(calMode==='balances'){
-    payload.cash=document.getElementById('cfCash').value;
-    payload.debt=document.getElementById('cfDebt').value;
-    payload.gjj=document.getElementById('cfGjj').value;
+  if(calMode==='emergency'){
+    payload.cash=document.getElementById('cfEmCash').value.trim()||'0';
+  }else if(calMode==='debt'){
+    payload.debt=document.getElementById('cfDebtOnly').value.trim()||'0';
   }else if(calMode==='trade'){
-    payload.fund_code=document.getElementById('cfFund').value;
+    const fSel = document.getElementById('cfFund');
+    if(!fSel || !fSel.value){ toast('请先添加基金持仓'); return; }
+    payload.fund_code=fSel.value;
     payload.action=document.getElementById('cfAction').value;
     payload.amount=document.getElementById('cfAmt').value;
     payload.order_time=document.getElementById('cfTime').value;
@@ -169,24 +258,43 @@ document.getElementById('calSave').addEventListener('click', async ()=>{
     payload.shares=document.getElementById('cfShares').value;
     payload.cost=document.getElementById('cfCost').value;
   }
+  _calSaving = true;
+  calSaveBtn.disabled = true;
   try{
     const res=await fetch('/api/calibrate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const out=await res.json();
     if(!out.ok) throw new Error(out.err||'保存失败');
     calModal.hidden=true;
-    toast(calMode==='add_fund'?'已新增基金':'已保存校准');
+    toast(calMode==='add_fund'?'已新增基金':calMode==='emergency'?'已更新应急金':calMode==='debt'?'已更新负债':'已保存校准');
     setTimeout(()=>location.reload(), 400);
   }catch(e){
     toast('保存失败：'+e.message, 3000);
+    _calSaving = false;
+    calSaveBtn.disabled = false;
   }
 });
 
-// 通用初始化配置向导（支持任意资产列表）
+/* ---- Unified Investment Settings modal (holdings + modules + alloc/radar + fire + memo) ---- */
 (() => {
-  const modal = document.getElementById('setupModal');
-  const openBtn = document.getElementById('setupBtn');
+  const modal = document.getElementById('prefsModal');
+  const openBtn = document.getElementById('prefsBtn');
   const rowsBox = document.getElementById('suAssetRows');
-  if (!modal || !openBtn || !rowsBox) return;
+  const optsBox = document.getElementById('radarOpts');
+  if (!modal || !openBtn) return;
+
+  let curGoalMode = 'none';
+  let initHoldingsSig = '';
+  let initRadarSig = '';
+  const tabBtns = [...document.querySelectorAll('#prefsTabs button[data-ptab]')];
+  const panes = [...modal.querySelectorAll('.pf-pane[data-ppane]')];
+  const modeBtns = [...modal.querySelectorAll('#pfGoalMode button[data-gmode]')];
+  const customRow = document.getElementById('pfCustomGoalRow');
+  const allocIds = ['pfAllocEq', 'pfAllocBond', 'pfAllocGold', 'pfAllocCash', 'pfAllocOther'];
+  const allocSumEl = document.getElementById('pfAllocSum');
+  const totalEl = document.getElementById('suTotal');
+  const suCashEl = document.getElementById('suCash');
+  const fmtYen = v => '¥' + Math.round(v).toLocaleString('zh-CN');
+
   const guessCat = a => {
     if (a.category) return a.category;
     const k = String(a.key || '').toLowerCase();
@@ -195,35 +303,42 @@ document.getElementById('calSave').addEventListener('click', async ()=>{
     if (k === 'cash') return 'cash';
     return 'other';
   };
-  const dcaByKey = k => (((DATA.dca || {}).items || []).find(i => i.key === k) || {}).amount ?? 0;
-  const totalEl = document.getElementById('suTotal');
-  const fmtYen = v => '¥' + Math.round(v).toLocaleString('zh-CN');
+  const findDcaAmt = a => {
+    const items = (DATA.dca && DATA.dca.items) || [];
+    const hit = (a.fund_code && items.find(i => i.fund_code === a.fund_code))
+      || (a.key && items.find(i => i.key === a.key))
+      || (a.name && items.find(i => i.name === a.name));
+    return hit ? (hit.amount ?? 0) : 0;
+  };
   const updateTotals = () => {
+    if (!rowsBox) return;
     const rows = [...rowsBox.children];
     const sumVal = rows.reduce((s, r) => s + (parseFloat(r.querySelector('.su-val').value) || 0), 0);
     const sumDca = rows.reduce((s, r) => s + (parseFloat(r.querySelector('.su-dca').value) || 0), 0);
-    if (totalEl) totalEl.innerHTML = `共 <b>${rows.length}</b> 项 · 持仓合计 <b>${fmtYen(sumVal)}</b> · 月定投 <b>${fmtYen(sumDca)}</b>`;
+    const cashV = suCashEl ? (parseFloat(suCashEl.value) || 0) : 0;
+    if (totalEl) totalEl.innerHTML = `共 <b>${rows.length}</b> 项持仓 · 投资 <b>${fmtYen(sumVal)}</b> · 应急金 <b>${fmtYen(cashV)}</b> · 月定投 <b>${fmtYen(sumDca)}</b>`;
     rows.forEach(r => {
       const del = r.querySelector('.su-del');
       if (del) del.disabled = rows.length <= 1;
     });
   };
   const addRow = (a = {}) => {
+    if (!rowsBox) return;
     const row = document.createElement('div');
     row.className = 'su-grid su-row';
     row.dataset.key = a.key || '';
-    const cat = guessCat(a);
+    const rawCat = guessCat(a);
+    const cat = rawCat === 'cash' ? 'other' : rawCat;
     row.innerHTML = `
       <button type="button" class="su-del" title="删除该项" aria-label="删除">×</button>
-      <input type="text" class="su-name" placeholder="如 纳指100 / 黄金ETF" value="${String(a.name || '').replace(/"/g, '&quot;')}">
+      <input type="text" class="su-code" maxlength="6" placeholder="6位代码" value="${String(a.fund_code || '').replace(/"/g, '&quot;')}">
+      <input type="text" class="su-name" placeholder="输代码自动匹配，可改" value="${String(a.name || '').replace(/"/g, '&quot;')}">
       <select class="su-cat">
         <option value="equity"${cat === 'equity' ? ' selected' : ''}>权益</option>
         <option value="bond"${cat === 'bond' ? ' selected' : ''}>债券</option>
-        <option value="cash"${cat === 'cash' ? ' selected' : ''}>现金</option>
         <option value="gold"${cat === 'gold' ? ' selected' : ''}>黄金</option>
         <option value="other"${cat === 'other' ? ' selected' : ''}>其他</option>
       </select>
-      <input type="text" class="su-code" placeholder="选填" value="${String(a.fund_code || '').replace(/"/g, '&quot;')}">
       <input type="number" class="su-val" min="0" step="0.01" value="${a.value ?? 0}">
       <input type="number" class="su-cost" min="0" step="0.01" placeholder="同当前" value="${a.cost != null ? a.cost : ''}">
       <input type="number" class="su-dca" min="0" step="50" value="${a.monthly_dca ?? 0}">
@@ -234,75 +349,32 @@ document.getElementById('calSave').addEventListener('click', async ()=>{
         updateTotals();
       }
     });
+    const suCode = row.querySelector('.su-code');
+    const suName = row.querySelector('.su-name');
+    const suCat = row.querySelector('.su-cat');
+    let _suSeq = 0;
+    suCode.addEventListener('input', async () => {
+      const c = suCode.value.trim();
+      if (!/^\d{6}$/.test(c)) return;
+      const seq = ++_suSeq;
+      const prevPh = suName.placeholder;
+      suName.placeholder = '查询中…';
+      const info = await lookupFundInfo(c);
+      if (seq !== _suSeq) return;
+      suName.placeholder = prevPh;
+      if (!info) return;
+      suName.value = info.name;
+      if (info.category && info.category !== 'cash' && [...suCat.options].some(o => o.value === info.category)) {
+        suCat.value = info.category;
+      }
+    });
     row.querySelector('.su-val').addEventListener('input', updateTotals);
     row.querySelector('.su-dca').addEventListener('input', updateTotals);
     rowsBox.appendChild(row);
     updateTotals();
   };
-  const openSetup = () => {
-    document.getElementById('suAge').value = (DATA.projection || {}).start_age ?? 25;
-    document.getElementById('suEqPct').value = (DATA.signal || {}).target_pct ?? 60;
-    document.getElementById('suInc').value = (DATA.cashflow || {}).income ?? 120000;
-    document.getElementById('suSpend').value = (DATA.cashflow || {}).spend ?? 60000;
-    document.getElementById('suMed').value = (DATA.hero || {}).medical_annual ?? 0;
-    rowsBox.innerHTML = '';
-    const existing = DATA.assets || [];
-    if (existing.length) {
-      existing.forEach(a => addRow({ ...a, monthly_dca: dcaByKey(a.key) }));
-    } else {
-      addRow({ name: '权益资产', category: 'equity', value: 0, monthly_dca: 0 });
-      addRow({ name: '债券资产', category: 'bond', value: 0, monthly_dca: 0 });
-      addRow({ name: '现金/应急金', category: 'cash', value: 0, monthly_dca: 0 });
-    }
-    updateQuiz();
-    updateTotals();
-    modal.hidden = false;
-  };
-  const calcProfile = () => {
-    const h = +document.getElementById('qzHorizon').value;
-    const d = +document.getElementById('qzDrawdown').value;
-    const inc = +document.getElementById('qzIncome').value;
-    const noDebt = +document.getElementById('qzDebt').value;
-    if (!noDebt) {
-      return { name: '现金优先型', eqPct: 20, cashHint: '先还高息债、留足 6–12 月应急金', weights: [20, 30, 50] };
-    }
-    const score = h + d + inc;
-    if (score <= 2) return { name: '保守型', eqPct: 30, cashHint: '建议保留 6–12 月应急金', weights: [30, 50, 20] };
-    if (score <= 4) return { name: '稳健型', eqPct: 50, cashHint: '建议保留 6 月应急金', weights: [50, 40, 10] };
-    if (score <= 6) return { name: '平衡型', eqPct: 60, cashHint: '经典股债平衡，波动适中', weights: [60, 30, 10] };
-    return { name: '进取型', eqPct: 80, cashHint: '需能承受约 -30% 回撤，可自行微调', weights: [80, 15, 5] };
-  };
-  const updateQuiz = () => {
-    const p = calcProfile();
-    const el = document.getElementById('qzResult');
-    if (el) el.textContent = `匹配：${p.name}（目标权益 ${p.eqPct}% · ${p.cashHint}，仅供参考）`;
-  };
-  ['qzHorizon', 'qzDrawdown', 'qzIncome', 'qzDebt'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.addEventListener('change', updateQuiz);
-  });
-  const qzApply = document.getElementById('qzApply');
-  if (qzApply) qzApply.addEventListener('click', () => {
-    const p = calcProfile();
-    document.getElementById('suEqPct').value = p.eqPct;
-    const total = [...rowsBox.children].reduce((s, r) => s + (+r.querySelector('.su-val').value || 0), 0);
-    rowsBox.innerHTML = '';
-    const base = total > 0 ? total : 0;
-    addRow({ key: 'equity_core', name: '权益资产', category: 'equity', value: +(base * p.weights[0] / 100).toFixed(0), monthly_dca: 0 });
-    addRow({ key: 'bond_core', name: '债券资产', category: 'bond', value: +(base * p.weights[1] / 100).toFixed(0), monthly_dca: 0 });
-    addRow({ key: 'cash_core', name: '现金/应急金', category: 'cash', value: +(base * p.weights[2] / 100).toFixed(0), monthly_dca: 0 });
-    updateTotals();
-    toast(`已应用「${p.name}」参考模板，请按真实持仓微调`);
-  });
-  document.getElementById('suAddAsset').addEventListener('click', () => addRow({ name: '', category: 'equity', value: 0, monthly_dca: 0 }));
-  openBtn.addEventListener('click', openSetup);
-  const setupClose = document.getElementById('setupClose');
-  if (setupClose) setupClose.addEventListener('click', () => { modal.hidden = true; });
-  document.getElementById('setupCancel').addEventListener('click', () => { modal.hidden = true; });
-  modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
-  registerModalEsc(modal, 45);
-  document.getElementById('setupSave').addEventListener('click', async () => {
-    const assets = [...rowsBox.children].map((row, i) => {
+  const readHoldings = () => {
+    const assets = rowsBox ? [...rowsBox.children].map((row, i) => {
       const costRaw = (row.querySelector('.su-cost') || {}).value;
       const item = {
         key: row.dataset.key || `asset_${i + 1}`,
@@ -314,81 +386,373 @@ document.getElementById('calSave').addEventListener('click', async ()=>{
       };
       if (costRaw !== undefined && String(costRaw).trim() !== '') item.cost = +costRaw;
       return item;
-    }).filter(a => a.name);
-    const payload = {
-      start_age: +document.getElementById('suAge').value,
-      equity_ratio: +document.getElementById('suEqPct').value,
-      annual_income: +document.getElementById('suInc').value,
-      annual_spend: +document.getElementById('suSpend').value,
-      medical_annual: +document.getElementById('suMed').value,
-      assets,
-    };
-    const btn = document.getElementById('setupSave');
-    btn.disabled = true;
-    try {
-      const res = await fetch('/api/setup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-      const out = await res.json();
-      if (!res.ok || !out.ok) throw new Error(out.err || '保存失败');
-      modal.hidden = true;
-      location.reload();
-    } catch (err) {
-      toast('初始化失败：' + (err.message || err), 3500);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-  if ((DATA.meta || {}).version === '演示数据') {
-    const bar = document.createElement('div');
-    bar.style.cssText = 'margin:0 0 12px;padding:8px 14px;border:1px solid var(--border);border-radius:6px;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--surface,transparent)';
-    bar.innerHTML = '<span>当前为虚构演示数据，点击右侧自定义你的资产、持仓与收支（不限标的）。</span><button type="button" class="primary" style="flex:none">开始初始化</button>';
-    bar.querySelector('button').addEventListener('click', openSetup);
-    const tabs = document.getElementById('viewTabs');
-    if (tabs && tabs.parentNode) tabs.parentNode.insertBefore(bar, tabs);
-  }
-})();
+    }).filter(a => a.name || /^\d{6}$/.test(a.fund_code)) : [];
+    const cashRaw = suCashEl ? suCashEl.value.trim() : '';
+    return { cash: cashRaw === '' ? 0 : +cashRaw, assets };
+  };
+  const readRadar = () => {
+    const radars = optsBox ? [...optsBox.querySelectorAll('input[type="checkbox"]:checked')].map(el => el.value) : [];
+    const minDaily = +document.getElementById('rdMinDaily').value || 0;
+    const maxPremRaw = +document.getElementById('rdMaxPrem').value;
+    const maxPrem = isNaN(maxPremRaw) ? 1.0 : maxPremRaw;
+    return { radars, minDaily, maxPrem };
+  };
 
-/* ---- QDII radar selector modal ---- */
-(() => {
-  const modal = document.getElementById('radarModal');
-  const openBtn = document.getElementById('radarCfgBtn');
-  const optsBox = document.getElementById('radarOpts');
-  if (!modal || !openBtn || !optsBox) return;
-  const openModal = () => {
-    const ov = ((DATA.rules || {}).overseas || {});
-    const selected = new Set(Array.isArray(ov.radars) ? ov.radars : (ov.enable_sp500_radar ? ['sp500'] : []));
-    const catalog = DATA.radar_catalog || [];
-    optsBox.innerHTML = catalog.map(it => `
-      <label class="radar-opt">
-        <input type="checkbox" value="${esc(it.id)}"${selected.has(it.id) ? ' checked' : ''}>
-        <span class="rd-meta"><b>${esc(it.name)}</b><small>${esc(it.desc || '')}</small></span>
-      </label>
-    `).join('');
+  if (suCashEl) suCashEl.addEventListener('input', updateTotals);
+  const suAddBtn = document.getElementById('suAddAsset');
+  if (suAddBtn) suAddBtn.addEventListener('click', () => addRow({ name: '', category: 'equity', value: 0, monthly_dca: 0 }));
+
+  const PANE_META = {
+    holdings: { title: '持仓与定投', sub: '本地保存持仓、应急金与月度定投计划；行情仅拉取公开净值' },
+    modules: { title: '目标与模块', sub: '选择财务目标模式，按需开启或隐藏首页功能卡片' },
+    alloc: { title: '配置与雷达', sub: '设置 5 类目标资产配比、定投预警与海外 QDII 限购/溢价雷达' },
+    fire: { title: '自由测算', sub: '估算每年结余、财务自由目标与预计达标年龄' },
+    memo: { title: '投资纪律', sub: '记录个人配置、定投与再平衡原则，展示在首页纪律卡片中' },
+  };
+  const paneTitleEl = document.getElementById('pfPaneTitle');
+  const paneSubEl = document.getElementById('pfPaneSub');
+  const pfBodyEl = modal.querySelector('.pf-body');
+
+  const switchTab = id => {
+    tabBtns.forEach(b => b.classList.toggle('on', b.dataset.ptab === id));
+    panes.forEach(p => { p.hidden = p.dataset.ppane !== id; });
+    const meta = PANE_META[id] || PANE_META.holdings;
+    if (paneTitleEl) paneTitleEl.textContent = meta.title;
+    if (paneSubEl) paneSubEl.textContent = meta.sub;
+    if (pfBodyEl) pfBodyEl.scrollTop = 0;
+    if (totalEl) totalEl.hidden = id !== 'holdings';
+  };
+  tabBtns.forEach(b => b.addEventListener('click', () => switchTab(b.dataset.ptab)));
+
+  const setGoalMode = m => {
+    curGoalMode = ['none', 'custom', 'fire'].includes(m) ? m : 'none';
+    modeBtns.forEach(b => b.classList.toggle('on', b.dataset.gmode === curGoalMode));
+    if (customRow) customRow.hidden = curGoalMode !== 'custom';
+    updateFirePreview();
+  };
+  modeBtns.forEach(b => b.addEventListener('click', () => setGoalMode(b.dataset.gmode)));
+
+  const updateFirePreview = () => {
+    const prevEl = document.getElementById('pfFirePreview');
+    const offBanner = document.getElementById('pfFireOffBanner');
+    const projChk = modal.querySelector('#pfModGrid input[type="checkbox"][data-mod="projection"]');
+    if (offBanner) {
+      offBanner.hidden = curGoalMode === 'fire' || !!(projChk && projChk.checked);
+    }
+    if (!prevEl) return;
+    const age = parseFloat((document.getElementById('pfStartAge') || {}).value) || 25;
+    const fiCfg = (DATA.rules && DATA.rules.fi) || {};
+    const ca = DATA.cashflow_actual || {};
+    const useActual = fiCfg.baseline_mode === 'actual_12m'
+      && (ca.months || 0) >= 6
+      && Number(ca.annualized_salary || 0) > 0
+      && Number(ca.annualized_expense || 0) > 0;
+    const inc = useActual ? Number(ca.annualized_salary) : (parseFloat((document.getElementById('pfAnnualInc') || {}).value) || 0);
+    const spend = useActual ? Number(ca.annualized_expense) : (parseFloat((document.getElementById('pfBaseSpend') || {}).value) || 0);
+    const med = parseFloat((document.getElementById('pfMedical') || {}).value) || 0;
+    const realRet = parseFloat((document.getElementById('pfRealRet') || {}).value);
+    const wrRaw = parseFloat((document.getElementById('pfPrimaryWr') || {}).value);
+    const r = (Number.isFinite(realRet) ? realRet : 3.5) / 100;
+    const wr = Math.max(0.5, Number.isFinite(wrRaw) ? wrRaw : 3.5) / 100;
+    const annualSpend = Math.max(1, spend + med);
+    const annualSave = Math.max(0, inc - spend);
+    const target = annualSpend / wr;
+    const mult = (1 / wr).toFixed(1);
+    const curBase = (DATA.hero && Number(DATA.hero.fi_base)) || (typeof FI_BASE === 'number' ? FI_BASE : 0);
+    let ageTxt = '暂难达标';
+    if (curBase >= target) {
+      ageTxt = '已达标';
+    } else if (annualSave > 0 || curBase > 0) {
+      let w = curBase;
+      for (let y = 1; y <= 65; y++) {
+        w = (w + annualSave) * (1 + r);
+        if (w >= target) {
+          ageTxt = `约 ${Math.round(age + y)} 岁`;
+          break;
+        }
+      }
+    }
+    const fmtWan = v => v >= 10000 ? `${(v / 10000).toFixed(v >= 100000 ? 0 : 1)} 万` : `¥${Math.round(v).toLocaleString('zh-CN')}`;
+    prevEl.innerHTML =
+      `<div class="pf-pv-item"><span>预计年结余</span><b>${fmtYen(annualSave)}</b><small>${useActual ? `近 ${ca.months} 月实记收支` : '收入 − 支出'}</small></div>` +
+      `<div class="pf-pv-item"><span>财务自由目标</span><b>${fmtWan(target)}</b><small>${mult} 倍年支出${med > 0 ? '（含医疗）' : ''}</small></div>` +
+      `<div class="pf-pv-item"><span>预计达标年龄</span><b class="is-hi">${ageTxt}</b><small>按当前投资仓 ${fmtWan(curBase)} 起算</small></div>`;
+  };
+  ['pfStartAge', 'pfAnnualInc', 'pfBaseSpend', 'pfMedical', 'pfRealRet', 'pfPrimaryWr'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', updateFirePreview);
+  });
+  modal.querySelectorAll('#pfModGrid input[type="checkbox"][data-mod]').forEach(ch => {
+    ch.addEventListener('change', updateFirePreview);
+  });
+  const enableFireBtn = document.getElementById('pfEnableFireBtn');
+  if (enableFireBtn) enableFireBtn.addEventListener('click', () => {
+    setGoalMode('fire');
+    ['projection', 'post_fi', 'scenarios'].forEach(k => {
+      const el = modal.querySelector(`#pfModGrid input[type="checkbox"][data-mod="${k}"]`);
+      if (el) el.checked = true;
+    });
+    updateFirePreview();
+    toast('已勾选 FIRE 推演模式，点右下角保存生效');
+  });
+
+  const updateAllocSum = () => {
+    const sum = allocIds.reduce((s, id) => s + (parseFloat(document.getElementById(id).value) || 0), 0);
+    const ok = sum >= 99.5 && sum <= 100.5;
+    if (allocSumEl) {
+      allocSumEl.textContent = `合计 ${sum.toFixed(0)}%${ok ? '' : '（须为 100%）'}`;
+      allocSumEl.classList.toggle('bad', !ok);
+    }
+    return ok;
+  };
+  allocIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', updateAllocSum);
+  });
+
+  const setMods = obj => {
+    modal.querySelectorAll('#pfModGrid input[type="checkbox"][data-mod]').forEach(ch => {
+      ch.checked = Boolean(obj[ch.dataset.mod]);
+    });
+  };
+  const presetMin = document.getElementById('pfPresetMin');
+  if (presetMin) presetMin.addEventListener('click', () => {
+    setGoalMode('none');
+    setMods({ action_plan: true, rebalance_hint: true, valuation_ref: false, badges: false, projection: false, post_fi: false, scenarios: false, stress_test: false, strategy_notes: false });
+  });
+  const presetFire = document.getElementById('pfPresetFire');
+  if (presetFire) presetFire.addEventListener('click', () => {
+    setGoalMode('fire');
+    setMods({ action_plan: true, rebalance_hint: true, valuation_ref: true, badges: true, projection: true, post_fi: true, scenarios: true, stress_test: true, strategy_notes: true });
+  });
+  const memoTpl = document.getElementById('pfMemoTpl');
+  if (memoTpl) memoTpl.addEventListener('click', () => {
+    document.getElementById('pfMemo').value =
+      '【配置目标】权益 60% / 债券 20% / 黄金 10% / 现金 10%\n' +
+      '【定投节奏】发薪后固定日执行，不预测短期涨跌\n' +
+      '【再平衡】单类别偏离目标超过 ±5pp 时优先用新增资金回补\n' +
+      '【退出规则】达到个人财务目标或资金用途临近时逐步降波动';
+  });
+  const memoClr = document.getElementById('pfMemoClear');
+  if (memoClr) memoClr.addEventListener('click', () => { document.getElementById('pfMemo').value = ''; });
+
+  const openInvestSettings = (tab = 'holdings', opts = {}) => {
+    const r = DATA.rules || {};
+    const pf = r.preferences || PREFS || {};
+    const tgt = r.targets || {};
+    const ov = r.overseas || {};
+    const eqD = Math.round((tgt.equity_ratio != null ? tgt.equity_ratio : 0.6) * 100);
+    const al = (tgt.allocation && typeof tgt.allocation === 'object')
+      ? tgt.allocation
+      : { equity: eqD, bond: Math.max(0, 100 - eqD), gold: 0, cash: 0, other: 0 };
+    const par = r.params || {};
+    const fi = r.fi || {};
+    const post = r.post_fi || {};
+
+    // Holdings pane
+    const cashAsset = (DATA.assets || []).find(a => guessCat(a) === 'cash');
+    if (suCashEl) suCashEl.value = cashAsset ? (cashAsset.value ?? 0) : 0;
+    const cfBanner = document.getElementById('suCfBanner');
+    if (cfBanner) {
+      const ca = DATA.cashflow_actual;
+      const cfNow = DATA.cashflow || {};
+      if (ca && ca.months >= 6) {
+        cfBanner.className = 'su-cf-banner';
+        cfBanner.innerHTML = `<span>年收入与消费已自动关联记账（近 ${ca.months} 个月年化：收入 ${fmtYen(cfNow.income || 0)} · 消费 ${fmtYen(cfNow.spend || 0)}）</span><a href="/books">查看记账</a>`;
+      } else if (ca && ca.months > 0) {
+        cfBanner.className = 'su-cf-banner warn';
+        cfBanner.innerHTML = `<span>当前仅有 ${ca.months} 个月记账数据，满 6 个月后将自动替代预算基线，建议继续导入或补录账单。</span><a href="/books">去记账页补充</a>`;
+      } else {
+        cfBanner.className = 'su-cf-banner warn';
+        cfBanner.innerHTML = '<span>尚未导入记账账单，满 6 个月后将自动按记账数据统计年收支（当前使用预算基线）。</span><a href="/books">去记账页补充</a>';
+      }
+    }
+    if (rowsBox) {
+      rowsBox.innerHTML = '';
+      const existing = (DATA.assets || []).filter(a => guessCat(a) !== 'cash');
+      if (existing.length) {
+        existing.forEach(a => addRow({ ...a, monthly_dca: findDcaAmt(a) }));
+      } else {
+        addRow({ name: '', category: 'equity', value: 0, monthly_dca: 0 });
+      }
+    }
+    updateTotals();
+
+    // Modules pane
+    setGoalMode(pf.goal_mode || 'none');
+    document.getElementById('pfGoalName').value = pf.custom_goal_name || '储蓄目标';
+    document.getElementById('pfGoalAmt').value = pf.custom_goal_amount != null ? pf.custom_goal_amount : 500000;
+    setMods(Object.assign({}, DEFAULT_PREFS.modules, pf.modules || {}));
+
+    // Alloc + Radar pane
+    document.getElementById('pfAllocEq').value = al.equity ?? 60;
+    document.getElementById('pfAllocBond').value = al.bond ?? 20;
+    document.getElementById('pfAllocGold').value = al.gold ?? 10;
+    document.getElementById('pfAllocCash').value = al.cash ?? 10;
+    document.getElementById('pfAllocOther').value = al.other ?? 0;
+    updateAllocSum();
+    document.getElementById('pfDcaDay').value = (DATA.dca && DATA.dca.day) || 1;
+    document.getElementById('pfRebalBand').value = par.rebalance_band_pp != null ? par.rebalance_band_pp : 5;
+    document.getElementById('pfRatchetPct').value = Math.round(((fi.ratchet_ratio != null ? fi.ratchet_ratio : 0.75) * 100));
+    document.getElementById('pfCoreAlert').value = par.core_spend_alert_monthly != null ? par.core_spend_alert_monthly : 5000;
+    if (optsBox) {
+      const selected = new Set(Array.isArray(ov.radars) ? ov.radars : (ov.enable_sp500_radar ? ['sp500'] : []));
+      const catalog = DATA.radar_catalog || [];
+      optsBox.innerHTML = catalog.map(it => `
+        <label class="radar-opt">
+          <input type="checkbox" value="${esc(it.id)}"${selected.has(it.id) ? ' checked' : ''}>
+          <span class="rd-meta"><b>${esc(it.name)}</b><small>${esc(it.desc || '')}</small></span>
+        </label>
+      `).join('');
+    }
     document.getElementById('rdMinDaily').value = ov.otc_min_daily_limit != null ? ov.otc_min_daily_limit : 300;
     document.getElementById('rdMaxPrem').value = ov.etf_max_premium_pct != null ? ov.etf_max_premium_pct : 1.0;
+
+    // FIRE pane
+    document.getElementById('pfStartAge').value = (DATA.projection && DATA.projection.start_age) || 25;
+    document.getElementById('pfAnnualInc').value = fi.annual_income != null ? fi.annual_income : ((DATA.cashflow && DATA.cashflow.income) || 120000);
+    document.getElementById('pfBaseSpend').value = fi.base_spend != null ? fi.base_spend : ((DATA.cashflow && DATA.cashflow.spend) || 60000);
+    document.getElementById('pfInflation').value = +(((fi.inflation != null ? fi.inflation : 0.025) * 100).toFixed(2));
+    document.getElementById('pfRealRet').value = +(((fi.real_return_rate != null ? fi.real_return_rate : 0.036) * 100).toFixed(2));
+    document.getElementById('pfMedical').value = fi.medical_annual != null ? fi.medical_annual : 0;
+    document.getElementById('pfPrimaryWr').value = +(((fi.primary_wr != null ? fi.primary_wr : 0.035) * 100).toFixed(2));
+    document.getElementById('pfDynWr').value = +(((fi.dynamic_wr != null ? fi.dynamic_wr : 0.04) * 100).toFixed(2));
+    document.getElementById('pfDynCut').value = Math.round(((fi.dynamic_bad_year_cut != null ? fi.dynamic_bad_year_cut : 0.1) * 100));
+    document.getElementById('pfSwitchAge').value = post.switch_age != null ? post.switch_age : 60;
+    document.getElementById('pfLateRate').value = +(((post.late_rate != null ? post.late_rate : 0.12) * 100).toFixed(2));
+    document.getElementById('pfEndAge').value = post.end_age != null ? post.end_age : 85;
+    document.getElementById('pfMemo').value = pf.strategy_memo || '';
+    updateFirePreview();
+
+    initHoldingsSig = JSON.stringify(readHoldings());
+    initRadarSig = JSON.stringify(readRadar());
+    switchTab(tab);
     modal.hidden = false;
+    if (opts.scrollToRadar) {
+      const rSec = document.getElementById('pfRadarSec');
+      if (rSec) requestAnimationFrame(() => rSec.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+    }
   };
-  openBtn.addEventListener('click', openModal);
-  document.getElementById('radarCancel').addEventListener('click', () => { modal.hidden = true; });
-  const radarCloseX = document.getElementById('radarCloseX');
-  if (radarCloseX) radarCloseX.addEventListener('click', () => { modal.hidden = true; });
-  modal.addEventListener('click', e => { if (e.target === modal) modal.hidden = true; });
+  window.openInvestSettings = openInvestSettings;
+
+  openBtn.addEventListener('click', () => openInvestSettings('holdings'));
+  const radarCfgBtn = document.getElementById('radarCfgBtn');
+  if (radarCfgBtn) radarCfgBtn.addEventListener('click', () => openInvestSettings('alloc', { scrollToRadar: true }));
+  const closeX = document.getElementById('prefsCloseX');
+  if (closeX) closeX.addEventListener('click', () => { modal.hidden = true; });
+  const cancelBtn = document.getElementById('prefsCancel');
+  if (cancelBtn) cancelBtn.addEventListener('click', () => { modal.hidden = true; });
   registerModalEsc(modal, 45);
-  document.getElementById('radarSave').addEventListener('click', async () => {
-    const radars = [...optsBox.querySelectorAll('input[type="checkbox"]:checked')].map(el => el.value);
-    const minDaily = +document.getElementById('rdMinDaily').value || 0;
-    const maxPrem = +document.getElementById('rdMaxPrem').value;
-    const btn = document.getElementById('radarSave');
+
+  document.getElementById('prefsSave').addEventListener('click', async () => {
+    if (!updateAllocSum()) {
+      switchTab('alloc');
+      toast('各类别目标占比之和必须为 100%');
+      return;
+    }
+    const holdings = readHoldings();
+    const radar = readRadar();
+    const holdingsChanged = (JSON.stringify(holdings) !== initHoldingsSig) || ((DATA.meta || {}).version === '演示数据');
+    const radarChanged = JSON.stringify(radar) !== initRadarSig;
+    if (holdingsChanged && !holdings.assets.length) {
+      switchTab('holdings');
+      toast('请至少保留一项有效持仓');
+      return;
+    }
+    const modules = {};
+    modal.querySelectorAll('#pfModGrid input[type="checkbox"][data-mod]').forEach(ch => {
+      modules[ch.dataset.mod] = ch.checked;
+    });
+    const eqPct = +document.getElementById('pfAllocEq').value || 0;
+    const startAge = +document.getElementById('pfStartAge').value || 25;
+    const switchAge = +document.getElementById('pfSwitchAge').value || 60;
+    const endAge = +document.getElementById('pfEndAge').value || 85;
+    if (endAge <= switchAge) {
+      switchTab('fire');
+      toast('终了年龄必须大于切换年龄');
+      return;
+    }
+    if (startAge >= endAge) {
+      switchTab('fire');
+      toast('终了年龄必须大于当前年龄');
+      return;
+    }
+    if (startAge > switchAge) {
+      switchTab('fire');
+      toast('切换年龄不能小于当前年龄');
+      return;
+    }
+    const prefPayload = {
+      goal_mode: curGoalMode,
+      custom_goal_name: document.getElementById('pfGoalName').value.trim() || '储蓄目标',
+      custom_goal_amount: +document.getElementById('pfGoalAmt').value || 0,
+      modules,
+      allocation: {
+        equity: eqPct,
+        bond: +document.getElementById('pfAllocBond').value || 0,
+        gold: +document.getElementById('pfAllocGold').value || 0,
+        cash: +document.getElementById('pfAllocCash').value || 0,
+        other: +document.getElementById('pfAllocOther').value || 0,
+      },
+      dca_day: +document.getElementById('pfDcaDay').value || 1,
+      rebalance_band_pp: +document.getElementById('pfRebalBand').value || 0,
+      ratchet_ratio_pct: +document.getElementById('pfRatchetPct').value || 0,
+      core_spend_alert_monthly: +document.getElementById('pfCoreAlert').value || 0,
+      start_age: startAge,
+      annual_income: +document.getElementById('pfAnnualInc').value || 0,
+      base_spend: Math.max(1, +document.getElementById('pfBaseSpend').value || 1),
+      inflation_pct: +document.getElementById('pfInflation').value || 0,
+      real_return_pct: +document.getElementById('pfRealRet').value || 0,
+      medical_annual: +document.getElementById('pfMedical').value || 0,
+      primary_wr_pct: +document.getElementById('pfPrimaryWr').value || 3.5,
+      dynamic_wr_pct: +document.getElementById('pfDynWr').value || 4.0,
+      dynamic_bad_year_cut_pct: +document.getElementById('pfDynCut').value || 0,
+      switch_age: switchAge,
+      late_rate_pct: +document.getElementById('pfLateRate').value || 12,
+      end_age: endAge,
+      strategy_memo: document.getElementById('pfMemo').value,
+    };
+    const btn = document.getElementById('prefsSave');
     const oldTxt = btn.textContent;
     btn.disabled = true;
-    btn.textContent = radars.length ? '检测中...' : '保存中...';
     try {
-      const res = await fetch('/api/radars', {
+      if (holdingsChanged) {
+        const sr = await fetch('/api/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            start_age: startAge,
+            equity_ratio: eqPct,
+            cash: holdings.cash,
+            assets: holdings.assets,
+          }),
+        });
+        const sout = await sr.json();
+        if (!sr.ok || !sout.ok) throw new Error(sout.err || '持仓保存失败');
+        initHoldingsSig = JSON.stringify(holdings);
+        if (DATA.meta) DATA.meta.version = '本地配置';
+      }
+      const res = await fetch('/api/preferences', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ radars, min_daily: minDaily, max_premium_pct: isNaN(maxPrem) ? 1.0 : maxPrem }),
+        body: JSON.stringify(prefPayload),
       });
       const out = await res.json();
-      if (!res.ok || !out.ok) throw new Error(out.err || '保存失败');
+      if (!res.ok || !out.ok) throw new Error(out.err || '设置保存失败');
+      if (radarChanged) {
+        btn.textContent = radar.radars.length ? '检测雷达中...' : '保存中...';
+        const rr = await fetch('/api/radars', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            radars: radar.radars,
+            min_daily: radar.minDaily,
+            max_premium_pct: radar.maxPrem,
+          }),
+        });
+        const rout = await rr.json();
+        if (!rr.ok || !rout.ok) throw new Error(rout.err || '雷达保存失败');
+      }
       modal.hidden = true;
       location.reload();
     } catch (err) {
@@ -398,6 +762,15 @@ document.getElementById('calSave').addEventListener('click', async ()=>{
       btn.textContent = oldTxt;
     }
   });
+
+  if ((DATA.meta || {}).version === '演示数据') {
+    const bar = document.createElement('div');
+    bar.style.cssText = 'margin:0 0 12px;padding:8px 14px;border:1px solid var(--border);border-radius:6px;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--surface,transparent)';
+    bar.innerHTML = '<span>当前为虚构演示数据，点击右侧自定义你的资产与持仓（不限标的）。</span><button type="button" class="primary" style="flex:none">开始配置</button>';
+    bar.querySelector('button').addEventListener('click', () => openInvestSettings('holdings'));
+    const tabs = document.getElementById('viewTabs');
+    if (tabs && tabs.parentNode) tabs.parentNode.insertBefore(bar, tabs);
+  }
 })();
 
 /* ---- In-app update check & backup modals (shared via common.js) ---- */

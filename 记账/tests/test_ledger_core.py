@@ -1539,5 +1539,53 @@ class LedgerCoreTest(unittest.TestCase):
                 ledger._TREND_CACHE = {"key": None, "value": None}
 
 
+    def test_spend_category_add_delete_and_dynamic_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = d, d / "data", d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                added = ledger.add_spend_category("宠物", "猫粮,动物医院")
+                self.assertTrue(added["ok"])
+                sp = added["spend_categories"]
+                self.assertIn("宠物", sp)
+                self.assertLess(sp.index("宠物"), sp.index("其他"))
+
+                with self.assertRaisesRegex(ValueError, "已存在"):
+                    ledger.add_spend_category("宠物")
+
+                # Auto-categorization and manual txn / budget accept new category
+                m = ledger.add_manual_txn("2026-12-10", "expense", "宠物", 120.0, "猫粮旗舰店")
+                self.assertTrue(m["ok"])
+                s = ledger.summary("2026-12")
+                self.assertIn("宠物", s["spend_categories_allowed"])
+                b_out = ledger.save_budgets({"宠物": 500})
+                self.assertEqual(b_out["budgets"]["宠物"], 500.0)
+                self.assertEqual(ledger.load_rules().get("monthly_budgets", {}).get("宠物"), 500.0)
+
+                # Cannot delete fallback "其他"
+                with self.assertRaisesRegex(ValueError, "不可删除"):
+                    ledger.delete_spend_category("其他")
+
+                # Delete clears budget & category but preserves historical txn
+                d_out = ledger.delete_spend_category("宠物")
+                self.assertTrue(d_out["ok"])
+                self.assertNotIn("宠物", d_out["spend_categories"])
+                self.assertNotIn("宠物", ledger.load_rules().get("monthly_budgets", {}))
+                self.assertNotIn("宠物", ledger.load_rules().get("budgets", {}))
+                self.assertEqual(len(ledger.load_month("2026-12")["transactions"]), 1)
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+
 if __name__ == "__main__":
     unittest.main()
