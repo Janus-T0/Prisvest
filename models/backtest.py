@@ -67,6 +67,8 @@ def run_strategy(hs, dv, use_valuation, use_threshold_rebal,
     # 每月最后一个交易日
     month_end = hs.groupby(hs.index.to_period("M")).tail(1).index
     month_end = [d for d in month_end if d >= pd.Timestamp(start)]
+    if not month_end:
+        return {"final": 0.0, "in": 0.0, "irr": None, "mdd": 0.0, "ks": [], "curve": pd.Series(dtype=float)}
 
     has_hs = has_dv = has_bond = 0.0
     bond_val = 0.0

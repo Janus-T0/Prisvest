@@ -119,14 +119,18 @@ function renderHoldingsMarket(){
     const hasEst = a.est_value!=null && a.shares>0 && a.nav>0 && a.nav_index>0 && mkt && /^(sh|sz|hk|us)/i.test(mkt.code||'');
     const estHtml = hasEst ? `<small class="est-sub on">估 ${fmt2(a.est_value)}</small>` : '<small class="est-sub"></small>';
     return `<div class="hold-row"${dc}${dv} data-fund="${esc(a.fund_code||'')}" title="点击快捷校准 ${esc(a.name)}">
-      <span class="hold-name">${esc(a.name)}<small>${esc(a.fund_code||'')}</small></span>${idx}
+      <span class="hold-name"><b class="hn-t" title="${esc(a.name)}">${esc(a.name)}</b><small>${esc(a.fund_code||'')}</small></span>${idx}
       <span class="hold-val" title="${a.nav_date?`净值基准 ${esc(a.nav_date)}`:''}"><span class="val-num">${fmt2(a.value)}</span>${estHtml}</span>
       <span class="hold-meta">${meta}</span>${bar}
-      <span class="hold-yest ${ycls}" title="${a.nav_date?`净值日 ${esc(a.nav_date)}`:''}"><span class="y-num">${num(a.yesterday_pnl)}</span><small class="y-date ${a.nav_date&&newestNav&&a.nav_date!==newestNav?'stale':''}">${a.nav_date?esc(String(a.nav_date).slice(5)):''}</small></span>
+      <span class="hold-yest ${ycls}" title="${a.nav_date?`净值日 ${esc(a.nav_date)}`:''}"><span class="y-num">${num(a.yesterday_pnl)}</span><small class="y-date ${a.nav_date&&newestNav&&a.nav_date!==newestNav?'stale':''}">${a.nav_date?esc(newestNav&&String(a.nav_date).slice(0,4)!==String(newestNav).slice(0,4)?String(a.nav_date).slice(2):String(a.nav_date).slice(5)):''}</small></span>
       <span class="hold-ret ${hpCls}">${num(hp)}${rTxt}</span></div>`;
   }).join('');
 
   const mktEl = document.getElementById('market');
+  if(!DATA.assets.some(a=>a.fund_code)){
+    mktEl.innerHTML = '<div class="hold-empty" style="padding:18px 8px;text-align:center;color:var(--ink3);font-size:13px">暂无基金持仓，点击右上角「投资设置」或「校准 / 记一笔 → 添加基金」开始记录。</div>';
+    return;
+  }
   mktEl.innerHTML = head + rows;
   mktEl.querySelectorAll('.hold-row[data-fund]').forEach(row => {
     row.addEventListener('click', () => {
@@ -263,6 +267,7 @@ function applyDashRefresh(freshData, opts={}){
     || prevHero.fi_target !== nextHero.fi_target
     || JSON.stringify(DATA.projection || null) !== JSON.stringify(freshData.projection || null);
   Object.assign(DATA, freshData);
+  if(typeof syncDashRefs === 'function') syncDashRefs();
   if(coreChanged && typeof location !== 'undefined' && typeof location.reload === 'function'){
     location.reload();
     return true;
@@ -321,7 +326,7 @@ function renderSignalsAndRadars(){
       tone = (rebalBand > 0 && worst5.diff > rebalBand) ? 'warn' : '';
       todo = `按既定计划固定金额定投。${worst5.lbl}超配 ${worst5.diff.toFixed(1)}pp，后续新增资金优先补${need5 && need5.diff < -0.5 ? need5.lbl : '低配类别'}。`;
     } else {
-      tone = '';
+      tone = (rebalBand > 0 && Math.abs(worst5.diff) > rebalBand) ? 'warn' : '';
       todo = `按既定计划固定金额定投。${worst5.lbl}低配 ${Math.abs(worst5.diff).toFixed(1)}pp，后续新增资金优先回补${worst5.lbl}。`;
     }
   } else if(Math.abs(dev)<=1){
@@ -330,7 +335,7 @@ function renderSignalsAndRadars(){
       : `权益已回到目标 ${s.target_pct}%（当前 ${equityPct}%），维持既定配置`;
     tone='ok';
   }
-  else if(rebalBand > 0 && dev < -rebalBand){ todo=`${dcaPhrase}。权益低配 ${Math.abs(dev).toFixed(1)}pp，靠新增资金自然回补`; }
+  else if(rebalBand > 0 && dev < -rebalBand){ todo=`${dcaPhrase}。权益低配 ${Math.abs(dev).toFixed(1)}pp，靠新增资金自然回补`; tone='warn'; }
   else if(rebalBand > 0 && dev > rebalBand){ todo=`权益超配 ${dev.toFixed(1)}pp，新增资金可优先补低配类别`; tone='warn'; }
   else if(dev<0){ todo=`${dcaPhrase}。距目标还差 ${Math.abs(dev).toFixed(1)}pp`; }
   else { todo=`${dcaPhrase}。已超目标 ${dev.toFixed(1)}pp，暂不加码`; tone='warn'; }
@@ -339,17 +344,19 @@ function renderSignalsAndRadars(){
   t.className='act-title '+tone;
   const actCard=t.closest('.act-card');
   if(actCard){ actCard.classList.toggle('is-warn', tone==='warn'); actCard.classList.toggle('is-ok', tone==='ok'); }
-  document.getElementById('sigHint').textContent='更新于 '+s.as_of;
+  document.getElementById('sigHint').textContent='更新于 '+(s.as_of || (DATA.meta && DATA.meta.as_of) || '—');
   const actTodos=document.getElementById('actTodos');
   if(actTodos){
     const quickTodos = [];
     const investAssets = (DATA.assets || []).filter(a => assetCat(a) !== 'cash');
-    const hasDemoAssets = investAssets.length === 0 || investAssets.some(a => String(a.name || '').includes('示例'));
-    if (hasDemoAssets) {
+    const isDemoAssets = investAssets.some(a => String(a.name || '').includes('示例'));
+    if (investAssets.length === 0 || isDemoAssets) {
       quickTodos.push({
         id: 'setup',
         tag: '待办',
-        msg: '当前仍为示例持仓，请配置你的真实持仓与定投计划',
+        msg: investAssets.length === 0
+          ? '尚未录入持仓，可随时配置你的真实持仓与定投计划'
+          : '当前仍为示例持仓，请配置你的真实持仓与定投计划',
         action: '初始化持仓 →',
         run: () => { if (window.openInvestSettings) window.openInvestSettings('holdings'); else { const b = document.getElementById('prefsBtn'); if (b) b.click(); } },
       });
@@ -416,35 +423,62 @@ function renderSignalsAndRadars(){
 
   const noticesEl = document.getElementById('sigNotices');
   if(noticesEl){
-    const pills = [];
-    if(DATA.reconcile_alert && DATA.reconcile_alert.alert && DATA.reconcile_alert.message){
-      pills.push({
-        tag: '对账',
-        msg: DATA.reconcile_alert.message,
-        cls: 'warn',
-        action: '去校准 →',
-        run: () => {
-          if (typeof openCalModal === 'function') {
-            calMode = 'reconcile';
-            document.querySelectorAll('#calTabs button').forEach(x => x.classList.toggle('on', x.dataset.mode === 'reconcile'));
-            openCalModal();
+    const renderNoticePills = () => {
+      const pills = [];
+      if(DATA.reconcile_alert && DATA.reconcile_alert.alert && DATA.reconcile_alert.message){
+        const recMonth = DATA.reconcile_alert.month || '';
+        pills.push({
+          tag: '对账',
+          msg: DATA.reconcile_alert.message,
+          cls: 'warn',
+          action: '去校准 →',
+          dismissMonth: recMonth,
+          run: () => {
+            if (typeof openCalModal === 'function') {
+              calMode = 'reconcile';
+              document.querySelectorAll('#calTabs button').forEach(x => x.classList.toggle('on', x.dataset.mode === 'reconcile'));
+              openCalModal();
+            }
+          },
+        });
+      }
+      if(DATA.cashflow_actual && DATA.cashflow_actual.core_spend_alert && DATA.cashflow_actual.core_spend_note){
+        pills.push({ tag: '消费', msg: DATA.cashflow_actual.core_spend_note, cls: 'warn' });
+      }
+      noticesEl.innerHTML = pills.map((p, idx) => p.run
+        ? `<div class="notice-pill ${p.cls}" style="align-items:center"><span class="ntag">${p.tag}</span><span class="nmsg">${esc(p.msg)}</span><span class="nacts">${p.dismissMonth ? `<button type="button" class="ndismiss-btn" data-di="${idx}" title="关闭本月对账提醒，下个新账单月若再有偏差仍会提示">忽略本月</button>` : ''}<button type="button" class="nact-btn" data-ni="${idx}">${esc(p.action)}</button></span></div>`
+        : `<div class="notice-pill ${p.cls}"><span class="ntag">${p.tag}</span><span class="nmsg">${esc(p.msg)}</span></div>`
+      ).join('');
+      noticesEl.querySelectorAll('.nact-btn[data-ni]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const p = pills[Number(btn.dataset.ni)];
+          if (p && typeof p.run === 'function') p.run();
+        });
+      });
+      noticesEl.querySelectorAll('.ndismiss-btn[data-di]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const p = pills[Number(btn.dataset.di)];
+          if (!p) return;
+          btn.disabled = true;
+          try {
+            const res = await fetch('/api/reconcile/dismiss', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ month: p.dismissMonth }),
+            });
+            const out = await res.json();
+            if (!res.ok || !out.ok) throw new Error((out && out.err) || '操作失败');
+            delete DATA.reconcile_alert;
+            renderNoticePills();
+            if (typeof toast === 'function') toast('已忽略本月对账提醒');
+          } catch (err) {
+            btn.disabled = false;
+            if (typeof toast === 'function') toast('操作失败：' + (err.message || err));
           }
-        },
+        });
       });
-    }
-    if(DATA.cashflow_actual && DATA.cashflow_actual.core_spend_alert && DATA.cashflow_actual.core_spend_note){
-      pills.push({ tag: '消费', msg: DATA.cashflow_actual.core_spend_note, cls: 'warn' });
-    }
-    noticesEl.innerHTML = pills.map((p, idx) => p.run
-      ? `<button type="button" class="notice-pill ${p.cls} clickable" data-ni="${idx}"><span class="ntag">${p.tag}</span><span>${esc(p.msg)}</span><span class="nact">${esc(p.action)}</span></button>`
-      : `<div class="notice-pill ${p.cls}"><span class="ntag">${p.tag}</span><span>${esc(p.msg)}</span></div>`
-    ).join('');
-    noticesEl.querySelectorAll('.notice-pill[data-ni]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const p = pills[Number(btn.dataset.ni)];
-        if (p && typeof p.run === 'function') p.run();
-      });
-    });
+    };
+    renderNoticePills();
   }
 
   const ovCfg = (RULES.overseas || {});

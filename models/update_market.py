@@ -26,8 +26,11 @@ from safeio import (  # noqa: E402
     asset_category,
     atomic_write_json,
     compute_equity_pct,
+    compute_lot_yesterday_pnl,
+    estimate_asset_value,
     enabled_qdii_radars,
     file_lock,
+    last_scheduled as _shared_last_scheduled,
     evaluate_qdii_radar,
     fetch_fund_lsjz,
     fetch_qdii_radar,
@@ -159,7 +162,7 @@ def build_market(prev_market=None):
     hs_pct = pct_of(hs["pe"].dropna().iloc[-PCT_WINDOW:], hs_pe)
     cur_dy = float(dy.iloc[-1])
     dv_pct_yield = pct_of(dy.iloc[-PCT_WINDOW:], cur_dy)
-    erp = 100.0 / hs_pe - y
+    erp = (100.0 / hs_pe - y) if hs_pe > 0 else 0.0
 
     # 实时点位（快）
     stale_sources = set(market_data.get_stale_sources())
@@ -284,7 +287,11 @@ def ensure_shares(data):
         except Exception as e:
             print(f"  [warn] {a['name']} 净值查询失败，暂不迁移份额: {e}", file=sys.stderr)
             continue
-        base_v = a.get("base_value") or a.get("value") or 0
+        pending_v = float(a.get("pending") or 0)
+        if a.get("base_value") is not None:
+            base_v = float(a.get("base_value") or 0)
+        else:
+            base_v = max(0.0, float(a.get("value") or 0) - pending_v)
         if base_v > 0 and a.get("base_date"):
             nav_at_base, _ = nav_since(code, a["base_date"])
             shares = round(base_v / nav_at_base, 4) if nav_at_base else 0.0
@@ -318,14 +325,7 @@ def refresh_nav_states(data, force=False):
 
 def estimate_value(a, quotes):
     """盘中参考市值：已确认份额按指数涨跌估算，在途按本金。不写回权威 value。"""
-    shares = a.get("shares") or 0
-    nav = a.get("nav")
-    nav_idx = a.get("nav_index")
-    idx = a.get("index")
-    pending = a.get("pending") or 0
-    if shares and nav and nav_idx and idx and quotes.get(idx) and nav_idx > 0:
-        return round(shares * nav * quotes[idx] / nav_idx + pending, 2)
-    return a.get("value")
+    return estimate_asset_value(a, quotes)
 
 
 def compute_values(data, states, quotes):
@@ -350,21 +350,7 @@ def compute_values(data, states, quotes):
             a["yesterday_pnl"] = None
             continue
         n1, n0, d1, d0 = st
-        total_shares = a.get("shares") or 0
-        lots = [l for l in (a.get("lots") or [])
-                if l.get("date") and l["date"] >= d0
-                and l.get("shares") and l.get("nav")]
-        if lots:
-            a["lots"] = lots
-        else:
-            a.pop("lots", None)
-        lot_shares = sum(l["shares"] for l in lots)
-        pnl = (total_shares - lot_shares) * (n1 - n0)
-        for l in lots:
-            if l["date"] == d0 and l.get("amount") is not None:
-                pnl += l["shares"] * n1 - float(l["amount"])
-            else:
-                pnl += l["shares"] * (n1 - l["nav"])
+        pnl = compute_lot_yesterday_pnl(a, n1, n0, d0)
         a["yesterday_pnl"] = round(pnl, 2)
         a["nav"] = n1
         a["nav_date"] = d1
@@ -389,12 +375,7 @@ def nav_since(code, day_iso):
 
 def last_scheduled(today, day):
     """最近一个已到期的“每月 day 号”（可能落在上个月），短月份自动夹紧到月末。"""
-    if today.day >= day:
-        last_d = calendar.monthrange(today.year, today.month)[1]
-        return today.replace(day=min(day, last_d))
-    prev = today.replace(day=1) - timedelta(days=1)
-    last_d = calendar.monthrange(prev.year, prev.month)[1]
-    return prev.replace(day=min(day, last_d))
+    return _shared_last_scheduled(today, day)
 
 
 def apply_dca(data, today=None):
@@ -605,8 +586,13 @@ def attach_reconcile_alert(data):
     except Exception as e:
         print(f"  [warn] 投资对账检查失败: {e}", file=sys.stderr)
         return
+    dismissed = str(data.get("reconcile_dismissed_month") or "")
     if rec and rec.get("alert"):
-        data["reconcile_alert"] = rec
+        rec_m = str(rec.get("month") or "")
+        if dismissed and rec_m and rec_m <= dismissed:
+            data.pop("reconcile_alert", None)
+        else:
+            data["reconcile_alert"] = rec
     else:
         data.pop("reconcile_alert", None)
 
@@ -839,88 +825,95 @@ def main():
         states = nav_fut.result()
         qdii_radars_res = rd_fut.result() if rd_fut is not None else []
 
-    # 在跨进程文件锁内合并写回：若网络拉取期间 data.json 被并发修改，重新加载最新持仓再合并，避免旧快照覆盖
-    with file_lock(DATA_JSON):
-        cur_bytes = DATA_JSON.read_bytes() if DATA_JSON.exists() else None
-        if cur_bytes != before_bytes:
-            data = load_json_with_example(DATA_JSON)
-            missing_funds = [a for a in (data.get("assets") or []) if a.get("fund_code") and a["fund_code"] not in states]
-            if missing_funds:
-                extra_states = refresh_nav_states({"assets": missing_funds}, force_nav)
-                states.update(extra_states)
+    # 在跨进程文件锁外完成全部外网拉取；若期间 data.json 被并发修改，缺净值的基金在锁外补抓后重试合并
+    market = build_market(data.get("market"))
+    for _attempt in range(2):
+        missing_funds = []
+        with file_lock(DATA_JSON):
+            cur_bytes = DATA_JSON.read_bytes() if DATA_JSON.exists() else None
+            if cur_bytes != before_bytes:
+                data = load_json_with_example(DATA_JSON)
+                before_bytes = cur_bytes
+                if _attempt == 0:
+                    missing_funds = [
+                        a for a in (data.get("assets") or [])
+                        if a.get("fund_code") and _asset_id(a) not in states
+                    ]
+            if not missing_funds:
+                data["market"] = market
+                data.setdefault("meta", {})["as_of"] = date.today().isoformat()
+                update_signal(data, market)
 
-        market = build_market(data.get("market"))
-        data["market"] = market
-        data.setdefault("meta", {})["as_of"] = date.today().isoformat()
-        update_signal(data, market)
+                # 旧结构迁移：base_value/base_index -> shares/nav/nav_index
+                migrated = ensure_shares(data)
+                for name, shares, nav, nav_date in migrated:
+                    print(f"  已迁移份额 {name}: {shares} 份（{nav_date} 净值 {nav}）")
 
-        # 旧结构迁移：base_value/base_index -> shares/nav/nav_index
-        migrated = ensure_shares(data)
-        for name, shares, nav, nav_date in migrated:
-            print(f"  已迁移份额 {name}: {shares} 份（{nav_date} 净值 {nav}）")
+                # 在途确认 / 定投记账（新份额带买入基准，昨日收益从买入日算起）
+                settled = settle_pending(data)
+                for name, shares, nav, nav_date in settled:
+                    print(f"  已确认 {name}: {shares} 份（{nav_date} 净值 {nav}）")
+                dca_done = apply_dca(data)
+                for name, amount, shares, nav_date, nav in dca_done:
+                    print(f"  定投已记账 {name}: ¥{amount:,} → {shares} 份（{nav_date} 净值）")
 
-        # 在途确认 / 定投记账（新份额带买入基准，昨日收益从买入日算起）
-        settled = settle_pending(data)
-        for name, shares, nav, nav_date in settled:
-            print(f"  已确认 {name}: {shares} 份（{nav_date} 净值 {nav}）")
-        dca_done = apply_dca(data)
-        for name, amount, shares, nav_date, nav in dca_done:
-            print(f"  定投已记账 {name}: ¥{amount:,} → {shares} 份（{nav_date} 净值）")
+                # 按最新净值重算市值/昨日收益；盘中指数估算单独放 est_value
+                a_rows = market["groups"][0]["rows"]
+                overseas_rows = next((g["rows"] for g in market["groups"] if g.get("title") == "海外"), [])
+                bond_rows = next((g["rows"] for g in market["groups"] if g.get("title") == "债券"), [])
+                quotes = {r["code"]: r["close"] for r in a_rows + overseas_rows + bond_rows if r.get("code") and r.get("close") is not None}
+                daily = compute_values(data, states, quotes)
+                data["hero"]["daily_pnl"] = daily["pnl"]
+                data["hero"]["daily_pnl_date"] = daily["date"]
+                data["hero"]["daily_pnl_pending"] = daily["pending"]
 
-        # 按最新净值重算市值/昨日收益；盘中指数估算单独放 est_value
-        a_rows = market["groups"][0]["rows"]
-        overseas_rows = next((g["rows"] for g in market["groups"] if g.get("title") == "海外"), [])
-        bond_rows = next((g["rows"] for g in market["groups"] if g.get("title") == "债券"), [])
-        quotes = {r["code"]: r["close"] for r in a_rows + overseas_rows + bond_rows if r.get("code") and r.get("close") is not None}
-        daily = compute_values(data, states, quotes)
-        data["hero"]["daily_pnl"] = daily["pnl"]
-        data["hero"]["daily_pnl_date"] = daily["date"]
-        data["hero"]["daily_pnl_pending"] = daily["pending"]
+                # 重算派生字段
+                attach_cashflow_actual(data)
+                total = sum(float(x.get("value") or 0) for x in data["assets"])
+                data["hero"].pop("gjj", None)
+                data["hero"]["net_worth"] = round(total - float(data["hero"].get("debt") or 0))
+                # FI 口径：可投资金不含现金/应急金与负债
+                invest = sum(float(x.get("value") or 0) for x in data["assets"] if asset_category(x) != "cash")
+                data["hero"]["fi_base"] = round(invest)
+                if "projection" in data:
+                    data["projection"]["balance"] = data["hero"]["fi_base"]
+                recompute_fi_derived(data, CFG)
+                data["hero"]["pending_total"] = round(sum(a.get("pending", 0) for a in data["assets"]), 2)
+                for a in data["assets"]:
+                    cost = a.get("cost")
+                    a["hold_pnl"] = round(a["value"] - cost, 2) if cost else None
+                eq_pct = compute_equity_pct(data["assets"], CFG)
+                if eq_pct is not None:
+                    data["signal"]["equity_pct"] = eq_pct
+                update_signal_note(data)
+                attach_reconcile_alert(data)
+                data.pop("sp500_window", None)
+                if radar_ids:
+                    if qdii_radars_res:
+                        data["qdii_radars"] = qdii_radars_res
+                else:
+                    data.pop("qdii_radars", None)
+                compute_portfolio_xirr(data)
+                for r in (data.get("qdii_radars") or []):
+                    print(" ", r.get("summary", ""))
 
-        # 重算派生字段
-        attach_cashflow_actual(data)
-        total = sum(float(x.get("value") or 0) for x in data["assets"])
-        data["hero"].pop("gjj", None)
-        data["hero"]["net_worth"] = round(total - float(data["hero"].get("debt") or 0))
-        # FI 口径：可投资金不含现金/应急金与负债
-        invest = sum(float(x.get("value") or 0) for x in data["assets"] if asset_category(x) != "cash")
-        data["hero"]["fi_base"] = round(invest)
-        if "projection" in data:
-            data["projection"]["balance"] = data["hero"]["fi_base"]
-        recompute_fi_derived(data, CFG)
-        data["hero"]["pending_total"] = round(sum(a.get("pending", 0) for a in data["assets"]), 2)
-        for a in data["assets"]:
-            cost = a.get("cost")
-            a["hold_pnl"] = round(a["value"] - cost, 2) if cost else None
-        eq_pct = compute_equity_pct(data["assets"], CFG)
-        if eq_pct is not None:
-            data["signal"]["equity_pct"] = eq_pct
-        update_signal_note(data)
-        attach_reconcile_alert(data)
-        data.pop("sp500_window", None)
-        if radar_ids:
-            if qdii_radars_res:
-                data["qdii_radars"] = qdii_radars_res
-        else:
-            data.pop("qdii_radars", None)
-        compute_portfolio_xirr(data)
-        for r in (data.get("qdii_radars") or []):
-            print(" ", r.get("summary", ""))
+                # 月度快照：同月覆盖，保留最近 120 个月，供看板以后画真实净值曲线
+                today = date.today()
+                hist = data.setdefault("history", [])
+                snap = {
+                    "month": today.strftime("%Y-%m"),
+                    "fi_base": data["hero"]["fi_base"],
+                    "net_worth": data["hero"]["net_worth"],
+                    "equity_pct": data["signal"].get("equity_pct"),
+                    "cost": data["hero"].get("total_cost"),
+                }
+                hist[:] = [h for h in hist if h.get("month") != snap["month"]] + [snap]
+                data["history"] = sorted(hist, key=lambda h: h["month"])[-120:]
 
-        # 月度快照：同月覆盖，保留最近 120 个月，供看板以后画真实净值曲线
-        today = date.today()
-        hist = data.setdefault("history", [])
-        snap = {
-            "month": today.strftime("%Y-%m"),
-            "fi_base": data["hero"]["fi_base"],
-            "net_worth": data["hero"]["net_worth"],
-            "equity_pct": data["signal"].get("equity_pct"),
-            "cost": data["hero"].get("total_cost"),
-        }
-        hist[:] = [h for h in hist if h.get("month") != snap["month"]] + [snap]
-        data["history"] = sorted(hist, key=lambda h: h["month"])[-120:]
-
-        atomic_write_json(DATA_JSON, data)
+                atomic_write_json(DATA_JSON, data)
+                break
+        extra_states = refresh_nav_states({"assets": missing_funds}, force_nav)
+        states.update(extra_states)
     print(f"已写入 {DATA_JSON}")
     for g in market["groups"]:
         print(f"  [{g['title']}]")

@@ -30,6 +30,7 @@ if "%STANDALONE%"=="1" (
       --manifest "%ROOT%\models\FinanceBoard.manifest" ^
       --add-data "%ROOT%\dashboard.template.html;." ^
       --add-data "%ROOT%\books.template.html;." ^
+      --add-data "%ROOT%\welcome.template.html;." ^
       --add-data "%ROOT%\static;static" ^
       --add-data "%ROOT%\icon.ico;." ^
       --add-data "%ROOT%\data.example.json;." ^
@@ -67,8 +68,11 @@ if "%STANDALONE%"=="1" (
   --manifest "%ROOT%\models\FinanceBoard.manifest" ^
   --add-data "%ROOT%\dashboard.template.html;." ^
   --add-data "%ROOT%\books.template.html;." ^
+  --add-data "%ROOT%\welcome.template.html;." ^
   --add-data "%ROOT%\static;static" ^
   --add-data "%ROOT%\icon.ico;." ^
+  --add-data "%ROOT%\data.example.json;." ^
+  --add-data "%ROOT%\models\config.example.json;models" ^
   --add-data "%RULES_FILE%;记账" ^
   --paths "%ROOT%\models" --paths "%ROOT%\记账" ^
   --collect-all webview --collect-all clr_loader --collect-all pythonnet ^

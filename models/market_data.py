@@ -5,7 +5,9 @@
 同一台电脑上的 6 个脚本共用，避免重复请求中证/天天基金接口。
 """
 import calendar
+import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -14,6 +16,9 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+
+if socket.getdefaulttimeout() is None:
+    socket.setdefaulttimeout(15)
 
 _BASE_DIR = Path(__file__).resolve().parent
 if str(_BASE_DIR) not in sys.path:
@@ -53,7 +58,55 @@ def _end():
 
 def _cache_path(key):
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in key)
-    return CACHE_DIR / f"{safe}.pkl"
+    return CACHE_DIR / f"{safe}.json"
+
+
+def _serialize_cache_value(data):
+    if isinstance(data, pd.DataFrame):
+        df = data.copy()
+        idx_is_dt = isinstance(df.index, pd.DatetimeIndex)
+        idx_vals = [x.isoformat() for x in df.index] if idx_is_dt else list(df.index)
+        rows = []
+        for row in df.itertuples(index=False, name=None):
+            rows.append([None if pd.isna(v) else (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for v in row])
+        return {
+            "__type__": "df",
+            "index_name": df.index.name,
+            "index_dt": idx_is_dt,
+            "index": idx_vals,
+            "columns": list(df.columns),
+            "rows": rows,
+        }
+    if isinstance(data, pd.Series):
+        idx_is_dt = isinstance(data.index, pd.DatetimeIndex)
+        idx_vals = [x.isoformat() for x in data.index] if idx_is_dt else list(data.index)
+        vals = [None if pd.isna(v) else (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for v in data.values]
+        return {
+            "__type__": "series",
+            "name": data.name,
+            "index_name": data.index.name,
+            "index_dt": idx_is_dt,
+            "index": idx_vals,
+            "values": vals,
+        }
+    return {"__type__": "raw", "value": data}
+
+
+def _deserialize_cache_value(wrap):
+    if not isinstance(wrap, dict):
+        return wrap
+    t = wrap.get("__type__")
+    if t == "df":
+        idx = pd.to_datetime(wrap["index"]) if wrap.get("index_dt") else pd.Index(wrap["index"])
+        idx.name = wrap.get("index_name")
+        return pd.DataFrame(wrap["rows"], index=idx, columns=wrap["columns"])
+    if t == "series":
+        idx = pd.to_datetime(wrap["index"]) if wrap.get("index_dt") else pd.Index(wrap["index"])
+        idx.name = wrap.get("index_name")
+        return pd.Series(wrap["values"], index=idx, name=wrap.get("name"))
+    if t == "raw":
+        return wrap.get("value")
+    return wrap
 
 
 def _load_cache(key):
@@ -61,8 +114,8 @@ def _load_cache(key):
     if not p.exists():
         return None, None
     try:
-        obj = pd.read_pickle(p)
-        return obj.get("data"), obj.get("fetched_at")
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return _deserialize_cache_value(obj.get("payload")), obj.get("fetched_at")
     except Exception:
         return None, None
 
@@ -70,25 +123,20 @@ def _load_cache(key):
 def _save_cache(key, data):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     p = _cache_path(key)
-    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(CACHE_DIR))
-    os.close(fd)
-    try:
-        pd.to_pickle({"fetched_at": datetime.now().isoformat(), "data": data}, tmp)
-        os.replace(tmp, p)
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-    # 顺手清理 30 天前的旧缓存（主要是 index_* 按日期生成的 key）
+    safeio.atomic_write_json(
+        p,
+        {"fetched_at": datetime.now().isoformat(), "payload": _serialize_cache_value(data)},
+        indent=None,
+    )
+    # 顺手清理 30 天前的旧缓存（JSON 与遗留 PKL）
     cutoff = datetime.now().timestamp() - 30 * 86400
-    for old in CACHE_DIR.glob("*.pkl"):
-        try:
-            if old.stat().st_mtime < cutoff:
-                old.unlink()
-        except OSError:
-            pass
+    for pat in ("*.json", "*.pkl"):
+        for old in CACHE_DIR.glob(pat):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
 
 
 def _fresh(fetched_at, ttl):
@@ -149,11 +197,11 @@ def _load_index_cache(symbol):
     if data is not None:
         return data, ts, False
     if CACHE_DIR.exists():
-        legacy = sorted(CACHE_DIR.glob(f"index_{symbol}_{_START}_*.pkl"))
+        legacy = sorted(CACHE_DIR.glob(f"index_{symbol}_{_START}_*.json"))
         if legacy:
             try:
-                obj = pd.read_pickle(legacy[-1])
-                return obj.get("data"), obj.get("fetched_at"), True
+                obj = json.loads(legacy[-1].read_text(encoding="utf-8"))
+                return _deserialize_cache_value(obj.get("payload")), obj.get("fetched_at"), True
             except Exception:
                 pass
     return None, None, False
@@ -162,11 +210,12 @@ def _load_index_cache(symbol):
 def _cleanup_legacy_index(symbol):
     if not CACHE_DIR.exists():
         return
-    for old in CACHE_DIR.glob(f"index_{symbol}_{_START}_*.pkl"):
-        try:
-            old.unlink()
-        except OSError:
-            pass
+    for ext in ("json", "pkl"):
+        for old in CACHE_DIR.glob(f"index_{symbol}_{_START}_*.{ext}"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
 
 
 def index_history(symbol, start=_START, end=None, force=False):
@@ -287,7 +336,8 @@ def div_yield_series(force=False):
     full = index_history("H00922")["close"]
     price = index_history("000922")["close"]
     idx = full.index.intersection(price.index)
-    ratio = (full.loc[idx] / price.loc[idx]).dropna()
+    price_pos = price.loc[idx].where(price.loc[idx] > 0)
+    ratio = (full.loc[idx] / price_pos).dropna()
     s = ((ratio / ratio.shift(250) - 1) * 100).dropna()
     _save_cache(key, s)
     return s
@@ -330,7 +380,7 @@ def _fund_nav_recent(code, force=False):
             return data
     try:
         rows = safeio.fetch_fund_lsjz(code, page_size=20, timeout=8)
-        if len(rows) >= 2:
+        if rows:
             _save_cache(key, rows)
             return rows
     except Exception:
@@ -339,12 +389,21 @@ def _fund_nav_recent(code, force=False):
 
 
 def fund_nav_pair(code, force=False):
-    """最近两个交易日的净值：(今日净值, 昨日净值, 今日日期, 昨日日期)。"""
+    """最近两个交易日的净值：(今日净值, 昨日净值, 今日日期, 昨日日期)。新基金仅 1 天净值时退化为同日。"""
     recent = _fund_nav_recent(code, force=force)
     if recent and len(recent) >= 2:
         (d0, n0), (d1, n1) = recent[-2], recent[-1]
         return float(n1), float(n0), d1, d0
+    if recent and len(recent) == 1:
+        d1, n1 = recent[-1]
+        return float(n1), float(n1), d1, d1
     df = fund_nav_series(code, force=force)
+    if df.empty:
+        raise ValueError(f"基金 {code} 无可用净值数据")
+    if len(df) == 1:
+        n1 = float(df.iloc[-1, 0])
+        d1 = df.index[-1].date().isoformat()
+        return n1, n1, d1, d1
     return (float(df.iloc[-1, 0]), float(df.iloc[-2, 0]),
             df.index[-1].date().isoformat(), df.index[-2].date().isoformat())
 

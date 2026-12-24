@@ -702,6 +702,7 @@ class FinanceCoreTest(unittest.TestCase):
                 app.STATE = old_state
 
     def test_index_history_incremental_migration_and_fallback(self):
+        import json
         import tempfile
         import time
         from unittest import mock
@@ -717,8 +718,8 @@ class FinanceCoreTest(unittest.TestCase):
                 )
                 last_d = idx[-1].date()
                 yest_ts = (datetime.date.today() - datetime.timedelta(days=1)).isoformat() + "T18:00:00"
-                legacy_p = md.CACHE_DIR / f"index_000300_20040101_{last_d.strftime('%Y%m%d')}.pkl"
-                pd.to_pickle({"fetched_at": yest_ts, "data": base_df}, legacy_p)
+                legacy_p = md.CACHE_DIR / f"index_000300_20040101_{last_d.strftime('%Y%m%d')}.json"
+                legacy_p.write_text(json.dumps({"fetched_at": yest_ts, "payload": md._serialize_cache_value(base_df)}), encoding="utf-8")
 
                 calls = []
                 d_prev = (last_d - datetime.timedelta(days=1)).isoformat()
@@ -748,7 +749,7 @@ class FinanceCoreTest(unittest.TestCase):
                     self.assertFalse(res.index.has_duplicates)
                     self.assertAlmostEqual(float(res.loc[pd.Timestamp(d_last), "close"]), 4119.5)
                     self.assertAlmostEqual(float(res.loc[pd.Timestamp(d_next), "close"]), 4125.0)
-                    self.assertTrue((md.CACHE_DIR / "index_000300.pkl").exists())
+                    self.assertTrue((md.CACHE_DIR / "index_000300.json").exists())
                     self.assertFalse(legacy_p.exists())
 
                     res2 = md.index_history("000300")
@@ -756,7 +757,10 @@ class FinanceCoreTest(unittest.TestCase):
                     self.assertEqual(len(res2), 121)
 
                     # Stale cache + network error -> fallback to cached 121 rows
-                    pd.to_pickle({"fetched_at": "2020-01-01T00:00:00", "data": res}, md.CACHE_DIR / "index_000300.pkl")
+                    (md.CACHE_DIR / "index_000300.json").write_text(
+                        json.dumps({"fetched_at": "2020-01-01T00:00:00", "payload": md._serialize_cache_value(res)}),
+                        encoding="utf-8",
+                    )
                     fake_ak.index_hist_csindex.side_effect = RuntimeError("net")
                     with mock.patch.object(time, "sleep"):
                         res3 = md.index_history("000300")
@@ -876,6 +880,35 @@ class FinanceCoreTest(unittest.TestCase):
         win._custom_maximized = True
         with mock.patch.object(app, "_get_window_hwnd", side_effect=AssertionError("must skip when maximized")):
             app.write_geometry(win)
+
+        # DPI 125%: min_size (1020x680) -> physical (1275x850)
+        start_rect = (200, 100, 1400, 900)
+        rx, ry, rw, rh = start_rect
+        min_size = (1275, 850)
+        for edge in ("w", "n", "nw", "ne", "sw", "e", "s", "se"):
+            dx = 300 if "w" in edge else (-300 if "e" in edge else 0)
+            dy = 200 if "n" in edge else (-200 if "s" in edge else 0)
+            r1 = app._calc_resize_rect(edge, (500, 500), (500 + dx, 500 + dy), start_rect, min_size)
+            r2 = app._calc_resize_rect(edge, (500, 500), (500 + dx * 2, 500 + dy * 2), start_rect, min_size)
+            self.assertGreaterEqual(r1[2], min_size[0])
+            self.assertGreaterEqual(r1[3], min_size[1])
+            self.assertEqual(r1, r2)
+            if "w" in edge:
+                self.assertEqual(r1[0] + r1[2], rx + rw)
+            if "n" in edge:
+                self.assertEqual(r1[1] + r1[3], ry + rh)
+
+        fake_form = mock.MagicMock()
+        fake_form.MinimumSize.Width = 1275
+        fake_form.MinimumSize.Height = 850
+        with mock.patch.object(api, "_win_form", return_value=(win, fake_form, 1234)), \
+             mock.patch.object(api, "_get_rect", return_value=start_rect), \
+             mock.patch.object(api, "_get_cursor", side_effect=[(500, 500), (800, 700), (950, 820)]), \
+             mock.patch.object(api, "_set_rect") as m_set:
+            self.assertTrue(api.win_resize_begin("nw"))
+            api.win_resize_move()
+            api.win_resize_move()
+            m_set.assert_called_once_with(1234, 325, 150, 1275, 850)
 
     def test_irr_hardening_unsorted_single_and_long_horizon(self):
         self.assertIsNone(md.irr([]))
@@ -1690,6 +1723,14 @@ class FinanceCoreTest(unittest.TestCase):
                     safeio.normalize_preferences({"preferences": {"custom_goal_amount": float("inf")}})["custom_goal_amount"],
                     500000.0,
                 )
+                # nav_order validation, fallback, persistence, and HTML injection
+                self.assertEqual(safeio.normalize_preferences({})["nav_order"], ["invest", "books"])
+                self.assertEqual(safeio.normalize_preferences({"preferences": {"nav_order": ["bad"]}})["nav_order"], ["invest", "books"])
+                with self.assertRaisesRegex(ValueError, "nav_order"):
+                    sd.save_preferences({"nav_order": ["invest", "invest"]})
+                sd.save_preferences({"nav_order": ["books", "invest"]})
+                self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8"))["preferences"]["nav_order"], ["books", "invest"])
+                self.assertIn('data-nav-order="books-first"', sd.render())
             finally:
                 sd.DATA, sd.CFG = old_d, old_c
 
@@ -1759,7 +1800,7 @@ class FinanceCoreTest(unittest.TestCase):
                     "assets": [{"key": "hs300", "name": "沪深300联接", "category": "equity", "fund_code": "000311", "value": 60000, "cost": 52000, "monthly_dca": 2000}],
                 })
                 cur = json.loads(data_p.read_text(encoding="utf-8"))
-                self.assertNotIn("start", cur["dca"])
+                self.assertEqual(cur["dca"]["start"], (datetime.date.today() + datetime.timedelta(days=1)).isoformat())
                 self.assertNotIn("daily_pnl", cur["hero"])
                 self.assertEqual(len(cur["history"]), 1)
 
@@ -1787,6 +1828,699 @@ class FinanceCoreTest(unittest.TestCase):
                 self.assertEqual(f0["nav"], 1.5)
             finally:
                 sd.DATA, sd.CFG, sd.fetch_fund_lsjz = old_d, old_c, old_fetch
+
+    def test_welcome_cold_start_redirect_and_existing_user_bypass(self):
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        import serve_dashboard as sd
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        with tempfile.TemporaryDirectory() as td:
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA = Path(td) / "data.json"
+            sd.CFG = Path(td) / "config.json"
+            srv = sd.create_server(0)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                # 1. Cold start (no data.json): page routes 302 -> /welcome
+                for p in ("/", "/invest", "/books"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(f"http://127.0.0.1:{port}{p}", timeout=3)
+                    self.assertEqual(ctx.exception.code, 302)
+                    self.assertEqual(ctx.exception.headers.get("Location"), "/welcome")
+
+                # /welcome returns isolated page without main sidebar
+                with opener.open(f"http://127.0.0.1:{port}/welcome", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode("utf-8")
+                    self.assertIn("wlStartBtn", html)
+                    self.assertNotIn('class="sidebar"', html)
+
+                # APIs still work during cold start
+                with opener.open(f"http://127.0.0.1:{port}/api/welcome/status", timeout=3) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(st["ok"])
+                    self.assertFalse(st["initialized"])
+
+                # 2. Existing user (legacy data.json without meta.initialized): bypass /welcome
+                sd.DATA.write_text(json.dumps({
+                    "meta": {"as_of": "2026-12-01", "version": "本地配置"},
+                    "hero": {"net_worth": 1000, "debt": 0, "fi_base": 1000, "pending_total": 0},
+                    "assets": [{"name": "现金", "key": "cash", "category": "cash", "value": 1000}],
+                    "signal": {"equity_pct": 0, "target_pct": 60},
+                    "cashflow": {"income": 120000, "spend": 60000, "save": 60000},
+                    "expenses": [], "milestones": [], "history": [], "checklist": [],
+                    "projection": {"start_age": 25, "balance": 1000, "annual_save": 60000, "rate": 0.036, "end_age": 55},
+                    "dca": {"day": 1, "items": []}, "market": {"groups": []},
+                }, ensure_ascii=False), encoding="utf-8")
+                with opener.open(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(f"http://127.0.0.1:{port}/welcome", timeout=3)
+                self.assertEqual(ctx.exception.code, 302)
+                self.assertEqual(ctx.exception.headers.get("Location"), "/")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_welcome_complete_skip_books_only_and_full(self):
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+        import safeio
+        import serve_dashboard as sd
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        with tempfile.TemporaryDirectory() as td:
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA = Path(td) / "data.json"
+            sd.CFG = Path(td) / "config.json"
+            srv = sd.create_server(0)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                # skip mode -> clean blank data, no demo holdings, zero monthly dca, enable_invest=True
+                r_skip = sd.welcome_complete({"mode": "skip"})
+                self.assertTrue(r_skip["ok"])
+                self.assertTrue(r_skip["enable_invest"])
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                c = json.loads(sd.CFG.read_text(encoding="utf-8"))
+                self.assertEqual(d["assets"], [])
+                self.assertTrue(d["meta"]["initialized"])
+                self.assertEqual(d["hero"]["net_worth"], 0)
+                self.assertEqual(c["monthly"]["base_equity"], 0)
+                self.assertEqual(c["monthly"]["bond"], 0)
+                self.assertTrue(c["preferences"]["enable_invest"])
+
+                # books_only mode -> enable_invest=False, /invest redirects to /books, re-enable via save_preferences
+                fake_ledger = mock.MagicMock()
+                fake_ledger.all_months.return_value = []
+                fake_ledger.investment_reconcile.return_value = None
+                with mock.patch.object(sd, "ledger", fake_ledger):
+                    r_bo = sd.welcome_complete({
+                        "mode": "books_only",
+                        "core_spend_alert_monthly": 4200,
+                        "self_wallet_keywords": "小荷包, 零钱通",
+                    })
+                self.assertEqual(r_bo["redirect"], "/books")
+                self.assertFalse(r_bo["enable_invest"])
+                fake_ledger.save_self_wallet_keywords.assert_called_once_with(["小荷包", "零钱通"], apply_existing=True)
+                c = json.loads(sd.CFG.read_text(encoding="utf-8"))
+                self.assertEqual(c["params"]["core_spend_alert_monthly"], 4200.0)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(f"http://127.0.0.1:{port}/invest", timeout=3)
+                self.assertEqual(ctx.exception.code, 302)
+                self.assertEqual(ctx.exception.headers.get("Location"), "/books")
+
+                sd.save_preferences({"enable_invest": True})
+                with opener.open(f"http://127.0.0.1:{port}/invest", timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # full mode -> invariants hold
+                r_full = sd.welcome_complete({
+                    "mode": "full",
+                    "nav_first": "invest",
+                    "cash": 10000,
+                    "debt": 2000,
+                    "goal_mode": "fire",
+                    "start_age": 28,
+                    "annual_income": 180000,
+                    "base_spend": 60000,
+                    "dca_day": 15,
+                    "allocation": {"equity": 60, "bond": 20, "gold": 10, "cash": 10, "other": 0},
+                    "assets": [
+                        {"fund_code": "000311", "name": "沪深300联接", "category": "equity", "value": 30000, "cost": 28000, "monthly_dca": 1500},
+                        {"fund_code": "000084", "name": "短债基金", "category": "bond", "value": 10000, "cost": 9800, "monthly_dca": 500},
+                    ],
+                })
+                self.assertEqual(r_full["redirect"], "/invest")
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                c = json.loads(sd.CFG.read_text(encoding="utf-8"))
+                self.assertEqual(d["hero"]["net_worth"], 48000)
+                self.assertEqual(d["hero"]["fi_base"], 40000)
+                self.assertEqual(d["dca"]["day"], 15)
+                self.assertEqual(c["monthly"]["base_equity"], 1500.0)
+                self.assertEqual(c["monthly"]["bond"], 500.0)
+                self.assertEqual(c["preferences"]["goal_mode"], "fire")
+                self.assertEqual(safeio.compute_equity_pct(d["assets"], c), d["signal"]["equity_pct"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_backup_restore_books_only_creates_blank_initialized_data(self):
+        import io
+        import json
+        import tempfile
+        import zipfile
+        import routes_books as rb
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA = root_d / "data.json"
+            sd.CFG = root_d / "config.json"
+            try:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("manifest.json", json.dumps({"app": "Prisvest", "schema": 1, "files": ["记账/rules.json"]}, ensure_ascii=False))
+                    zf.writestr("记账/rules.json", json.dumps({"spend_categories": ["餐饮", "其他"]}, ensure_ascii=False))
+                out = rb.restore_sanitized_backup_zip(buf.getvalue(), root_d)
+                self.assertTrue(out["ok"])
+                self.assertFalse(sd.DATA.exists())
+                sd._ensure_initialized_after_restore()
+                self.assertTrue(sd._is_initialized())
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertEqual(d["assets"], [])
+                self.assertTrue(d["meta"]["initialized"])
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_sandbox_empty_finance_root_resolves_resources_and_examples(self):
+        import tempfile
+        import safeio
+        import serve_dashboard as sd
+        import ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            empty_root = Path(td)
+            old_r, old_d, old_c = sd.ROOT, sd.DATA, sd.CFG
+            old_rp, old_cache = ledger.RULES_PATH, dict(ledger._RULES_CACHE)
+            sd.ROOT = empty_root
+            sd.DATA = empty_root / "data.json"
+            sd.CFG = empty_root / "models" / "config.json"
+            ledger.RULES_PATH = empty_root / "记账" / "rules.json"
+            ledger._RULES_CACHE["key"] = None
+            ledger._RULES_CACHE["value"] = None
+            try:
+                self.assertFalse(sd._is_initialized())
+                self.assertTrue(sd._resource("welcome.template.html").exists())
+                self.assertIsNotNone(sd._resolve_static_file("js/welcome.js"))
+                cfg_res = safeio.resolve_with_example(empty_root / "models" / "config.json")
+                self.assertTrue(cfg_res.exists())
+                self.assertEqual(cfg_res.name, "config.example.json")
+                rules = ledger._load_rules_cached()
+                self.assertIsInstance(rules, dict)
+                self.assertIn("spend_categories", rules)
+            finally:
+                sd.ROOT, sd.DATA, sd.CFG = old_r, old_d, old_c
+                ledger.RULES_PATH = old_rp
+                ledger._RULES_CACHE.clear()
+                ledger._RULES_CACHE.update(old_cache)
+
+    def test_fetch_fund_info_fee_rate_and_persistence(self):
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+        import safeio
+        import serve_dashboard as sd
+
+        def _fake_urlopen(rate, src_rate="1.20%", name="测试基金A"):
+            payload = json.dumps({"Datas": {"SHORTNAME": name, "FTYPE": "指数型", "RATE": rate, "SOURCERATE": src_rate}}).encode("utf-8")
+            cm = mock.MagicMock()
+            cm.read.return_value = payload
+            return cm
+
+        with mock.patch("urllib.request.urlopen", return_value=_fake_urlopen("0.12%")):
+            info = safeio.fetch_fund_info("000311")
+            self.assertEqual(info["fee_rate"], 0.0012)
+            self.assertEqual(info["fee_rate_pct"], 0.12)
+
+        with mock.patch("urllib.request.urlopen", return_value=_fake_urlopen("0.00%", "0.00%", "易方达沪深300C")):
+            info_c = safeio.fetch_fund_info("007339")
+            self.assertEqual(info_c["fee_rate"], 0.0)
+            self.assertEqual(info_c["fee_rate_pct"], 0.0)
+
+        with mock.patch("urllib.request.urlopen", return_value=_fake_urlopen("--", "--")):
+            info_none = safeio.fetch_fund_info("000001")
+            self.assertIsNone(info_none["fee_rate"])
+            self.assertIsNone(info_none["fee_rate_pct"])
+
+        with tempfile.TemporaryDirectory() as td:
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA = Path(td) / "data.json"
+            sd.CFG = Path(td) / "config.json"
+            try:
+                sd.welcome_complete({
+                    "mode": "full",
+                    "cash": 0,
+                    "assets": [
+                        {"fund_code": "000311", "name": "沪深300A", "category": "equity", "value": 10000, "monthly_dca": 1000, "fee_rate": 0.0012},
+                        {"fund_code": "007339", "name": "沪深300C", "category": "equity", "value": 5000, "monthly_dca": 500, "fee_rate": 0.0},
+                    ],
+                })
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertEqual(d["assets"][0]["fee_rate"], 0.0012)
+                self.assertEqual(d["assets"][1]["fee_rate"], 0.0)
+                self.assertEqual(d["dca"]["items"][0]["fee_rate"], 0.0012)
+                self.assertEqual(d["dca"]["items"][1]["fee_rate"], 0.0)
+
+                sd.setup_init({
+                    "start_age": 28,
+                    "equity_ratio": 60,
+                    "cash": 0,
+                    "assets": [
+                        {"key": "fund_000311", "fund_code": "000311", "name": "沪深300A", "category": "equity", "value": 10000, "monthly_dca": 1000, "fee_rate": 0.0006},
+                    ],
+                })
+                d2 = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertEqual(d2["assets"][0]["fee_rate"], 0.0006)
+                self.assertEqual(d2["dca"]["items"][0]["fee_rate"], 0.0006)
+
+                with self.assertRaises(ValueError):
+                    sd.welcome_complete({
+                        "mode": "full",
+                        "assets": [{"fund_code": "000311", "name": "坏费率", "category": "equity", "value": 1000, "fee_rate": 0.15}],
+                    })
+                with self.assertRaises(ValueError):
+                    sd.setup_init({
+                        "start_age": 28,
+                        "equity_ratio": 60,
+                        "assets": [{"fund_code": "000311", "name": "负费率", "category": "equity", "value": 1000, "fee_rate": -0.01}],
+                    })
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_reconcile_dismiss_and_auto_clear_on_calibrate_setup(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+        import update_market as um
+
+        fake_ledger = mock.MagicMock()
+        fake_ledger.all_months.return_value = ["2026-11"]
+        fake_ledger.investment_reconcile.return_value = {
+            "alert": True, "status": "checked", "month": "2026-11",
+            "actual_buy": 2000.0, "actual_sell": 800.0, "expected_buy": 0.0,
+            "diff": 2000.0, "message": "2026-11 测试对账提醒",
+        }
+        fake_ledger.dashboard_cashflow.return_value = None
+
+        with tempfile.TemporaryDirectory() as td:
+            old_d, old_c, old_l, old_ul = sd.DATA, sd.CFG, sd.ledger, um.ledger
+            sd.DATA = Path(td) / "data.json"
+            sd.CFG = Path(td) / "config.json"
+            sd.ledger = fake_ledger
+            um.ledger = fake_ledger
+            try:
+                # welcome_complete auto-dismisses current latest month
+                sd.welcome_complete({"mode": "full", "assets": [{"fund_code": "000311", "name": "沪深300A", "category": "equity", "value": 10000, "nav": 2.0, "shares": 5000.0}]})
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertEqual(d["reconcile_dismissed_month"], "2026-11")
+                self.assertNotIn("reconcile_alert", d)
+
+                # sync_cashflow_actual and update_market keep 2026-11 dismissed
+                sd.sync_cashflow_actual()
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertNotIn("reconcile_alert", d)
+                um.attach_reconcile_alert(d)
+                self.assertNotIn("reconcile_alert", d)
+
+                # New month 2026-12 triggers alert again until dismissed
+                fake_ledger.all_months.return_value = ["2026-11", "2026-12"]
+                fake_ledger.investment_reconcile.return_value = {
+                    "alert": True, "status": "checked", "month": "2026-12",
+                    "actual_buy": 1500.0, "actual_sell": 0.0, "expected_buy": 0.0,
+                    "diff": 1500.0, "message": "2026-12 新月对账提醒",
+                }
+                sd.sync_cashflow_actual()
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertEqual(d["reconcile_alert"]["month"], "2026-12")
+
+                out = sd.dismiss_reconcile({"month": "2026-12"})
+                self.assertEqual(out["dismissed_month"], "2026-12")
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertNotIn("reconcile_alert", d)
+
+                # calibrate(reconcile) also auto-dismisses latest month
+                fake_ledger.all_months.return_value = ["2026-11", "2026-12", "2027-01"]
+                fake_ledger.investment_reconcile.return_value = {
+                    "alert": True, "status": "checked", "month": "2027-01",
+                    "actual_buy": 500.0, "actual_sell": 0.0, "expected_buy": 0.0,
+                    "diff": 500.0, "message": "2027-01 新月对账提醒",
+                }
+                sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 5000.0, "cost": 10000.0})
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertEqual(d["reconcile_dismissed_month"], "2027-01")
+                self.assertNotIn("reconcile_alert", d)
+            finally:
+                sd.DATA, sd.CFG, sd.ledger, um.ledger = old_d, old_c, old_l, old_ul
+
+    def test_welcome_then_first_refresh_no_phantom_dca_or_pending_double(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+        import update_market as um
+
+        with tempfile.TemporaryDirectory() as td:
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA = Path(td) / "data.json"
+            sd.CFG = Path(td) / "config.json"
+            try:
+                sd.welcome_complete({
+                    "mode": "full",
+                    "dca_day": 1,
+                    "assets": [{
+                        "fund_code": "000311",
+                        "name": "沪深300A",
+                        "category": "equity",
+                        "value": 10000.0,
+                        "monthly_dca": 1000.0,
+                    }],
+                })
+                sd.calibrate({"mode": "trade", "action": "buy", "fund_code": "000311", "amount": 1000.0})
+                d = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(d["assets"][0]["pending"], 1000.0, places=2)
+                self.assertAlmostEqual(d["assets"][0]["value"], 11000.0, places=2)
+
+                with mock.patch.object(um, "nav_pair", return_value=(2.0, 2.0, "2026-12-23", "2026-12-22")), \
+                     mock.patch.object(um, "nav_index_for", return_value=None):
+                    um.ensure_shares(d)
+                self.assertAlmostEqual(d["assets"][0]["shares"], 5000.0, places=4)
+                self.assertEqual(um.apply_dca(d), [])
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_frozen_rules_and_update_target_and_tag_traversal(self):
+        import json
+        import sys
+        import tempfile
+        from unittest import mock
+        import routes_invest
+        import updater
+
+        ledger_dir = Path(__file__).resolve().parents[2] / "记账"
+        if str(ledger_dir) not in sys.path:
+            sys.path.insert(0, str(ledger_dir))
+        import ledger
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            meipass = td_p / "meipass"
+            (meipass / "记账").mkdir(parents=True)
+            sample_rules = (ledger_dir / "rules.example.json").read_text(encoding="utf-8")
+            (meipass / "记账" / "rules.example.json").write_text(sample_rules, encoding="utf-8")
+            ext_rules = td_p / "ext" / "rules.json"
+            old_rp = ledger.RULES_PATH
+            old_rc = dict(ledger._RULES_CACHE)
+            ledger.RULES_PATH = ext_rules
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            try:
+                with mock.patch.object(sys, "frozen", True, create=True), \
+                     mock.patch.object(sys, "_MEIPASS", str(meipass), create=True):
+                    rules = ledger.load_rules()
+                    self.assertTrue(isinstance(rules, dict) and (rules.get("categories") or rules.get("spend_categories")))
+                    self.assertTrue(ext_rules.exists())
+            finally:
+                ledger.RULES_PATH = old_rp
+                ledger._RULES_CACHE = old_rc
+
+            fake_exe = td_p / "bin" / "Prisvest.exe"
+            fake_exe.parent.mkdir(parents=True)
+            fake_exe.write_bytes(b"")
+            data_root = td_p / "data_root"
+            data_root.mkdir()
+            captured = {}
+
+            class _FakeHandler:
+                def _json(self, obj, status=200):
+                    captured["resp"] = (status, obj)
+
+            class _FakeTimer:
+                def __init__(self, *_a, **_kw):
+                    pass
+                def start(self):
+                    pass
+
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch.object(sys, "executable", str(fake_exe)), \
+                 mock.patch.object(routes_invest.threading, "Timer", _FakeTimer), \
+                 mock.patch.object(updater, "download_and_apply", return_value={"ok": True, "restarting": True}) as mock_apply:
+                handled = routes_invest.handle_post(
+                    _FakeHandler(), "/api/update/apply", mock.MagicMock(query=""), b"{}",
+                    updater=updater, root=data_root, data_path=data_root / "data.json",
+                    data_lock=mock.MagicMock(), run_refresh=lambda **kw: (True, None, False),
+                    on_wake=lambda: None, on_quit=lambda: None,
+                    load_json_with_example=lambda *_a, **_kw: {}, atomic_write_json=lambda *_a, **_kw: None,
+                    setup_init=lambda _r: {}, calibrate=lambda _r: {}, save_radars=lambda _r: {},
+                )
+                self.assertTrue(handled)
+                self.assertEqual(Path(mock_apply.call_args[0][0]).resolve(), fake_exe.parent.resolve())
+                self.assertNotEqual(Path(mock_apply.call_args[0][0]).resolve(), data_root.resolve())
+
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch.object(updater, "check_update", return_value={
+                     "ok": True, "has_update": True, "latest": "1.2.3/../../evil",
+                     "download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v1.2.3/Prisvest-win64.zip",
+                     "sha_url": "https://github.com/Janus-T0/Prisvest/releases/download/v1.2.3/Prisvest-win64.zip.sha256",
+                 }):
+                with self.assertRaises(ValueError):
+                    updater.download_and_apply(fake_exe.parent)
+                self.assertFalse(updater._APPLY_ACTIVE)
+
+    def test_safeio_recompute_fi_zero_wr_and_old_start_age(self):
+        import safeio
+
+        data = {
+            "hero": {"fi_base": 100000},
+            "projection": {"start_age": 70, "balance": 100000},
+            "cashflow": {"income": 120000},
+        }
+        cfg = {
+            "fi": {
+                "annual_income": 120000,
+                "base_spend": 60000,
+                "primary_wr": 0,
+                "dynamic_wr": 0,
+                "inflation": -1.0,
+                "real_return_rate": 0.036,
+            }
+        }
+        safeio.recompute_fi_derived(data, cfg)
+        self.assertGreater(data["projection"]["end_age"], data["projection"]["start_age"])
+        self.assertGreater(data["hero"]["fi_target"], 0)
+
+    def test_valuation_empty_assets_no_zerodiv(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import valuation
+
+        empty_data = {"meta": {"as_of": "2026-12-24"}, "assets": [], "signal": {}}
+        empty_cfg = {
+            "targets": {"equity_ratio": 0.6, "hs300_share_of_equity": 0.5, "dividend_share_of_equity": 0.5},
+            "monthly": {"base_equity": 0, "bond": 0},
+            "params": {
+                "pe_window_label": "近10年",
+                "pe_window_months": 120,
+                "rebalance_band_pp": 5,
+                "rebalance_strong_pp": 10,
+                "exit_high_pct": 85,
+                "exit_low_pct": 60,
+                "enable_l4": False,
+                "erp_percentile_bands": [(0, 0.8), (100, 0.4)],
+            },
+            "constraints": {"bond_locked": False, "bond_lock_note": ""},
+        }
+        with mock.patch.object(valuation, "DATA", empty_data), \
+             mock.patch.object(valuation, "CFG", empty_cfg), \
+             mock.patch.object(valuation, "try_fetch", return_value=(None, "offline")), \
+             redirect_stdout(io.StringIO()):
+            valuation.main()
+
+    def test_http_port_bypass_sec_fetch_site_and_csp(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        import serve_dashboard as sd
+
+        srv = sd.create_server(0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy") or "")
+            # Implicit port 80 Origin must NOT match non-80 Host port
+            req_port = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ping",
+                headers={"Origin": "http://127.0.0.1"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx1:
+                urllib.request.urlopen(req_port, timeout=3)
+            self.assertEqual(ctx1.exception.code, 403)
+            # Cross-site Sec-Fetch-Site must be blocked
+            req_sfs = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ping",
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(req_sfs, timeout=3)
+            self.assertEqual(ctx2.exception.code, 403)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_reconcile_trims_lots_and_balances_creates_cash_and_setup_keeps_eq_ratio(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import app as app_mod
+        import market_data as md
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA = Path(td) / "data.json"
+            sd.CFG = Path(td) / "config.json"
+            sd.CFG.write_text(json.dumps({"targets": {"equity_ratio": 0.75}}), encoding="utf-8")
+            sd.DATA.write_text(json.dumps({
+                "hero": {"debt": 0},
+                "assets": [{
+                    "name": "沪深300", "key": "hs300", "category": "equity", "fund_code": "000311",
+                    "shares": 1000.0, "nav": 2.0, "value": 2000.0, "cost": 2000.0,
+                    "lots": [{"shares": 1000.0, "nav": 2.0, "date": "2026-12-20", "amount": 2000.0}],
+                }],
+                "history": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            try:
+                # reconcile trims stale lots
+                sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 400.0, "cost": 800.0})
+                d1 = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                a0 = d1["assets"][0]
+                self.assertAlmostEqual(sum(l["shares"] for l in a0["lots"]), 400.0, places=4)
+                sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 0.0, "cost": 0.0})
+                self.assertNotIn("lots", json.loads(sd.DATA.read_text(encoding="utf-8"))["assets"][0])
+
+                # balances creates cash asset when missing
+                sd.calibrate({"mode": "balances", "cash": 5000.0, "debt": 0.0})
+                d2 = json.loads(sd.DATA.read_text(encoding="utf-8"))
+                self.assertTrue(any(a.get("category") == "cash" and a["value"] == 5000.0 for a in d2["assets"]))
+
+                # setup_init without equity_ratio preserves existing 0.75
+                sd.setup_init({"assets": [{"key": "hs300", "name": "沪深300", "category": "equity", "fund_code": "000311", "value": 1000.0}]})
+                self.assertAlmostEqual(json.loads(sd.CFG.read_text(encoding="utf-8"))["targets"]["equity_ratio"], 0.75, places=4)
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+        # 1-row NAV series must not raise IndexError
+        with mock.patch.object(md, "_fund_nav_recent", return_value=[("2026-12-23", 1.2345)]):
+            n1, n0, d1, d0 = md.fund_nav_pair("000311")
+            self.assertEqual((n1, n0, d1, d0), (1.2345, 1.2345, "2026-12-23", "2026-12-23"))
+
+        # FRESH_SANDBOX must not scan/kill production Prisvest.exe
+        with mock.patch.object(app_mod, "FRESH_SANDBOX", True), \
+             mock.patch.object(app_mod, "FROZEN", True), \
+             mock.patch.object(app_mod, "INSTANCE_FILE", Path(td) / "missing.json"), \
+             mock.patch.object(app_mod, "_query_win_processes") as mock_q:
+            app_mod._kill_zombie_exes()
+            mock_q.assert_not_called()
+
+    def test_updater_redirect_guard_and_actual_zip_size_cap(self):
+        import io
+        import tempfile
+        import zipfile
+        import urllib.request
+        from unittest import mock
+        import updater
+
+        rh = updater._AllowedRedirectHandler()
+        req = urllib.request.Request("https://github.com/Janus-T0/Prisvest/releases/latest")
+        with self.assertRaises(ValueError):
+            rh.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://evil.example.com/Prisvest-win64.zip")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            zp = td_p / "big.zip"
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("Prisvest/Prisvest.exe", b"A" * 2048)
+            sha = __import__("hashlib").sha256(zp.read_bytes()).hexdigest()
+            with mock.patch.object(updater, "MAX_UNCOMPRESSED_BYTES", 512):
+                with self.assertRaises(ValueError):
+                    updater.stage_update_zip(zp, sha, td_p / "stage")
+
+    def test_market_data_json_cache_roundtrip_df_and_series(self):
+        import tempfile
+        import pandas as pd
+        import market_data as md
+
+        with tempfile.TemporaryDirectory() as td:
+            old_c = md.CACHE_DIR
+            md.CACHE_DIR = Path(td)
+            try:
+                idx = pd.to_datetime(["2026-12-20", "2026-12-21"])
+                df = pd.DataFrame({"close": [4000.0, 4050.5], "pe": [12.1, None]}, index=idx)
+                df.index.name = "date"
+                md._save_cache("test_df", df)
+                got_df, _ = md._load_cache("test_df")
+                self.assertEqual(len(got_df), 2)
+                self.assertAlmostEqual(float(got_df.iloc[1]["close"]), 4050.5)
+                self.assertTrue(pd.isna(got_df.iloc[1]["pe"]))
+
+                s = pd.Series([1.5, 1.6], index=idx, name="bond10y")
+                md._save_cache("test_s", s)
+                got_s, _ = md._load_cache("test_s")
+                self.assertEqual(len(got_s), 2)
+                self.assertAlmostEqual(float(got_s.iloc[0]), 1.5)
+
+                md._save_cache("test_f", 2.345)
+                got_f, _ = md._load_cache("test_f")
+                self.assertAlmostEqual(got_f, 2.345)
+                self.assertEqual(list(Path(td).glob("*.pkl")), [])
+            finally:
+                md.CACHE_DIR = old_c
+
+    def test_backtest_combined_empty_and_inverted_age_guards(self):
+        import pandas as pd
+        import backtest_combined as bc
+
+        idx = pd.bdate_range("2020-01-01", periods=30)
+        df = pd.DataFrame({"close": [100.0] * 30, "pe": [12.0] * 30}, index=idx)
+        res = bc.run_combined(df, df, "2099-01-01")
+        self.assertEqual(res["final"], 0.0)
+        self.assertIsNone(res["irr"])
+
+        idx_long = pd.bdate_range("2009-01-01", periods=400)
+        df_long = pd.DataFrame({"close": [100.0 + i * 0.05 for i in range(400)], "pe": [12.0] * 400}, index=idx_long)
+        mc = bc.compute_fi_bootstrap(df_long, df_long, 100000, 12000, 200000, start_age=60, end_age=55, n_sim=10)
+        self.assertIn("survival_35", mc)
+
+    def test_app_get_min_size_uses_live_window_dpi(self):
+        from unittest import mock
+        import app as app_mod
+
+        fake_form = mock.MagicMock()
+        fake_form.MinimumSize.Width = 1020
+        fake_form.MinimumSize.Height = 680
+
+        fake_u32 = mock.MagicMock()
+        fake_u32.GetDpiForWindow.return_value = 120  # 125% DPI on 2K monitor
+        fake_windll = mock.MagicMock(user32=fake_u32)
+
+        with mock.patch.object(app_mod.os, "name", "nt"), \
+             mock.patch.object(app_mod.ctypes, "windll", fake_windll, create=True):
+            self.assertEqual(app_mod.Api._get_min_size(fake_form, 12345), (1275, 850))
 
 
 if __name__ == "__main__":

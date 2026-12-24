@@ -187,7 +187,7 @@ def check_invariants():
     app_src = (MODELS / "app.py").read_text(encoding="utf-8")
     has_node = shutil.which("node") is not None
 
-    for tpl_name in ("dashboard.template.html", "books.template.html"):
+    for tpl_name in ("dashboard.template.html", "books.template.html", "welcome.template.html"):
         html = (ROOT / tpl_name).read_text(encoding="utf-8")
         html_ids = set(re.findall(r'\bid=["\']([^"\']+)["\']', html))
         ext_js_paths = [
@@ -204,11 +204,19 @@ def check_invariants():
             if not p.exists():
                 issues.append(f"[STATIC_MISSING] {tpl_name}: {p.relative_to(ROOT)}")
         js = "\n".join(inline_js_list + ext_js_list)
-        js_ids = set(re.findall(r"getElementById\(['\"]([^'\"]+)['\"]\)", js)) | set(
-            re.findall(r"\$\(['\"]#([A-Za-z0-9_-]+)['\"]\)", js)
+        # welcome.template.html intentionally omits main-app sidebar DOM; check only welcome-local scripts for DOM IDs
+        dom_js = "\n".join(
+            inline_js_list + [
+                p.read_text(encoding="utf-8")
+                for p in ext_js_paths
+                if p.exists() and (tpl_name != "welcome.template.html" or p.name != "common.js")
+            ]
         )
-        dyn_ids = set(re.findall(r'\bid=["\']([^"\'${}]+)["\']', js)) | set(
-            re.findall(r"\.id\s*=\s*['\"]([^'\"]+)['\"]", js)
+        js_ids = set(re.findall(r"getElementById\(['\"]([^'\"]+)['\"]\)", dom_js)) | set(
+            re.findall(r"\$\(['\"]#([A-Za-z0-9_-]+)['\"]\)", dom_js)
+        )
+        dyn_ids = set(re.findall(r'\bid=["\']([^"\'${}]+)["\']', dom_js)) | set(
+            re.findall(r"\.id\s*=\s*['\"]([^'\"]+)['\"]", dom_js)
         )
         for ref_id in sorted(js_ids):
             if ref_id not in (html_ids | dyn_ids):
@@ -241,6 +249,15 @@ def check_invariants():
 
     if has_node:
         issues.extend(_check_rendered_ui(data))
+        if (ROOT / "welcome.template.html").exists():
+            blank_cfg = copy.deepcopy(cfg)
+            blank_cfg.setdefault("monthly", {})["base_equity"] = 0
+            blank_cfg["monthly"]["bond"] = 0
+            blank_data = srv._build_blank_data(datetime.now().strftime("%Y-%m-%d"), blank_cfg)
+            safeio.recompute_fi_derived(blank_data, blank_cfg)
+            blank_data["rules"] = blank_cfg
+            blank_data["rules"]["preferences"] = safeio.normalize_preferences(blank_cfg)
+            issues.extend(_check_rendered_ui(blank_data, label="dashboard_blank"))
 
     for app_dir in (
         ROOT / "app" / "Prisvest" / "_internal",
@@ -256,12 +273,17 @@ def check_invariants():
     return issues
 
 
-def _check_rendered_ui(data):
+def _check_rendered_ui(data, label="default"):
     """用 Node.js DOM 桩实跑渲染后的投资页与记账页，核验关键数值不变量与文案一致性。"""
     issues = []
-    ms = ledger.all_months()
+    ms = ledger.all_months() if label == "default" else []
     books_payload = ledger.range_summary(ms[0], ms[-1]) if ms else None
-    dash_html = srv.render()
+    if label == "dashboard_blank":
+        tpl = (ROOT / "dashboard.template.html").read_text(encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2).replace("<", "\\u003c")
+        dash_html = srv._apply_html_prefs(srv._inject_session_token(tpl.replace("__DATA__", payload)), (data.get("rules") or {}).get("preferences"))
+    else:
+        dash_html = srv.render()
     books_html = (ROOT / "books.template.html").read_text(encoding="utf-8")
 
     node_script = r"""
@@ -382,6 +404,7 @@ function makeDom(extraBtns) {
     try {
       const path = require("path");
       const booksHtml = fs.readFileSync(process.env.HC_BOOKS, "utf-8");
+      if (/\bonclick\s*=/i.test(booksHtml)) errs.push("books.template.html contains inline onclick handler");
       const rootDir = path.dirname(process.env.HC_BOOKS);
       const scriptBlocks = [];
       const reScript = /<script(?:\s+src=["'](\/static\/[^"']+)["'])?\s*>([\s\S]*?)<\/script>/g;
@@ -437,8 +460,81 @@ function makeDom(extraBtns) {
         const li = strip(getEl("listInfo").innerHTML);
         if (!li.includes("差旅报销")) errs.push(`books #listInfo missing 差旅报销 split: ${li}`);
       }
+      // Bulk selection must prune on filter change and clear on reload
+      vm.runInContext(`state.selected.set("2099-01|fake", { month: "2099-01", id: "fake", amount: 10 });`, ctx);
+      getEl("typeFilter").dispatchEvent("input");
+      if (vm.runInContext("state.selected.size", ctx) !== 0) {
+        errs.push("books state.selected not pruned on typeFilter change");
+      }
+      vm.runInContext(`state.selected.set("2099-01|fake2", { month: "2099-01", id: "fake2", amount: 20 });`, ctx);
+      await vm.runInContext(`load("2026-12")`, ctx);
+      if (vm.runInContext("state.selected.size", ctx) !== 0) {
+        errs.push("books state.selected not cleared on load()");
+      }
     } catch (e) {
       errs.push("books render exception: " + e.message);
+    }
+  }
+
+  // 3. Welcome wizard upload report & password prompt contract check
+  if (process.env.HC_WELCOME && fs.existsSync(process.env.HC_WELCOME)) {
+    try {
+      const path = require("path");
+      const wlHtml = fs.readFileSync(process.env.HC_WELCOME, "utf-8");
+      const rootDir = path.dirname(process.env.HC_WELCOME);
+      const wlScripts = [];
+      const reScript = /<script(?:\s+src=["'](\/static\/[^"']+)["'])?\s*>([\s\S]*?)<\/script>/g;
+      let sm;
+      while ((sm = reScript.exec(wlHtml)) !== null) {
+        if (sm[1]) {
+          const fp = path.join(rootDir, sm[1].replace(/^\//, ""));
+          if (fs.existsSync(fp)) wlScripts.push(fs.readFileSync(fp, "utf-8"));
+        } else if (sm[2] && sm[2].trim()) {
+          wlScripts.push(sm[2]);
+        }
+      }
+      const { mkEl, getEl } = makeDom();
+      const mockImportResp = {
+        ok: true, added: 0, dup: 2,
+        files: [{ name: "bad.csv", error: "无法识别格式" }],
+        need_password_files: [{ path: "p", name: "enc.zip", wrong_password: true, error: "密码错误" }],
+      };
+      const sb = {
+        console, Math, Date, Number, String, Boolean, Array, Object, JSON, Map, Set, RegExp, Error,
+        parseFloat, parseInt, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+        setTimeout: () => 0, clearTimeout: () => {}, requestAnimationFrame: () => 0, addEventListener: () => {},
+        FileReader: class {
+          readAsDataURL() { this.result = "data:text/csv;base64,YQ=="; if (this.onload) this.onload(); }
+        },
+        fetch: url => Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(String(url).includes("import_upload") ? mockImportResp : { ok: true }),
+        }),
+        localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+        document: {
+          documentElement: mkEl("html"), body: mkEl("body"), activeElement: { tagName: "BODY" },
+          getElementById: id => getEl(id),
+          querySelector: sel => sel && sel.startsWith("#") ? getEl(sel.slice(1)) : mkEl("q"),
+          querySelectorAll: () => [], createElement: tag => mkEl(tag), createElementNS: (_ns, tag) => mkEl(tag),
+          addEventListener: () => {},
+        },
+        window: null, matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      };
+      sb.window = sb; sb.location = { href: "http://127.0.0.1:8765/", search: "", pathname: "/" };
+      const ctx = vm.createContext(sb);
+      for (const code of wlScripts) vm.runInContext(code, ctx);
+      getEl("wlBillFile").files = [{ name: "bad.csv" }];
+      getEl("wlBillFile").dispatchEvent("change");
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+      const resTxt = getEl("wlBillResult").textContent || "";
+      if (!resTxt.includes("重复跳过 2 笔")) errs.push(`welcome #wlBillResult missing dup count: ${resTxt}`);
+      if (!resTxt.includes("无法识别格式")) errs.push(`welcome #wlBillResult missing file error: ${resTxt}`);
+      const pwHtml = getEl("wlBillPwBox").innerHTML || "";
+      if (!pwHtml.includes("密码错误")) errs.push(`welcome #wlBillPwBox missing wrong_password error: ${pwHtml}`);
+    } catch (e) {
+      errs.push("welcome render exception: " + e.message);
     }
   }
 
@@ -460,6 +556,7 @@ function makeDom(extraBtns) {
         env["HC_DASH"] = _write_tmp(dash_html, ".html")
         env["HC_DATA"] = _write_tmp(json.dumps(data, ensure_ascii=False), ".json")
         env["HC_BOOKS"] = str(ROOT / "books.template.html")
+        env["HC_WELCOME"] = str(ROOT / "welcome.template.html")
         if books_payload is not None:
             env["HC_BOOKS_DATA"] = _write_tmp(json.dumps(books_payload, ensure_ascii=False), ".json")
         else:

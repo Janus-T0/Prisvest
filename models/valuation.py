@@ -16,6 +16,7 @@
   - akshare 返回的列名为乱码，部分接口按位置索引取值
 """
 import json
+import os
 import sys
 from pathlib import Path
 from datetime import date, datetime
@@ -25,13 +26,14 @@ import pandas as pd
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = Path(__file__).resolve().parent
+ROOT = Path(os.environ["FINANCE_ROOT"]) if os.environ.get("FINANCE_ROOT") else BASE.parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 import market_data  # noqa: E402
-from safeio import asset_category, load_json_with_example  # noqa: E402
+from safeio import asset_category, compute_equity_pct, load_json_with_example  # noqa: E402
 
-CFG = load_json_with_example(BASE / "config.json")
-DATA = load_json_with_example(BASE.parent / "data.json")
+CFG = load_json_with_example(ROOT / "models" / "config.json")
+DATA = load_json_with_example(ROOT / "data.json")
 
 
 def _sum_asset_values(keys, fallback_names=(), category=None):
@@ -255,11 +257,19 @@ def main():
         tag = " [!] 盈利下行推高 PE，已阻断 L4" if cg["warn"] else ""
         print(f"  盈利杀护栏  3年平滑PE {cg['cape']:.2f}（分位 {cg['cape_pct']}%）{tag}")
 
-    ratio = equity / total if total else 0
+    eq_pct = compute_equity_pct(DATA.get("assets") or [], CFG)
+    use_5class = isinstance(tg.get("allocation"), dict)
+    if use_5class:
+        total = sum(float(x.get("value") or 0) for x in (DATA.get("assets") or []))
+        ratio = (eq_pct / 100.0) if eq_pct is not None else 0.0
+        denom_label = "总资产"
+    else:
+        ratio = (equity / total) if total > 0 else 0.0
+        denom_label = "投资仓"
     dev = (ratio - target_r) * 100
     band = params["rebalance_band_pp"]
     strong = params["rebalance_strong_pp"]
-    print(f"  权益 {equity:,.0f} / 投资仓 {total:,.0f} = {ratio*100:.1f}%"
+    print(f"  权益 {equity:,.0f} / {denom_label} {total:,.0f} = {ratio*100:.1f}%"
           f"（目标 {target_r*100:.0f}%，偏离 {dev:+.1f}pp）")
     if abs(dev) >= band:
         tag = "强" if abs(dev) >= strong else "常规"
@@ -276,7 +286,7 @@ def main():
                 def months_to_target(e0, b0, de, db):
                     for n in range(1, 361):
                         e, b = e0 + de * n, b0 + db * n
-                        if e / (e + b) >= target_r:
+                        if e + b > 0 and e / (e + b) >= target_r:
                             return n
                     return None
 
@@ -296,61 +306,65 @@ def main():
     if pe_d is not None and bond_m is not None:
         erp_series, pe_al, bd_al, n = build_erp_series(pe_d, bond_m)
         if erp_series is not None:
-            erp_now = float(erp_series.iloc[-1])
-            ey_now = 100.0 / pe_now
-            bond_now = float(bd_al.iloc[-1])
-            print(f"  对齐样本 {n} 个月（{erp_series.index[0]} ~ {erp_series.index[-1]}）")
-            print(f"  当前   ERP {erp_now:.2f}%  =  盈利收益率 {ey_now:.2f}% - 10Y国债 {bond_now:.2f}%")
-
-            bands = params["erp_percentile_bands"]
-            windows = [("全历史", len(erp_series)), ("近10年", 120),
-                       ("近5年", 60), ("近3年", 36)]
-            pcts = {}
-            print("  分位对比（同一 ERP，不同窗口）")
-            for label, w in windows:
-                sub = erp_series.iloc[-min(w, len(erp_series)):]
-                p = percentile_of(sub, erp_now)
-                t = ratio_from_bands(p, bands)
-                pcts[label] = p
-                print(f"    {label:>6} (n={len(sub):>3})  {p:6.1f}%  ->  权益 {t*100:.0f}%")
-
-            main_label = params.get("pe_window_label", "近10年")
-            erp_pct = pcts.get(main_label, pcts.get("近10年", 50.0))
-            target = ratio_from_bands(erp_pct, bands)
-            spread = max(pcts.values()) - min(pcts.values())
-            print(f"  主口径 {main_label}  分位 {erp_pct:.1f}%  ->  权益目标 "
-                  f"{target*100:.0f}%（当前 {tg['equity_ratio']*100:.0f}%）")
-
-            # ---- 关键拆解：ERP 偏高来自股票便宜，还是债券太贵？
-            w = params.get("pe_window_months", 120)
-            sub_idx = erp_series.index[-min(w, len(erp_series)):]
-            ey_med = float((100.0 / pe_al.loc[sub_idx]).median())
-            bond_med = float(bd_al.loc[sub_idx].median())
-            erp_med = ey_med - bond_med
-            d_stock = ey_now - ey_med          # 股票端：盈利收益率高于中位=便宜
-            d_bond = bond_now - bond_med       # 债券端：利率低于中位=债券贵
-            print(f"  拆解（{main_label}中位数）")
-            print(f"    盈利收益率 中位 {ey_med:.2f}%  当前 {ey_now:.2f}%  "
-                  f"股票端贡献 {d_stock:+.2f}pp（正=股票更便宜）")
-            print(f"    10Y国债    中位 {bond_med:.2f}%  当前 {bond_now:.2f}%  "
-                  f"债券端贡献 {-d_bond:+.2f}pp（正=债券更贵，推高 ERP）")
-            print(f"    正常 ERP {erp_med:.2f}%  当前 {erp_now:.2f}%  "
-                  f"偏离 {erp_now-erp_med:+.2f}pp = 债券端 {-d_bond:+.2f} + 股票端 {d_stock:+.2f}")
-            unreliable = False
-            if erp_now - erp_med > 0 and (-d_bond) > 0 and abs(-d_bond) > abs(d_stock):
-                unreliable = True
-                print(f"  [!] ERP 偏高主要来自国债利率下行（债券变贵），股票端贡献 {d_stock:+.2f}pp")
-                print(f"      -> 股票并没有更便宜，ERP 高的信号不可信")
-            elif erp_now - erp_med > 0 and d_stock > 0:
-                print(f"  [+] ERP 偏高来自股票端（盈利收益率高于中位），信号相对可信")
-
-            if spread > 30:
-                print(f"  [!] 窗口敏感度 {spread:.0f}pp > 30pp：ERP 信号不稳定，仅作弱参考")
-
-            if unreliable:
-                print("  => 仅展示：ERP 偏高主要来自债券端，不能据此动仓位")
+            pe_ref = pe_now if (pe_now is not None and pe_now > 0) else (float(pe_al.iloc[-1]) if len(pe_al) and float(pe_al.iloc[-1]) > 0 else None)
+            if pe_ref is None:
+                print("  ✗ PE 数值无效，跳过 ERP 计算")
             else:
-                print("  => 仅展示：ERP 不作配比依据，目标权益以配置目标与 L4 为准")
+                erp_now = float(erp_series.iloc[-1])
+                ey_now = 100.0 / pe_ref
+                bond_now = float(bd_al.iloc[-1])
+                print(f"  对齐样本 {n} 个月（{erp_series.index[0]} ~ {erp_series.index[-1]}）")
+                print(f"  当前   ERP {erp_now:.2f}%  =  盈利收益率 {ey_now:.2f}% - 10Y国债 {bond_now:.2f}%")
+
+                bands = params["erp_percentile_bands"]
+                windows = [("全历史", len(erp_series)), ("近10年", 120),
+                           ("近5年", 60), ("近3年", 36)]
+                pcts = {}
+                print("  分位对比（同一 ERP，不同窗口）")
+                for label, w in windows:
+                    sub = erp_series.iloc[-min(w, len(erp_series)):]
+                    p = percentile_of(sub, erp_now)
+                    t = ratio_from_bands(p, bands)
+                    pcts[label] = p
+                    print(f"    {label:>6} (n={len(sub):>3})  {p:6.1f}%  ->  权益 {t*100:.0f}%")
+
+                main_label = params.get("pe_window_label", "近10年")
+                erp_pct = pcts.get(main_label, pcts.get("近10年", 50.0))
+                target = ratio_from_bands(erp_pct, bands)
+                spread = max(pcts.values()) - min(pcts.values())
+                print(f"  主口径 {main_label}  分位 {erp_pct:.1f}%  ->  权益目标 "
+                      f"{target*100:.0f}%（当前 {tg['equity_ratio']*100:.0f}%）")
+
+                # ---- 关键拆解：ERP 偏高来自股票便宜，还是债券太贵？
+                w = params.get("pe_window_months", 120)
+                sub_idx = erp_series.index[-min(w, len(erp_series)):]
+                ey_med = float((100.0 / pe_al.loc[sub_idx]).median())
+                bond_med = float(bd_al.loc[sub_idx].median())
+                erp_med = ey_med - bond_med
+                d_stock = ey_now - ey_med          # 股票端：盈利收益率高于中位=便宜
+                d_bond = bond_now - bond_med       # 债券端：利率低于中位=债券贵
+                print(f"  拆解（{main_label}中位数）")
+                print(f"    盈利收益率 中位 {ey_med:.2f}%  当前 {ey_now:.2f}%  "
+                      f"股票端贡献 {d_stock:+.2f}pp（正=股票更便宜）")
+                print(f"    10Y国债    中位 {bond_med:.2f}%  当前 {bond_now:.2f}%  "
+                      f"债券端贡献 {-d_bond:+.2f}pp（正=债券更贵，推高 ERP）")
+                print(f"    正常 ERP {erp_med:.2f}%  当前 {erp_now:.2f}%  "
+                      f"偏离 {erp_now-erp_med:+.2f}pp = 债券端 {-d_bond:+.2f} + 股票端 {d_stock:+.2f}")
+                unreliable = False
+                if erp_now - erp_med > 0 and (-d_bond) > 0 and abs(-d_bond) > abs(d_stock):
+                    unreliable = True
+                    print(f"  [!] ERP 偏高主要来自国债利率下行（债券变贵），股票端贡献 {d_stock:+.2f}pp")
+                    print(f"      -> 股票并没有更便宜，ERP 高的信号不可信")
+                elif erp_now - erp_med > 0 and d_stock > 0:
+                    print(f"  [+] ERP 偏高来自股票端（盈利收益率高于中位），信号相对可信")
+
+                if spread > 30:
+                    print(f"  [!] 窗口敏感度 {spread:.0f}pp > 30pp：ERP 信号不稳定，仅作弱参考")
+
+                if unreliable:
+                    print("  => 仅展示：ERP 偏高主要来自债券端，不能据此动仓位")
+                else:
+                    print("  => 仅展示：ERP 不作配比依据，目标权益以配置目标与 L4 为准")
         else:
             print(f"  ✗ 对齐样本不足（{n} 个月）")
     else:
@@ -367,7 +381,7 @@ def main():
             eq_m = CFG["monthly"]["base_equity"]
             bond_mo = CFG["monthly"]["bond"]
             de = eq_m + (bond_mo if CFG["constraints"]["bond_locked"] and bond_mo > 0 else 0)
-            n_rec = next((n for n in range(1, 361) if (equity + de * n) / (total + de * n) >= target_r), None)
+            n_rec = next((n for n in range(1, 361) if (total + de * n) > 0 and (equity + de * n) / (total + de * n) >= target_r), None)
             hint = f"约{n_rec}个月可回补" if n_rec else "需长期回补"
             act.append(f"权益低配 {dev:+.1f}pp（{hint}）")
     if pct_l4 is not None:

@@ -11,18 +11,21 @@
 <body>
 <nav class="sidebar">
   <div class="brand"><i class="brand-mark"><svg viewBox="12 14 40 36" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><polygon points="31.5,15.5 40.2,31 35.4,38.2 28.8,26.8" fill="var(--lg2)"/><polygon points="13,49 31.5,15.5 36.2,24 22.4,49" fill="var(--lg1)"/><polygon points="27.4,49 31.8,41 38.2,41 42.4,49" fill="var(--lg3)"/><polygon points="38.2,41 42.8,34.4 50.6,49 42.4,49" fill="var(--lg4)"/></svg></i><span class="brand-text"><span class="brand-wordmark" aria-label="Prisvest"><svg viewBox="0 0 148 26" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" d="M0 4H10.6L14 7.4V11.6L10.6 15H2.8V22H0ZM2.8 6.8V12.2H9.6L11.2 10.6V8.4L9.6 6.8Z" fill="var(--lg1)"/><path fill-rule="evenodd" d="M20 4H30.6L34 7.4V11.6L30.6 15H22.8V22H20ZM22.8 6.8V12.2H29.6L31.2 10.6V8.4L29.6 6.8ZM28.2 14.8H31.2L34.5 22H31.4Z" fill="var(--lg1)"/><path d="M41 4H43.8V22H41Z" fill="var(--lg1)"/><path d="M52.8 4H64V6.8H53.6L52.8 7.6V10.8L53.6 11.6H61.2L64 14.4V19.2L61.2 22H50V19.2H60.4L61.2 18.4V15.2L60.4 14.4H52.8L50 11.6V6.8Z" fill="var(--lg1)"/><polygon points="84,4 87,4 80,22 77,22" fill="var(--lg2)"/><polygon points="70,4 73,4 80,22 77,22" fill="var(--lg1)"/><path d="M93 4H105.5V6.8H95.8V11.6H103.5V14.4H95.8V19.2H105.5V22H93Z" fill="var(--lg1)"/><path d="M114.8 4H126V6.8H115.6L114.8 7.6V10.8L115.6 11.6H123.2L126 14.4V19.2L123.2 22H112V19.2H122.4L123.2 18.4V15.2L122.4 14.4H114.8L112 11.6V6.8Z" fill="var(--lg1)"/><path d="M132 4H146.5V6.8H140.65V22H137.85V6.8H132Z" fill="var(--lg1)"/></svg></span></span></div>
-  <a href="/invest" class="on">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M3 4v16h18"/><path d="M7 15l4-5 3 3 6-7"/></svg>
-    <span>投资</span>
-    <span class="nav-badge" id="navInvestBadge" hidden></span>
-  </a>
-  <a href="/books">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v4h4M9 11h6M9 15h4"/></svg>
-    <span>记账</span>
-    <span class="nav-badge" id="navBooksBadge" hidden></span>
-  </a>
+  <div class="nav-list" id="navList">
+    <a href="/invest" class="on" data-nav="invest" draggable="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M3 4v16h18"/><path d="M7 15l4-5 3 3 6-7"/></svg>
+      <span>投资</span>
+      <span class="nav-badge" id="navInvestBadge" hidden></span>
+    </a>
+    <a href="/books" data-nav="books" draggable="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v4h4M9 11h6M9 15h4"/></svg>
+      <span>记账</span>
+      <span class="nav-badge" id="navBooksBadge" hidden></span>
+    </a>
+  </div>
   <div class="sidebar-foot">
     <div class="status-line" id="sideStatus" title="点击查看数据状态与快捷键 (?)"><i class="status-dot"></i><span>—</span></div>
+    <button id="appSettingsBtn" type="button" title="启用投资模块、默认首页与外观主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg><span class="btn-label">设置</span></button>
     <button id="backupModalBtn" type="button" title="导出或恢复全应用本地数据备份"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M4 6c0-1.66 3.58-3 8-3s8 1.34 8 3-3.58 3-8 3-8-1.34-8-3z"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/><path d="M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg><span class="btn-label">数据备份</span></button>
     <button id="updateBtn" type="button" title="检查软件更新"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 20h14"/></svg><span class="btn-label" id="updLbl">检查更新</span><i class="upd-dot" id="updDot" hidden></i></button>
     <button id="privacyBtn" type="button" title="防肩窥：模糊页面金额，不限制数据导出 (P)"><svg class="ico-priv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><span class="btn-label">隐私</span><kbd class="nav-kbd">P</kbd></button>
@@ -218,6 +221,7 @@
     </div>
     <div class="cal-form" id="calForm"></div>
     <div class="foot">
+      <button id="calCancel" type="button">取消</button>
       <button id="calSave" type="button" class="primary">保存</button>
     </div>
   </div>
@@ -261,7 +265,7 @@
         <div class="pf-pane" data-ppane="holdings">
           <div class="su-cf-banner" id="suCfBanner" style="margin-bottom:12px"></div>
           <div class="su-cash-row">
-            <label>应急金 / 现金 (元)<input type="number" id="suCash" min="0" step="100" placeholder="0"></label>
+            <label><span class="lbl-row">应急金 / 现金 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="活期存款、余额宝、货币基金等随时可取的备用资金；计入净资产，但不计入投资仓/FIRE 基数。">?</span></span><input type="number" id="suCash" min="0" step="100" placeholder="0"></label>
             <p class="note" style="margin:0">目标配比在「配置与雷达」修改，当前年龄在「自由测算」修改。</p>
           </div>
           <div class="su-sec-head" style="margin-top:14px">
@@ -270,7 +274,14 @@
           </div>
           <div class="su-table">
             <div class="su-grid su-thead">
-              <span></span><span>基金代码</span><span>名称</span><span>类别</span><span class="r">当前金额(元)</span><span class="r">原始成本</span><span class="r">月定投(元)</span>
+              <span></span>
+              <span>基金代码<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="填 6 位场外基金代码可自动识别名称与类别，并自动拉取净值与涨跌幅；非基金资产可留空。">?</span></span>
+              <span>名称</span>
+              <span>类别</span>
+              <span class="r">当前金额(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="该资产当前的最新总市值，用于计算净资产、持仓占比与资产配比偏离。">?</span></span>
+              <span class="r">原始成本<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="累计投入该资产的真实本金，用于计算持有收益与收益率；不填则默认等于当前金额（持有收益从 0 起算）。">?</span></span>
+              <span class="r">月定投(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="计划每月自动投入该标的的金额；每月定投日后刷新行情时按计划记入份额，填 0 表示不定投。">?</span></span>
+              <span class="r">申购费率(%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="输入 6 位代码自动带出主流平台 1 折申购费率（C 类为 0%），可按实际购买渠道手改；留空默认 0.10%。">?</span></span>
             </div>
             <div id="suAssetRows" class="su-rows"></div>
           </div>
@@ -305,6 +316,11 @@
           <label class="pf-chk"><input type="checkbox" data-mod="badges"><span><b>长跑徽章</b><small>资产里程碑成就墙</small></span></label>
           <label class="pf-chk"><input type="checkbox" data-mod="strategy_notes"><span><b>投资纪律</b><small>个人策略备忘与规则</small></span></label>
         </div>
+        <div class="pf-sec-lbl" style="margin-top:14px">侧边栏顺序与默认首页</div>
+        <div class="pf-mode-row" id="pfNavOrder" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:0">
+          <button type="button" data-norder="invest"><b>投资优先</b><small>投资 → 记账，启动打开投资</small></button>
+          <button type="button" data-norder="books"><b>记账优先</b><small>记账 → 投资，启动打开记账</small></button>
+        </div>
       </div>
 
       <div class="pf-pane" data-ppane="alloc" hidden>
@@ -321,18 +337,18 @@
         </div>
         <div class="pf-sec-lbl" style="margin-top:14px">定投、再平衡与预警</div>
         <div class="pf-grid2">
-          <label>每月定投日 (1–28)<input id="pfDcaDay" type="number" min="1" max="28" step="1"></label>
-          <label>再平衡偏离阈值 (pp)<input id="pfRebalBand" type="number" min="0" max="50" step="0.5"></label>
-          <label>奖金追加投资比例 (%)<input id="pfRatchetPct" type="number" min="0" max="100" step="5"></label>
-          <label>记账核心消费预警线 (元/月，0 关闭)<input id="pfCoreAlert" type="number" min="0" step="100"></label>
+          <label><span class="lbl-row">每月定投日 (1–28)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="每月执行定投扣款的日期；遇周末或节假日自动顺延至下一交易日按确认净值记账。">?</span></span><input id="pfDcaDay" type="number" min="1" max="28" step="1"></label>
+          <label><span class="lbl-row">再平衡偏离阈值 (pp)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="某类资产实际占比偏离目标占比超过该百分点时提示再平衡（如 ±5pp）；填 0 关闭提示。">?</span></span><input id="pfRebalBand" type="number" min="0" max="50" step="0.5"></label>
+          <label><span class="lbl-row">奖金追加投资比例 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="收到年终奖或额外收入时，默认建议投入投资仓的比例（其余留作消费或现金），可在「奖金拆分」实时调整。">?</span></span><input id="pfRatchetPct" type="number" min="0" max="100" step="5"></label>
+          <label><span class="lbl-row">记账核心消费预警线 (元/月)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="剔除偶发大额后的日常开支警戒线；单月超出时记账页标黄提醒。填 0 关闭预警。">?</span></span><input id="pfCoreAlert" type="number" min="0" step="100"></label>
         </div>
         <div id="pfRadarSec" class="pf-radar-sec">
           <div class="pf-sec-lbl" style="margin-bottom:4px">QDII 限购 / 溢价雷达</div>
           <p class="note" style="margin:0 0 10px">按需勾选你要盯的海外指数（默认全部关闭，关闭项不发网络请求）。</p>
           <div id="radarOpts" class="radar-grid"></div>
           <div class="pf-grid2">
-            <label>场外日限额阈值 (元/天)<input id="rdMinDaily" type="number" min="0" step="50" value="300"></label>
-            <label>场内溢价阈值 (%)<input id="rdMaxPrem" type="number" min="-10" max="50" step="0.1" value="1.0"></label>
+            <label><span class="lbl-row">场外日限额阈值 (元/天)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="场外 QDII 联接基金单日限购额度达到或高于该金额时，雷达提示「放宽限购」。">?</span></span><input id="rdMinDaily" type="number" min="0" step="50" value="300"></label>
+            <label><span class="lbl-row">场内溢价阈值 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="场内 ETF 市价相对最近参考净值的溢价率低于或等于该阈值时，雷达提示关注买入窗口。">?</span></span><input id="rdMaxPrem" type="number" min="-10" max="50" step="0.1" value="1.0"></label>
           </div>
         </div>
       </div>
@@ -346,22 +362,22 @@
         <div class="pf-sec-lbl" style="margin-top:14px">基础假设</div>
         <div class="pf-grid2">
           <label>当前年龄<input id="pfStartAge" type="number" min="18" max="80" step="1"></label>
-          <label>年税后收入 (元)<input id="pfAnnualInc" type="number" min="0" step="1000"><small class="pf-hint">记账满 6 个月后自动用实际年化值</small></label>
-          <label>年生活支出 (元)<input id="pfBaseSpend" type="number" min="1" step="1000"><small class="pf-hint">决定财务自由目标金额基数</small></label>
-          <label>预期扣通胀年化 (%)<input id="pfRealRet" type="number" min="-5" max="25" step="0.1"><small class="pf-hint">名义收益减通胀，如 6% − 2.5% ≈ 3.5%</small></label>
+          <label><span class="lbl-row">年税后收入 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="记账满 6 个月后将自动改用实际年化值，未满时按此预算基线估算年储蓄。">?</span></span><input id="pfAnnualInc" type="number" min="0" step="1000"></label>
+          <label><span class="lbl-row">年生活支出 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="决定财务自由目标金额的基数（年支出 ÷ 安全提领率）；记账满 6 个月后自动用实际年化值。">?</span></span><input id="pfBaseSpend" type="number" min="1" step="1000"></label>
+          <label><span class="lbl-row">预期扣通胀年化 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="真实购买力口径下的年化收益 = 名义收益 − 通胀，如 6% − 2.5% ≈ 3.5%。">?</span></span><input id="pfRealRet" type="number" min="-5" max="25" step="0.1"></label>
         </div>
         <details class="pf-adv-box" id="pfFireAdv">
           <summary><span>高级退休与提领参数</span><small>默认已配稳健值，一般无需修改</small></summary>
           <div class="pf-adv-body">
             <div class="pf-grid2">
-              <label>预期通胀率 (%)<input id="pfInflation" type="number" min="0" max="20" step="0.1"><small class="pf-hint">仅用于名义与实际购买力换算</small></label>
-              <label>额外年医疗预留 (元)<input id="pfMedical" type="number" min="0" step="500"><small class="pf-hint">计入每年刚性支出，提高安全垫</small></label>
-              <label>安全提领率 (%)<input id="pfPrimaryWr" type="number" min="1" max="15" step="0.1"><small class="pf-hint">每年提取比例，3.5% ≈ 28.6 倍年支出</small></label>
-              <label>弹性提领率 (%)<input id="pfDynWr" type="number" min="1" max="20" step="0.1"><small class="pf-hint">正常年份的动态消费上限比例</small></label>
-              <label>熊市支出削减 (%)<input id="pfDynCut" type="number" min="0" max="50" step="1"><small class="pf-hint">市场下跌年份愿意临时压缩开支的比例</small></label>
-              <label>高领切换年龄<input id="pfSwitchAge" type="number" min="30" max="90" step="1"><small class="pf-hint">多少岁后切换为后期提款比例</small></label>
-              <label>后期提款率 (%)<input id="pfLateRate" type="number" min="1" max="50" step="0.5"><small class="pf-hint">高龄阶段可适当提高消费比例</small></label>
-              <label>测算终了年龄<input id="pfEndAge" type="number" min="40" max="110" step="1"><small class="pf-hint">保证资产支撑到几岁</small></label>
+              <label><span class="lbl-row">预期通胀率 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="仅用于把今日购买力目标换算为未来名义金额参考。">?</span></span><input id="pfInflation" type="number" min="0" max="20" step="0.1"></label>
+              <label><span class="lbl-row">额外年医疗预留 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="叠加到每年刚性支出中，提高财务自由安全垫。">?</span></span><input id="pfMedical" type="number" min="0" step="500"></label>
+              <label><span class="lbl-row">安全提领率 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="每年从投资组合提取的比例，3.5% 约等于 28.6 倍年支出。">?</span></span><input id="pfPrimaryWr" type="number" min="1" max="15" step="0.1"></label>
+              <label><span class="lbl-row">弹性提领率 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="正常年份允许的动态消费上限比例。">?</span></span><input id="pfDynWr" type="number" min="1" max="20" step="0.1"></label>
+              <label><span class="lbl-row">熊市支出削减 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="市场大幅下跌年份愿意临时压缩开支的比例，可显著提高组合存活率。">?</span></span><input id="pfDynCut" type="number" min="0" max="50" step="1"></label>
+              <label><span class="lbl-row">高龄切换年龄<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="到达该年龄后，FI 后提款轨迹切换为「后期提款率」。">?</span></span><input id="pfSwitchAge" type="number" min="30" max="90" step="1"></label>
+              <label><span class="lbl-row">后期提款率 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="高龄阶段可适当提高消费或照护支出比例。">?</span></span><input id="pfLateRate" type="number" min="1" max="50" step="0.5"></label>
+              <label><span class="lbl-row">测算终了年龄<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="保证资产推演支撑到的目标年龄。">?</span></span><input id="pfEndAge" type="number" min="40" max="110" step="1"></label>
             </div>
           </div>
         </details>

@@ -69,15 +69,15 @@ const DEFAULT_PREFS = {
   },
   strategy_memo: '',
 };
-const _rawPrefs = ((DATA.rules || {}).preferences) || {};
-const PREFS = {
+let _rawPrefs = ((DATA.rules || {}).preferences) || {};
+let PREFS = {
   goal_mode: ['none', 'custom', 'fire'].includes(_rawPrefs.goal_mode) ? _rawPrefs.goal_mode : 'none',
   custom_goal_name: String(_rawPrefs.custom_goal_name || DEFAULT_PREFS.custom_goal_name),
   custom_goal_amount: Number(_rawPrefs.custom_goal_amount != null ? _rawPrefs.custom_goal_amount : DEFAULT_PREFS.custom_goal_amount) || 0,
   modules: Object.assign({}, DEFAULT_PREFS.modules, (_rawPrefs.modules && typeof _rawPrefs.modules === 'object') ? _rawPrefs.modules : {}),
   strategy_memo: String(_rawPrefs.strategy_memo || ''),
 };
-const MODS = PREFS.modules;
+let MODS = PREFS.modules;
 
 function isModuleVisible(sec){
   const m = sec.getAttribute && sec.getAttribute('data-mod');
@@ -138,12 +138,29 @@ function renderHeaderMeta(){
 renderHeaderMeta();
 
 /* ---- hero ---- */
-const h = DATA.hero;
-const RULES = DATA.rules || {};
-const TGT = RULES.targets || {};
-const PAR = RULES.params || {};
-const ASSET_TOTAL = DATA.assets.reduce((s,a)=>s+a.value,0);
-const NET_WORTH = ASSET_TOTAL - (h.debt||0);
+let h = DATA.hero;
+let RULES = DATA.rules || {};
+let TGT = RULES.targets || {};
+let PAR = RULES.params || {};
+let ASSET_TOTAL = DATA.assets.reduce((s,a)=>s+a.value,0);
+let NET_WORTH = ASSET_TOTAL - (h.debt||0);
+function syncDashRefs(){
+  h = DATA.hero || {};
+  RULES = DATA.rules || {};
+  TGT = RULES.targets || {};
+  PAR = RULES.params || {};
+  _rawPrefs = (RULES.preferences) || {};
+  PREFS = {
+    goal_mode: ['none', 'custom', 'fire'].includes(_rawPrefs.goal_mode) ? _rawPrefs.goal_mode : 'none',
+    custom_goal_name: String(_rawPrefs.custom_goal_name || DEFAULT_PREFS.custom_goal_name),
+    custom_goal_amount: Number(_rawPrefs.custom_goal_amount != null ? _rawPrefs.custom_goal_amount : DEFAULT_PREFS.custom_goal_amount) || 0,
+    modules: Object.assign({}, DEFAULT_PREFS.modules, (_rawPrefs.modules && typeof _rawPrefs.modules === 'object') ? _rawPrefs.modules : {}),
+    strategy_memo: String(_rawPrefs.strategy_memo || ''),
+  };
+  MODS = PREFS.modules;
+  ASSET_TOTAL = (DATA.assets || []).reduce((s,a)=>s+(Number(a.value)||0),0);
+  NET_WORTH = ASSET_TOTAL - (h.debt||0);
+}
 const assetCat = a => {
   const cat = String((a && a.category) || '').trim().toLowerCase();
   if(['equity','bond','cash','gold','other'].includes(cat)) return cat;
@@ -330,13 +347,19 @@ function donutSVG(items, size=150){
     let acc=0;
     paths=items.map(it=>{
       const v=Number(it.value)||0;
+      if(v <= 0) return '';
       const a0=(acc/rawSum)*2*Math.PI-Math.PI/2;
       acc+=v;
       const a1=(acc/rawSum)*2*Math.PI-Math.PI/2;
+      const sIdx = getSlotIdx(it);
+      if(a1 - a0 >= Math.PI * 2 - 0.0005){
+        const d = `M${cx.toFixed(2)},${(cy - R).toFixed(2)} A${R},${R} 0 1 1 ${cx.toFixed(2)},${(cy + R).toFixed(2)} A${R},${R} 0 1 1 ${cx.toFixed(2)},${(cy - R).toFixed(2)} Z ` +
+                  `M${cx.toFixed(2)},${(cy - r).toFixed(2)} A${r},${r} 0 1 0 ${cx.toFixed(2)},${(cy + r).toFixed(2)} A${r},${r} 0 1 0 ${cx.toFixed(2)},${(cy - r).toFixed(2)} Z`;
+        return `<path class="donut-slice" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（100.0%）" d="${d}" fill="var(--s${sIdx})" fill-rule="evenodd" stroke="none"></path>`;
+      }
       const large=(a1-a0)>Math.PI?1:0;
       const pt=(rad,a)=>[cx+rad*Math.cos(a),cy+rad*Math.sin(a)];
       const [x1,y1]=pt(R,a0),[x2,y2]=pt(R,a1),[x3,y3]=pt(r,a1),[x4,y4]=pt(r,a0);
-      const sIdx = getSlotIdx(it);
       return `<path class="donut-slice" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（${(v/rawSum*100).toFixed(1)}%）" d="M${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L${x3.toFixed(2)},${y3.toFixed(2)} A${r},${r} 0 ${large} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z" fill="var(--s${sIdx})" stroke="var(--surface)" stroke-width="2"></path>`;
     }).join('');
   }else{

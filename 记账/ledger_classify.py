@@ -145,10 +145,10 @@ def _extract_card_tail(pay):
     return m.group(1) if m else ""
 
 
-def _match_bank(bank_txn, candidates, consumed):
-    """在平台明细中找同一笔（金额同、日期±2天、银行卡支付、渠道/发卡行/尾号不冲突、唯一最优匹配）。"""
+def _score_bank_candidates(bank_txn, candidates, consumed):
+    """为单笔银行流水打分并筛选最优同日/±2天平台候选。"""
     if bank_txn.get("type") == "income" or bank_txn.get("no_auto_match"):
-        return None
+        return None, []
     d0 = _date(bank_txn["date"])
     raw_cat = bank_txn.get("raw_cat") or ""
     b_text = f"{bank_txn.get('merchant') or ''} {bank_txn.get('desc') or ''} {bank_txn.get('note') or ''}"
@@ -187,14 +187,55 @@ def _match_bank(bank_txn, candidates, consumed):
         score = (0 if c["type"] == bank_txn["type"] else 1, dd)
         scored.append((score, c))
     if not scored:
-        return None
+        return None, []
     scored.sort(key=lambda x: x[0])
     best_score = scored[0][0]
     ties = [c for sc, c in scored if sc == best_score]
+    return best_score, ties
+
+
+def _match_bank(bank_txn, candidates, consumed):
+    """在平台明细中找同一笔（金额同、日期±2天、银行卡支付、渠道/发卡行/尾号不冲突、唯一最优匹配）。"""
+    _, ties = _score_bank_candidates(bank_txn, candidates, consumed)
     # 无唯一最优匹配时不自动合并，避免隐藏真实消费
-    if len(ties) > 1:
+    if len(ties) != 1:
         return None
     return ties[0]
+
+
+def _match_bank_batch(bank_txns, candidates, consumed):
+    """批量匹配银行流水：先处理唯一最优匹配，再对同日同额同卡且笔数相等的平局组按序成对核销。"""
+    matches = {}
+    unmatched = []
+    for b in bank_txns:
+        m = _match_bank(b, candidates, consumed)
+        if m:
+            matches[b["id"]] = m
+            consumed.add(m["id"])
+        else:
+            unmatched.append(b)
+    if not unmatched:
+        return matches
+
+    groups = {}
+    for b in unmatched:
+        best_score, ties = _score_bank_candidates(b, candidates, consumed)
+        if best_score is not None and best_score[1] == 0 and len(ties) >= 2:
+            tie_ids = frozenset(c["id"] for c in ties)
+            groups.setdefault(tie_ids, {"banks": [], "cands": {c["id"]: c for c in ties}})
+            groups[tie_ids]["banks"].append(b)
+
+    for tie_ids, grp in groups.items():
+        grp_banks = grp["banks"]
+        if len(grp_banks) != len(tie_ids):
+            continue
+        grp_banks.sort(key=lambda x: (x.get("time") or "", x.get("id") or ""))
+        grp_cands = sorted(grp["cands"].values(), key=lambda x: (x.get("time") or "", x.get("id") or ""))
+        for b, c in zip(grp_banks, grp_cands):
+            if c["id"] not in consumed:
+                matches[b["id"]] = c
+                consumed.add(c["id"])
+    return matches
 
 
 def _txn_id(r):

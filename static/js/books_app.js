@@ -35,6 +35,7 @@ $('#startMonthSel').addEventListener('change', onCustomRangeChange);
 $('#endMonthSel').addEventListener('change', onCustomRangeChange);
 
 if ($('#sideStatus')) $('#sideStatus').addEventListener('click', openKbdModal);
+if ($('#emptyImportBtn')) $('#emptyImportBtn').addEventListener('click', () => { if ($('#importBtn')) $('#importBtn').click(); });
 if ($('#exportCsvBtn')) $('#exportCsvBtn').addEventListener('click', exportFilteredCsv);
 
 if ($('#selAll')) $('#selAll').addEventListener('change', e => {
@@ -190,8 +191,8 @@ document.addEventListener('keydown', e => {
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
   if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
   if (document.querySelector('.modal:not([hidden]), .drawer.open')) return;
-  if (e.key === '1') location.href = '/invest';
-  else if (e.key === '2') location.href = '/books';
+  if (e.key === '1') (window.navigateByNavSlot ? window.navigateByNavSlot(0) : (location.href = '/invest'));
+  else if (e.key === '2') (window.navigateByNavSlot ? window.navigateByNavSlot(1) : (location.href = '/books'));
   else if (e.key === 'd' || e.key === 'D') applyThemeBtn();
   else if (e.key === 'p' || e.key === 'P') setPrivacy(!document.documentElement.classList.contains('privacy-mode'));
   else if (e.key === '/') { e.preventDefault(); $('#search').focus(); }

@@ -8,6 +8,7 @@
 - 仅按日期拉取邮件头做本地过滤，未加密账单自动入库，加密账单暂存等待用户输入密码，纯链接邮件仅提示手动下载。
 """
 import base64
+import binascii
 import ctypes
 import email
 import hashlib
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -31,6 +33,7 @@ import importers
 import ledger
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024  # 50MB，与 importers.py 上限一致
+MAX_MAIL_BYTES = MAX_ATTACHMENT_BYTES + 10 * 1024 * 1024  # 60MB，含 MIME 编码开销
 ALLOWED_EXTS = (".zip", ".pdf", ".xlsx", ".csv")
 SEEN_RETENTION_DAYS = 180
 DEFAULT_LOOKBACK_DAYS = 35
@@ -295,7 +298,10 @@ def dpapi_decrypt(b64_text):
         return ""
     if os.name != "nt":
         raise MailSyncError("dpapi_unsupported", "当前系统不支持 Windows DPAPI 凭据解密")
-    raw = base64.b64decode(b64_text.encode("ascii"))
+    try:
+        raw = base64.b64decode(str(b64_text).encode("ascii"), validate=True)
+    except (ValueError, binascii.Error, UnicodeEncodeError) as e:
+        raise MailSyncError("dpapi_failed", "授权码密文格式损坏，请重新填写授权码") from e
     in_buf = ctypes.create_string_buffer(raw, len(raw))
     in_blob = _DATA_BLOB(len(raw), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
@@ -515,8 +521,10 @@ def _normalize_config_patch(base, patch):
         cfg["check_on_startup"] = bool(patch["check_on_startup"])
 
     if "folder" in patch:
-        folder = str(patch["folder"] or "INBOX").strip()
-        cfg["folder"] = folder or "INBOX"
+        folder = str(patch["folder"] or "INBOX").strip() or "INBOX"
+        if any(ch in folder for ch in ("\r", "\n", "\x00")):
+            raise MailSyncError("invalid_config", "邮箱文件夹名称非法")
+        cfg["folder"] = folder
 
     if cfg.get("imap_host", "").lower().endswith(("163.com", "126.com", "yeah.net")):
         cfg["send_imap_id"] = True
@@ -674,12 +682,18 @@ def remove_account(account_id):
         save_state(state)
 
         if not accounts:
-            try:
-                if config_path().exists():
-                    config_path().unlink()
-            except OSError:
-                pass
-            cfg = _default_config()
+            if cfg.get("sender_passwords"):
+                cfg["version"] = 2
+                cfg["accounts"] = []
+                cfg["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                _atomic_write_json(config_path(), cfg)
+            else:
+                try:
+                    if config_path().exists():
+                        config_path().unlink()
+                except OSError:
+                    pass
+                cfg = _default_config()
         else:
             cfg["version"] = 2
             cfg["accounts"] = accounts
@@ -911,9 +925,10 @@ def _make_message_key(message_id, sender, raw_date, subject):
 # ---------------- IMAP 连接 ----------------
 
 def _create_imap_client(host, port, use_ssl=True, timeout=DEFAULT_TIMEOUT):
-    if use_ssl:
-        return imaplib.IMAP4_SSL(host, int(port), timeout=timeout)
-    return imaplib.IMAP4(host, int(port), timeout=timeout)
+    if not use_ssl:
+        raise MailSyncError("insecure_transport", "为保护邮箱授权码，不支持明文 IMAP，请启用 SSL/TLS（端口 993）")
+    ctx = ssl.create_default_context()
+    return imaplib.IMAP4_SSL(host, int(port), ssl_context=ctx, timeout=timeout)
 
 
 def _send_netease_id(imap):
@@ -931,11 +946,17 @@ def _connect_imap(cfg, secret, timeout=DEFAULT_TIMEOUT):
     port = int(cfg.get("imap_port") or 993)
     user = (cfg.get("email") or "").strip()
     folder = (cfg.get("folder") or "INBOX").strip() or "INBOX"
+    if any(ch in folder for ch in ("\r", "\n", "\x00")):
+        raise MailSyncError("invalid_config", "邮箱文件夹名称非法")
     if not host or not user or not secret:
         raise MailSyncError("not_configured", "尚未完成邮箱配置或授权码为空")
 
     try:
         imap = _create_imap_client(host, port, use_ssl=bool(cfg.get("use_ssl", True)), timeout=timeout)
+    except MailSyncError:
+        raise
+    except ssl.SSLError as e:
+        raise MailSyncError("ssl_error", f"邮箱服务器 TLS 证书校验失败（{host}:{port}）：{e}") from e
     except (socket.timeout, TimeoutError) as e:
         raise MailSyncError("network_timeout", f"连接邮箱服务器超时（{host}:{port}）") from e
     except OSError as e:
@@ -945,11 +966,18 @@ def _connect_imap(cfg, secret, timeout=DEFAULT_TIMEOUT):
         typ, data = imap.login(user, secret)
         if typ != "OK":
             raise MailSyncError("auth_failed", "邮箱登录失败，请检查邮箱地址与授权码")
+    except MailSyncError:
+        _close_imap(imap)
+        raise
     except imaplib.IMAP4.error as e:
+        _close_imap(imap)
         msg = str(e)
         if "unsafe login" in msg.lower():
             raise MailSyncError("unsafe_login", "邮箱拒绝登录（Unsafe Login），请确认已开启 IMAP 并使用授权码") from e
         raise MailSyncError("auth_failed", f"邮箱认证失败，请检查授权码是否正确：{msg[:120]}") from e
+    except Exception:
+        _close_imap(imap)
+        raise
 
     if cfg.get("send_imap_id") or host.lower().endswith(("163.com", "126.com", "yeah.net")):
         _send_netease_id(imap)
@@ -1157,6 +1185,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
         total_new_candidates = 0
         auto_added = 0
         auto_matched = 0
+        auto_rematched = 0
         auto_dup = 0
         auto_unlocked = 0
         auto_files = []
@@ -1165,6 +1194,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
         saved_pw_map = cfg.get("sender_passwords") or {}
         new_pending = []
         new_seen = {}
+        state_persisted = False
         synced_accounts = []
         synced_account_ids = []
         account_errors = []
@@ -1209,6 +1239,44 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
 
                 total_matched += len(candidates)
                 for h in candidates:
+                    try:
+                        s_typ, s_data = imap.uid("FETCH", h["uid"], "(RFC822.SIZE)")
+                    except Exception:
+                        s_typ, s_data = None, None
+                    if s_typ == "OK" and s_data:
+                        size_hit = None
+                        for s_item in s_data:
+                            raw_meta = s_item[0] if isinstance(s_item, tuple) else s_item
+                            if isinstance(raw_meta, (bytes, bytearray)):
+                                sm = re.search(rb"RFC822\.SIZE\s+(\d+)", bytes(raw_meta))
+                                if sm:
+                                    size_hit = int(sm.group(1))
+                                    break
+                        if size_hit is not None and size_hit > MAX_MAIL_BYTES:
+                            now_iso = datetime.now().isoformat(timespec="seconds")
+                            new_pending.append({
+                                "id": "m_" + uuid.uuid4().hex[:10],
+                                "account_id": acc.get("id") or "",
+                                "account_email": acc.get("email") or "",
+                                "message_id": h["message_id"],
+                                "subject": h["subject"],
+                                "sender": h["sender"],
+                                "mail_date": h["mail_date"],
+                                "filename": "",
+                                "sha256": "",
+                                "staged_path": None,
+                                "platform_hint": _guess_platform_hint(h["sender"], h["subject"]),
+                                "status": "link_only",
+                                "reason": "邮件体积超过 60MB 上限，请前往邮箱手动下载账单后导入",
+                                "created_at": now_iso,
+                            })
+                            new_seen[_seen_key(acc_id, h["message_id"])] = {
+                                "seen_at": now_iso,
+                                "outcome": "oversize",
+                                "account_id": acc_id,
+                                "account_email": acc_email,
+                            }
+                            continue
                     typ, data = imap.uid("FETCH", h["uid"], "(BODY.PEEK[])")
                     if typ != "OK" or not data:
                         continue
@@ -1292,16 +1360,18 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
                                     auto_unlocked += 1
                                 auto_added += int(rep.get("added", 0))
                                 auto_matched += int(rep.get("matched", 0))
+                                auto_rematched += int(rep.get("rematched", 0))
                                 auto_dup += int(rep.get("dup", 0))
                                 auto_touched_months.update(m for m in (rep.get("touched_months") or []) if m)
                                 auto_files.extend(files_rep)
 
-                    new_seen[_seen_key(acc_id, h["message_id"])] = {
-                        "seen_at": now_iso,
-                        "outcome": mail_outcome,
-                        "account_id": acc_id,
-                        "account_email": acc_email,
-                    }
+                    if mail_outcome != "parse_error":
+                        new_seen[_seen_key(acc_id, h["message_id"])] = {
+                            "seen_at": now_iso,
+                            "outcome": mail_outcome,
+                            "account_id": acc_id,
+                            "account_email": acc_email,
+                        }
             finally:
                 _close_imap(imap)
 
@@ -1349,6 +1419,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
                 latest["account_sync_at"] = acc_sync
                 latest["last_error"] = account_errors[0]["error"] if account_errors else None
                 save_state(latest)
+                state_persisted = True
                 pending_cnt = len(latest["pending"])
 
         return {
@@ -1361,6 +1432,7 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
             "auto_imported": {
                 "added": auto_added,
                 "matched": auto_matched,
+                "rematched": auto_rematched,
                 "dup": auto_dup,
                 "auto_unlocked": auto_unlocked,
                 "touched_months": sorted(auto_touched_months),
@@ -1372,9 +1444,33 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
             "last_sync_at": sync_ts,
         }
     except MailSyncError as e:
+        if not locals().get("state_persisted"):
+            staging_root = staging_dir().resolve()
+            for p in locals().get("new_pending") or []:
+                sp = p.get("staged_path")
+                if sp:
+                    try:
+                        ap = (mail_base_dir() / sp).resolve()
+                        if staging_root in ap.parents:
+                            ap.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         st = load_state()
         st["last_error"] = e.message
         save_state(st)
+        raise
+    except Exception:
+        if not locals().get("state_persisted"):
+            staging_root = staging_dir().resolve()
+            for p in locals().get("new_pending") or []:
+                sp = p.get("staged_path")
+                if sp:
+                    try:
+                        ap = (mail_base_dir() / sp).resolve()
+                        if staging_root in ap.parents:
+                            ap.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         raise
     finally:
         _SYNC_LOCK.release()
@@ -1392,7 +1488,10 @@ def unlock_pending(item_id, password, remember_password=False):
         item = state["pending"][idx]
         if item.get("status") != "need_password" or not item.get("staged_path"):
             raise MailSyncError("invalid_state", "该条目不是待解密附件")
+        staging_root = staging_dir().resolve()
         abs_path = (mail_base_dir() / item["staged_path"]).resolve()
+        if staging_root not in abs_path.parents:
+            raise MailSyncError("invalid_state", "暂存附件路径非法")
         if not abs_path.exists():
             raise MailSyncError("not_found", "暂存附件文件已不存在，请重新拉取或忽略此项")
 
@@ -1504,16 +1603,21 @@ def dismiss_pending(item_id):
 
 def restore_dismissed(item_id):
     """从已忽略列表单条恢复某封账单邮件到待处理列表。"""
+    old_seen_val = None
+    old_legacy_seen = None
+    skey = ""
+    mid = ""
     with _STATE_LOCK:
         state = load_state()
         dismissed = state.get("dismissed") or []
         idx = next((i for i, x in enumerate(dismissed) if x.get("id") == item_id), -1)
         if idx < 0:
             raise MailSyncError("not_found", "未找到该已忽略记录")
-        item = dismissed.pop(idx)
-        state["dismissed"] = dismissed
+        item = dict(dismissed[idx])
         mid = item.get("message_id") or ""
         if item.get("status") == "link_only" or not mid:
+            dismissed.pop(idx)
+            state["dismissed"] = dismissed
             now_iso = datetime.now().isoformat(timespec="seconds")
             restored_item = {
                 "id": "m_" + uuid.uuid4().hex[:10],
@@ -1546,14 +1650,14 @@ def restore_dismissed(item_id):
             save_state(state)
             return {"ok": True, "restored": 1, "refetched": False, "pending_count": len(state["pending"])}
 
-        # 加密附件已被清理，需精准重拉这一封邮件
+        # 加密附件已被清理：先仅临时移除 seen 标记，重拉成功后再删 dismissed，避免断网丢记录
         acc_id = item.get("account_id") or ""
         skey = _seen_key(acc_id, mid)
-        state["seen_messages"].pop(skey, None)
+        old_seen_val = state["seen_messages"].pop(skey, None)
         if skey != mid and mid in state["seen_messages"]:
             old = state["seen_messages"].get(mid)
             if isinstance(old, dict) and not old.get("account_id"):
-                state["seen_messages"].pop(mid, None)
+                old_legacy_seen = state["seen_messages"].pop(mid, None)
         save_state(state)
 
     days = None
@@ -1564,12 +1668,27 @@ def restore_dismissed(item_id):
             days = min(365, days)
         except Exception:
             days = None
-    res = sync_mailbox(
-        mode="full",
-        days=days,
-        account_id=item.get("account_id") or item.get("account_email") or None,
-        target_message_id=mid,
-    )
+    try:
+        res = sync_mailbox(
+            mode="full",
+            days=days,
+            account_id=item.get("account_id") or item.get("account_email") or None,
+            target_message_id=mid,
+        )
+    except Exception:
+        with _STATE_LOCK:
+            st = load_state()
+            if old_seen_val is not None:
+                st["seen_messages"][skey] = old_seen_val
+            if old_legacy_seen is not None and mid:
+                st["seen_messages"][mid] = old_legacy_seen
+            save_state(st)
+        raise
+
+    with _STATE_LOCK:
+        st = load_state()
+        st["dismissed"] = [x for x in (st.get("dismissed") or []) if x.get("id") != item_id]
+        save_state(st)
     res["restored"] = len(res.get("new_pending") or []) + int((res.get("auto_imported") or {}).get("added", 0))
     res["refetched"] = True
     return res

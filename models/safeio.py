@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """原子写 JSON：同目录临时文件 + fsync + os.replace + 线程/跨进程文件锁，避免写到一半或并发覆盖。"""
 from contextlib import contextmanager
+import calendar
 import hashlib
 import json
 import math
@@ -12,7 +13,7 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -145,7 +146,7 @@ def _backup_existing(path, backup_dir=None, keep=14):
         pass
 
 
-def _replace_with_retry(src, dst, retries=5, delay=0.05):
+def _replace_with_retry(src, dst, retries=10, delay=0.05):
     """兼容 OneDrive/杀毒软件瞬时占用，对 os.replace 的 PermissionError 做短间隔重试。"""
     for i in range(retries):
         try:
@@ -225,7 +226,7 @@ def parse_iso_date_prefix(s):
 
 
 def resolve_with_example(path):
-    """若目标文件存在则返回其路径，否则回退到同目录 *.example.* 或打包内置副本。"""
+    """若目标文件存在则返回其路径，否则回退到同目录 *.example.*、打包内置副本或源码仓库示例。"""
     p = Path(path)
     if p.exists():
         return p
@@ -239,6 +240,14 @@ def resolve_with_example(path):
             meipass / p.parent.name / ex.name,
             meipass / p.parent.name / p.name,
             meipass / p.name,
+        ):
+            if cand.exists():
+                return cand
+    else:
+        code_root = Path(__file__).resolve().parent.parent
+        for cand in (
+            code_root / ex.name,
+            code_root / p.parent.name / ex.name,
         ):
             if cand.exists():
                 return cand
@@ -283,6 +292,8 @@ DEFAULT_PREFERENCES = {
         "strategy_notes": False,
     },
     "strategy_memo": "",
+    "nav_order": ["invest", "books"],
+    "enable_invest": True,
 }
 
 
@@ -304,12 +315,20 @@ def normalize_preferences(cfg):
     for k, dv in DEFAULT_PREFERENCES["modules"].items():
         mods[k] = bool(raw_mods[k]) if k in raw_mods else dv
     memo = str(raw.get("strategy_memo") or "")[:2000]
+    raw_order = raw.get("nav_order")
+    if isinstance(raw_order, list) and len(raw_order) == 2 and set(raw_order) == {"invest", "books"}:
+        nav_order = [str(raw_order[0]), str(raw_order[1])]
+    else:
+        nav_order = list(DEFAULT_PREFERENCES["nav_order"])
+    enable_invest = bool(raw["enable_invest"]) if "enable_invest" in raw else True
     return {
         "goal_mode": mode,
         "custom_goal_name": name,
         "custom_goal_amount": round(amt, 2),
         "modules": mods,
         "strategy_memo": memo,
+        "nav_order": nav_order,
+        "enable_invest": enable_invest,
     }
 
 
@@ -347,8 +366,14 @@ def recompute_fi_derived(data, cfg):
     spend_fi = round(base_spend + medical)
     annual_save = round(annual_income - base_spend)
     inf = float(fi.get("inflation", 0.025))
-    wr35 = float(fi.get("primary_wr", 0.035))
-    wr40 = float(fi.get("dynamic_wr", 0.04))
+    if not math.isfinite(inf) or inf <= -0.99:
+        inf = 0.025
+    wr35 = float(fi.get("primary_wr", 0.035) or 0.035)
+    if not math.isfinite(wr35) or wr35 <= 0:
+        wr35 = 0.035
+    wr40 = float(fi.get("dynamic_wr", 0.04) or 0.04)
+    if not math.isfinite(wr40) or wr40 <= 0:
+        wr40 = 0.04
     fi_target = round(spend_fi / wr35)
     fi_target_40 = round(spend_fi / wr40)
     rate = float(fi.get("real_return_rate", 0.036))
@@ -360,7 +385,7 @@ def recompute_fi_derived(data, cfg):
     fi_base = float(hero.get("fi_base", prj.get("balance", 0)))
 
     age35 = _fi_age_for(fi_target, fi_base, annual_save, repay, rate, start_age, 75)
-    end_age = max(55, min(65, (age35 + 2) if (age35 and age35 > 53) else 55))
+    end_age = max(start_age + 1, 55, min(65, (age35 + 2) if (age35 and age35 > 53) else 55))
     years_to_fi = max(1, (age35 or end_age) - start_age)
     fi_target_nominal = round(fi_target * ((1.0 + inf) ** years_to_fi))
 
@@ -422,13 +447,71 @@ def format_signal_note(sig):
     return note
 
 
+def _http_read_capped(req, timeout=8, max_bytes=2 * 1024 * 1024):
+    """带显式 close 与响应体积上限的 urlopen 读取。"""
+    resp = urllib.request.urlopen(req, timeout=timeout)
+    try:
+        data = resp.read(max_bytes + 1)
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+    if len(data) > max_bytes:
+        raise ValueError("远程响应体积超过上限")
+    return data
+
+
+def last_scheduled(today_d, day):
+    """最近一个已到期的“每月 day 号”（可能落在上个月），短月份自动夹紧到月末。"""
+    day_i = max(1, min(31, int(day)))
+    if today_d.day >= day_i:
+        last_d = calendar.monthrange(today_d.year, today_d.month)[1]
+        return today_d.replace(day=min(day_i, last_d))
+    prev = today_d.replace(day=1) - timedelta(days=1)
+    last_d = calendar.monthrange(prev.year, prev.month)[1]
+    return prev.replace(day=min(day_i, last_d))
+
+
+def compute_lot_yesterday_pnl(a, n1, n0, d0):
+    """按 lots 买入基准重算昨日收益并修剪过期 lots（原地更新 a['lots']）。"""
+    total_shares = float(a.get("shares") or 0)
+    lots = [
+        l for l in (a.get("lots") or [])
+        if l.get("date") and l["date"] >= d0 and l.get("shares") and l.get("nav")
+    ]
+    if lots:
+        a["lots"] = lots
+    else:
+        a.pop("lots", None)
+    lot_shares = sum(float(l["shares"]) for l in lots)
+    pnl = (total_shares - lot_shares) * (n1 - n0)
+    for l in lots:
+        if l["date"] == d0 and l.get("amount") is not None:
+            pnl += float(l["shares"]) * n1 - float(l["amount"])
+        else:
+            pnl += float(l["shares"]) * (n1 - float(l["nav"]))
+    return pnl
+
+
+def estimate_asset_value(a, quotes):
+    """盘中参考市值：已确认份额按指数涨跌估算，在途按本金。不写回权威 value。"""
+    shares = float(a.get("shares") or 0)
+    nav = a.get("nav")
+    nav_idx = a.get("nav_index")
+    idx = a.get("index")
+    pending = float(a.get("pending") or 0)
+    if shares and nav and nav_idx and idx and quotes.get(idx) and nav_idx > 0:
+        return round(shares * float(nav) * float(quotes[idx]) / float(nav_idx) + pending, 2)
+    return a.get("value")
+
+
 def fetch_fund_lsjz(code, page_size=20, timeout=8):
     """纯标准库抓取东财基金净值列表，返回按日期升序 [(fsrq_iso, nav_float), ...]。"""
     url = f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize={page_size}"
     req = urllib.request.Request(
         url, headers={"Referer": "http://fundf10.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
     )
-    j = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+    j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
     rows = []
     for r in (j.get("Data") or {}).get("LSJZList") or []:
         d, v = r.get("FSRQ"), r.get("DWJZ")
@@ -444,7 +527,7 @@ def fetch_tencent_quotes(codes, timeout=10):
         return {}
     url = "https://qt.gtimg.cn/q=" + ",".join(codes)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    raw = urllib.request.urlopen(req, timeout=timeout).read().decode("gbk", errors="replace")
+    raw = _http_read_capped(req, timeout=timeout).decode("gbk", errors="replace")
     out = {}
     for line in raw.strip().split("\n"):
         if "=" not in line:
@@ -464,7 +547,7 @@ def fetch_bond_10y_latest(timeout=8):
         "&st=SOLAR_DATE&sr=-1&p=1&ps=10&token=894050c76af8597a853f5b408b759f5d"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    j = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+    j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
     for row in (j.get("result") or {}).get("data") or []:
         v = row.get("EMM00166466")
         if v is not None and str(v).strip() != "":
@@ -515,13 +598,27 @@ def fetch_fund_info(code, timeout=6):
         f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code}"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    j = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+    j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
     d = j.get("Datas") or {}
     name = str(d.get("SHORTNAME") or d.get("FULLNAME") or "").strip()
     if not name:
         raise ValueError(f"未查到基金 {code} 的名称信息")
     ftype = str(d.get("FTYPE") or "").strip()
     meta = infer_fund_meta(name, ftype)
+    fee_rate = None
+    fee_rate_pct = None
+    for raw_r in (d.get("RATE"), d.get("SOURCERATE")):
+        s = str(raw_r or "").strip().replace("%", "").strip()
+        if not s or s == "--":
+            continue
+        try:
+            pct = float(s)
+            if math.isfinite(pct) and 0.0 <= pct < 10.0:
+                fee_rate_pct = round(pct, 4)
+                fee_rate = round(pct / 100.0, 6)
+                break
+        except (TypeError, ValueError):
+            continue
     return {
         "code": str(code),
         "name": name,
@@ -529,6 +626,8 @@ def fetch_fund_info(code, timeout=6):
         "category": meta["category"],
         "key": meta["key"],
         "index": meta["index"],
+        "fee_rate": fee_rate,
+        "fee_rate_pct": fee_rate_pct,
     }
 
 
@@ -541,7 +640,7 @@ def fetch_sp500_otc_limits(otc_specs, timeout=8):
             f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code}"
         )
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        j = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8"))
+        j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
         d = j.get("Datas") or {}
         if not d:
             return None

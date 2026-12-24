@@ -528,6 +528,77 @@ class ImportersTest(unittest.TestCase):
             self.assertEqual(plat2, imp.PLATFORM_BANK)
             self.assertEqual(len(rows2), 1)
 
+    def test_gbk_4000_boundary_and_bank_dir_and_nan(self):
+        import math
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            header = (
+                "支付宝交易记录明细查询\n"
+                "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,备注\n"
+            )
+            row = "2026-12-10 12:30:00,餐饮美食,测试商家甲乙丙,拿铁咖啡,支出,32.00,余额宝,交易成功,202612100009,\n"
+            buf = header.encode("gb18030")
+            # Pad so byte offset 4000 lands inside a 2-byte GBK Chinese character.
+            pad_len = 0
+            while len(buf) < 3999:
+                buf += "2026-12-01 08:00:00,日用百货,商店,纸巾,支出,10.00,余额,交易成功,PAD001,\n".encode("gb18030")
+                pad_len += 1
+            if len(buf) == 3999:
+                buf += "汉".encode("gb18030")
+            else:
+                buf = buf[:3999] + "汉".encode("gb18030") + b"\n"
+            buf += (row * 30).encode("gb18030")
+            ali_p = d / "alipay_gbk_big.csv"
+            ali_p.write_bytes(buf)
+            self.assertEqual(imp.detect_platform(ali_p), imp.PLATFORM_ALIPAY)
+
+            bank_csv = (
+                "交易日期,借贷标志,发生额,摘要,对方户名\n"
+                "2026-12-10 09:30,借方,100.00,消费,咖啡店\n"
+                "2026-12-11 10:15,贷方,500.00,转入,工资\n"
+                "2026-12-12 11:00,借方,NaN,异常1,测试\n"
+                "2026-12-13 11:00,借方,inf,异常2,测试\n"
+                "2026-12-14 12:00,,(50.00),括号负数,超市\n"
+            )
+            bp = d / "bank_dir.csv"
+            bp.write_text(bank_csv, encoding="utf-8-sig")
+            plat, rows, meta = imp.parse_file_with_meta(bp)
+            self.assertEqual(plat, imp.PLATFORM_BANK)
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(meta["skipped_invalid"], 2)
+            self.assertEqual(rows[0]["type"], "expense")
+            self.assertAlmostEqual(rows[0]["amount"], 100.0)
+            self.assertEqual(rows[1]["type"], "income")
+            self.assertAlmostEqual(rows[1]["amount"], 500.0)
+            self.assertEqual(rows[2]["type"], "expense")
+            self.assertAlmostEqual(rows[2]["amount"], 50.0)
+            for r in rows:
+                self.assertTrue(math.isfinite(r["amount"]))
+
+    def test_safe_archive_name_reserved_devices_and_xlsx_zip_bomb(self):
+        self.assertTrue(imp._safe_archive_name("CON.csv").startswith("_"))
+        self.assertTrue(imp._safe_archive_name("nul").startswith("_"))
+        self.assertEqual(imp._safe_archive_name("normal.csv"), "normal.csv")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("a.xml", b"ok")
+        with self.assertRaises(ValueError):
+            imp._check_xlsx_zip_limits(buf.getvalue(), max_members=0)
+        with self.assertRaises(ValueError):
+            imp._check_xlsx_zip_limits(buf.getvalue(), max_bytes=1)
+
+    def test_wechat_alipay_leading_empty_column_not_skipped(self):
+        wx_rows = [
+            ["微信支付账单明细"],
+            ["", "交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)", "支付方式", "当前状态", "交易单号", "备注"],
+            ["", "2026-12-10 12:00:00", "商户消费", "咖啡店", "美式", "支出", "¥18.00", "零钱", "支付成功", "WX123", ""],
+        ]
+        out = imp._wechat_from_rows(wx_rows)
+        self.assertEqual(len(out), 1)
+        self.assertAlmostEqual(out[0]["amount"], 18.0)
+
 
 if __name__ == "__main__":
     unittest.main()

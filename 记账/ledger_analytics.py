@@ -37,16 +37,17 @@ def rolling_cashflow(months=12):
     all_data = {m: _L._load_month_cached(m) for m in keys}
     salary_income = other_income = reimb_total = reimb_allow_total = repay_offset_total = expense = core_expense = non_core_expense = inv_buy = inv_sell = 0.0
     cats = {}
+    # 跨整个统计窗口预收集大额非核心消费，供跨月部分退款继承非核心桶
+    non_core_exps = [
+        t for mk in keys for t in all_data[mk]["transactions"]
+        if not t.get("dup_of")
+        and t["type"] == "expense"
+        and ((t.get("cat") or "其他") not in ("住房",) and float(t["amount"]) >= LARGE_NON_CORE_THRESHOLD
+             or (t.get("cat") or "其他") in NON_CORE_CATS)
+    ]
     for m in keys:
         m_raw_reimb = 0.0
         txns = [t for t in all_data[m]["transactions"] if not t.get("dup_of")]
-        # 记录窗口内大额非核心消费，供同商户/同分类部分退款继承非核心桶
-        non_core_exps = [
-            t for t in txns
-            if t["type"] == "expense"
-            and ((t.get("cat") or "其他") not in ("住房",) and float(t["amount"]) >= LARGE_NON_CORE_THRESHOLD
-                 or (t.get("cat") or "其他") in NON_CORE_CATS)
-        ]
         for t in txns:
             typ, amt = t["type"], float(t["amount"])
             if typ == "income":
@@ -124,7 +125,7 @@ def rolling_cashflow(months=12):
     avg_in, avg_exp = income_net / n, expense_net / n
     core_avg = round(core_expense_net / n, 2)
     thresh = _L._core_spend_threshold()
-    core_alert = bool(n >= 3 and core_avg > thresh)
+    core_alert = bool(n >= 3 and thresh > 0 and core_avg > thresh)
     core_note = (f"近 {n} 个月核心消费月均 ¥{core_avg:,.0f} > ¥{thresh:,.0f}，建议重算 FI 支出基线"
                  if core_alert else "")
     return {
@@ -222,7 +223,7 @@ def dashboard_cashflow(months=12):
     for cat, amt in (cf.get("categories") or {}).items():
         cats[EXPENSE_MAP.get(cat, "娱乐/医疗/其他")] += amt
     cf["expenses"] = sorted(
-        [{"name": k, "value": round(v / n * 12, 2)} for k, v in cats.items() if abs(v) > 0.004],
+        [{"name": k, "value": round(v / n * 12, 2)} for k, v in cats.items() if v > 0.004],
         key=lambda x: -x["value"],
     )
     cf["note"] = (f"按已导入 {n} 个月折算；满 12 个月后改为真实 12 个月合计"

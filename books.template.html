@@ -11,18 +11,21 @@
 <body>
 <nav class="sidebar">
   <div class="brand"><i class="brand-mark"><svg viewBox="12 14 40 36" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><polygon points="31.5,15.5 40.2,31 35.4,38.2 28.8,26.8" fill="var(--lg2)"/><polygon points="13,49 31.5,15.5 36.2,24 22.4,49" fill="var(--lg1)"/><polygon points="27.4,49 31.8,41 38.2,41 42.4,49" fill="var(--lg3)"/><polygon points="38.2,41 42.8,34.4 50.6,49 42.4,49" fill="var(--lg4)"/></svg></i><span class="brand-text"><span class="brand-wordmark" aria-label="Prisvest"><svg viewBox="0 0 148 26" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" d="M0 4H10.6L14 7.4V11.6L10.6 15H2.8V22H0ZM2.8 6.8V12.2H9.6L11.2 10.6V8.4L9.6 6.8Z" fill="var(--lg1)"/><path fill-rule="evenodd" d="M20 4H30.6L34 7.4V11.6L30.6 15H22.8V22H20ZM22.8 6.8V12.2H29.6L31.2 10.6V8.4L29.6 6.8ZM28.2 14.8H31.2L34.5 22H31.4Z" fill="var(--lg1)"/><path d="M41 4H43.8V22H41Z" fill="var(--lg1)"/><path d="M52.8 4H64V6.8H53.6L52.8 7.6V10.8L53.6 11.6H61.2L64 14.4V19.2L61.2 22H50V19.2H60.4L61.2 18.4V15.2L60.4 14.4H52.8L50 11.6V6.8Z" fill="var(--lg1)"/><polygon points="84,4 87,4 80,22 77,22" fill="var(--lg2)"/><polygon points="70,4 73,4 80,22 77,22" fill="var(--lg1)"/><path d="M93 4H105.5V6.8H95.8V11.6H103.5V14.4H95.8V19.2H105.5V22H93Z" fill="var(--lg1)"/><path d="M114.8 4H126V6.8H115.6L114.8 7.6V10.8L115.6 11.6H123.2L126 14.4V19.2L123.2 22H112V19.2H122.4L123.2 18.4V15.2L122.4 14.4H114.8L112 11.6V6.8Z" fill="var(--lg1)"/><path d="M132 4H146.5V6.8H140.65V22H137.85V6.8H132Z" fill="var(--lg1)"/></svg></span></span></div>
-  <a href="/invest">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M3 4v16h18"/><path d="M7 15l4-5 3 3 6-7"/></svg>
-    <span>投资</span>
-    <span class="nav-badge" id="navInvestBadge" hidden></span>
-  </a>
-  <a href="/books" class="on">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v4h4M9 11h6M9 15h4"/></svg>
-    <span>记账</span>
-    <span class="nav-badge" id="navBooksBadge" hidden></span>
-  </a>
+  <div class="nav-list" id="navList">
+    <a href="/invest" data-nav="invest" draggable="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M3 4v16h18"/><path d="M7 15l4-5 3 3 6-7"/></svg>
+      <span>投资</span>
+      <span class="nav-badge" id="navInvestBadge" hidden></span>
+    </a>
+    <a href="/books" class="on" data-nav="books" draggable="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v4h4M9 11h6M9 15h4"/></svg>
+      <span>记账</span>
+      <span class="nav-badge" id="navBooksBadge" hidden></span>
+    </a>
+  </div>
   <div class="sidebar-foot">
     <div class="status-line" id="sideStatus" title="点击查看数据状态与快捷键 (?)"><i class="status-dot"></i><span>—</span></div>
+    <button id="appSettingsBtn" type="button" title="启用投资模块、默认首页与外观主题"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg><span class="btn-label">设置</span></button>
     <button id="backupModalBtn" type="button" title="导出或恢复全应用本地数据备份"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M4 6c0-1.66 3.58-3 8-3s8 1.34 8 3-3.58 3-8 3-8-1.34-8-3z"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6"/><path d="M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg><span class="btn-label">数据备份</span></button>
     <button id="updateBtn" type="button" title="检查软件更新"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 20h14"/></svg><span class="btn-label" id="updLbl">检查更新</span><i class="upd-dot" id="updDot" hidden></i></button>
     <button id="privacyBtn" type="button" title="防肩窥：模糊页面金额，不限制数据导出 (P)"><svg class="ico-priv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg><span class="btn-label">隐私</span><kbd class="nav-kbd">P</kbd></button>
@@ -57,7 +60,7 @@
     <div class="empty-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></div>
     <b>还没有记账数据</b>
     <p>首次使用建议先导入<strong style="color:var(--ink)">过去一年</strong>的微信 / 支付宝 / 银行卡账单，再按月增量补充。支持 CSV / XLSX / PDF / 加密 ZIP。</p>
-    <button type="button" class="primary" onclick="document.getElementById('importBtn').click()">导入账单</button>
+    <button type="button" class="primary" id="emptyImportBtn">导入账单</button>
   </section>
 
   <section class="kpis" id="kpis" hidden>
@@ -155,11 +158,11 @@
       <table>
         <thead><tr>
           <th class="chk-col"><input type="checkbox" id="selAll" aria-label="全选当前显示"></th>
-          <th style="width:64px">日期</th><th style="width:104px">分类</th>
-          <th>商家</th><th>商品 / 说明</th><th style="width:80px">平台</th>
-          <th style="width:130px">支付方式</th>
-          <th class="num" id="amountTh" style="width:96px;cursor:pointer" title="点击切换金额排序">金额<span id="amountArrow" style="font-size:10px;color:var(--ink3)"></span></th>
-          <th style="width:98px">状态</th>
+          <th style="width:60px">日期</th><th style="width:96px">分类</th>
+          <th>商家</th><th>商品 / 说明</th><th style="width:76px">平台</th>
+          <th style="width:104px">支付方式</th>
+          <th class="num" id="amountTh" style="width:92px;cursor:pointer" title="点击切换金额排序">金额<span id="amountArrow" style="font-size:10px;color:var(--ink3)"></span></th>
+          <th style="width:88px">状态</th>
         </tr></thead>
         <tbody id="txnBody"></tbody>
       </table>
@@ -341,7 +344,7 @@
             <select id="ruleCatSel" aria-label="选择分类"></select>
             <button type="button" id="ruleAddBtn" class="primary">添加 / 更新</button>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:6px"><input type="checkbox" id="ruleApplyChk"> 同时刷新历史未手动改过的匹配流水</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:6px"><input type="checkbox" id="ruleApplyChk"> 同时刷新历史未手动改过的匹配流水<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="仅重算自动分类的历史记录；你在表格里手动改过分类的账单不会被覆盖。">?</span></label>
           <div class="rules-search-row">
             <input type="text" id="rulesSearch" placeholder="搜索已保存规则…">
             <span id="rulesCount" style="font-size:12px;color:var(--ink3);white-space:nowrap"></span>
@@ -354,7 +357,7 @@
             <input type="text" id="swKwInput" placeholder="输入关键词（如 某某存钱罐）">
             <button type="button" id="swAddBtn" class="primary">添加</button>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:8px"><input type="checkbox" id="swApplyChk"> 同时将历史未手动改过的匹配流水转为内部划转</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-bottom:8px"><input type="checkbox" id="swApplyChk"> 同时将历史未手动改过的匹配流水转为内部划转<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="内部划转（如余额宝、小荷包、信用卡还款、自转卡）只记录资金搬家，不计入消费和收入统计。">?</span></label>
           <div class="sw-tags" id="swList"></div>
         </div>
       </div>

@@ -637,7 +637,7 @@ resetWhatIf();
   const el=document.getElementById('postChart');
   if(!el) return;
   const PF = RULES.post_fi || {switch_age:60, end_age:85, early_rate:0.035, late_rate:0.12};
-  const FI=h.fi_target, R=prj.rate, START=fiAge(FI) || PF.start_age || 45, END=Math.max(START+1, PF.end_age || 85), SWITCH=PF.switch_age || 60;
+  const FI=Number(h.fi_target)||0, R=Number(prj.rate)||0, START=fiAge(FI) || PF.start_age || 45, END=Math.max(START+1, PF.end_age || 85), SWITCH=PF.switch_age || 60;
   const SPEND = h.spend_fi || (DATA.cashflow && DATA.cashflow.spend) || 60000;
   const earlyPct=+(PF.early_rate*100).toFixed(1), latePct=+(PF.late_rate*100).toFixed(1);
   const ph=document.getElementById('postHint');
@@ -712,12 +712,12 @@ resetWhatIf();
   const mcPost = DATA.fi_mc;
   let survTxt = '';
   if(mcPost && mcPost.survival_35 != null){
-    const rw = mcPost.ret_weights || '60/40';
-    const gl35 = mcPost.survival_35_glide != null ? `${mcPost.survival_35_glide}%/${(mcPost.full&&mcPost.full.survival_35_glide)||'—'}%` : null;
-    const gl40 = mcPost.survival_40_dyn_glide != null ? `${mcPost.survival_40_dyn_glide}%/${(mcPost.full&&mcPost.full.survival_40_dyn_glide)||'—'}%` : null;
+    const rw = esc(mcPost.ret_weights || '60/40');
+    const gl35 = mcPost.survival_35_glide != null ? esc(`${mcPost.survival_35_glide}%/${(mcPost.full&&mcPost.full.survival_35_glide)||'—'}%`) : null;
+    const gl40 = mcPost.survival_40_dyn_glide != null ? esc(`${mcPost.survival_40_dyn_glide}%/${(mcPost.full&&mcPost.full.survival_40_dyn_glide)||'—'}%`) : null;
     survTxt = gl35
-      ? ` ｜ ${END}岁存活率（${rw}退休滑行，2009+/全历史）：3.5% ${gl35}；4%动态 ${gl40}（若硬扛${mcPost.weights||'90/10'}：${mcPost.survival_35}%/${(mcPost.full&&mcPost.full.survival_35)||'—'}%）`
-      : ` ｜ ${END}岁历史存活率（2009+/全历史）：3.5% ${mcPost.survival_35}%/${(mcPost.full&&mcPost.full.survival_35)||'—'}%；4%动态 ${mcPost.survival_40_dyn}%/${(mcPost.full&&mcPost.full.survival_40_dyn)||'—'}%`;
+      ? ` ｜ ${END}岁存活率（${rw}退休滑行，2009+/全历史）：3.5% ${gl35}；4%动态 ${gl40}（若硬扛${esc(mcPost.weights||'90/10')}：${esc(mcPost.survival_35)}%/${esc((mcPost.full&&mcPost.full.survival_35)||'—')}%）`
+      : ` ｜ ${END}岁历史存活率（2009+/全历史）：3.5% ${esc(mcPost.survival_35)}%/${esc((mcPost.full&&mcPost.full.survival_35)||'—')}%；4%动态 ${esc(mcPost.survival_40_dyn)}%/${esc((mcPost.full&&mcPost.full.survival_40_dyn)||'—')}%`;
   }
   document.getElementById('postNote').innerHTML =
     `<span style="color:var(--s1)">■</span> 固定支出 ¥${fmt(SPEND)}/年：${END} 岁 ¥${fmt(k90)}　` +

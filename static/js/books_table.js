@@ -80,7 +80,7 @@ function txnRowHtml(t, idx) {
     <td class="chk-col">${chk}</td>
     <td class="date">${esc(fmtDate(t.date))}</td>
     <td>${catCellHtml(t)}</td>
-    <td class="merchant" title="${esc(t.merchant)}">${esc(t.merchant)}</td>
+    <td class="merchant" title="${esc(t.merchant)}"><span class="m-txt">${esc(t.merchant)}</span></td>
     <td><div class="desc-line"><span class="desc-txt" title="${esc(t.desc)}">${esc(t.desc)}</span>${noteTagHtml(t)}</div></td>
     <td class="plat">${esc(t.platform)}</td>
     <td class="plat" title="${esc(t.pay)}">${esc(t.pay)}</td>
@@ -131,7 +131,11 @@ function syncBulkBar() {
 function exportFilteredCsv() {
   const rows = state.tableRows || [];
   if (!rows.length) { toast('当前无明细可导出'); return; }
-  const q = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+  const q = v => {
+    let s = String(v == null ? '' : v);
+    if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(?:\.\d+)?$/.test(s)) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  };
   const lines = ['日期,时间,类型,分类,商家,商品/说明,平台,支付方式,金额,状态,备注'];
   for (const t of rows) {
     lines.push([t.date, t.time, t.type, t.cat, t.merchant, t.desc, t.platform, t.pay, t.amount, t.status, t.note].map(q).join(','));
@@ -153,6 +157,24 @@ function renderTable() {
   const body = $('#txnBody');
   state.tableRows = rows;
   state.renderedCount = 0;
+  if (state.selected.size) {
+    const visKeys = new Set();
+    for (const t of rows) {
+      if (!t.dup_of) visKeys.add(`${(t.date || '').slice(0, 7)}|${t.id}`);
+    }
+    for (const k of Array.from(state.selected.keys())) {
+      if (!visKeys.has(k)) state.selected.delete(k);
+    }
+    const sa = $('#selAll');
+    if (sa) {
+      const selectableCount = visKeys.size;
+      sa.checked = selectableCount > 0 && state.selected.size === selectableCount;
+    }
+    syncBulkBar();
+  } else {
+    const sa = $('#selAll');
+    if (sa) sa.checked = false;
+  }
   body.innerHTML = '';
   appendTableChunk();
 
@@ -201,6 +223,27 @@ function drawerRowHtml(t) {
   </tr>`;
 }
 
+const DRAWER_PAGE_SIZE = 120;
+function appendDrawerChunk() {
+  const tbody = $('#drawerTbody');
+  const rows = state.drawerRows || [];
+  if (!tbody) return;
+  const start = state.drawerRendered || 0;
+  if (start >= rows.length) return;
+  const end = Math.min(rows.length, start + DRAWER_PAGE_SIZE);
+  const oldMore = $('#drawerMoreRow');
+  if (oldMore) oldMore.remove();
+  let html = '';
+  for (let i = start; i < end; i++) html += drawerRowHtml(rows[i]);
+  state.drawerRendered = end;
+  if (end < rows.length) {
+    html += `<tr class="load-more-row" id="drawerMoreRow"><td colspan="5">已显示 ${end} / ${rows.length} 笔 · 点击加载更多</td></tr>`;
+  }
+  tbody.insertAdjacentHTML('beforeend', html);
+  const moreRow = $('#drawerMoreRow');
+  if (moreRow) moreRow.addEventListener('click', appendDrawerChunk);
+}
+
 function openDrawer(opts) {
   const d = state.data;
   if (!d) return;
@@ -230,9 +273,12 @@ function openDrawer(opts) {
   } else {
     $('#drawerInfo').textContent = `${rows.length} 笔${rows.length !== counted.length ? `（含已核对 ${rows.length - counted.length}）` : ''} · 净支出 ${money(net)}${inc > 0 ? ` · 收入 ${money(inc)}` : ''}${reimbAmt > 0 ? ` · 差旅报销 ${money(reimbAmt)}` : ''}${offsetAmt > 0 ? ` · 代付回款 ${money(offsetAmt)}` : ''}`;
   }
+  state.drawerRows = rows;
+  state.drawerRendered = 0;
   $('#drawerBody').innerHTML = rows.length
-    ? `<table><thead><tr><th style="width:56px">日期</th><th style="width:100px">分类</th><th>商家 / 说明</th><th class="num" style="width:88px;text-align:right">金额</th><th style="width:76px">状态</th></tr></thead><tbody>${rows.map(t => drawerRowHtml(t)).join('')}</tbody></table>`
+    ? `<table><thead><tr><th style="width:56px">日期</th><th style="width:100px">分类</th><th>商家 / 说明</th><th class="num" style="width:88px;text-align:right">金额</th><th style="width:76px">状态</th></tr></thead><tbody id="drawerTbody"></tbody></table>`
     : '<p class="note" style="margin-top:18px">没有匹配的流水。</p>';
+  if (rows.length) appendDrawerChunk();
   $('#drawerMask').classList.add('open');
   $('#drawer').classList.add('open');
   $('#drawer').setAttribute('aria-hidden', 'false');

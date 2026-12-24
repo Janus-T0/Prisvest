@@ -108,12 +108,15 @@ def handle_import_upload(req, ledger, sync_cashflow_actual):
                     raise ValueError("文件参数格式无效")
                 raw_name = str(item.get("name") or "").strip()
                 safe_name = Path(raw_name.replace("\\", "/")).name
+                safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", safe_name).strip(". ")
+                if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", safe_name, re.IGNORECASE):
+                    safe_name = "_" + safe_name
                 ext = Path(safe_name).suffix.lower()
                 if not safe_name or safe_name in (".", "..") or ext not in _UPLOAD_ALLOWED_EXTS:
                     raise ValueError(f"不支持的文件格式：{safe_name or raw_name}")
-                b64 = str(item.get("data_b64") or "")
+                b64 = str(item.get("data_b64") or "").strip()
                 try:
-                    data = base64.b64decode(b64, validate=False)
+                    data = base64.b64decode(b64, validate=True)
                 except Exception:
                     raise ValueError(f"文件数据损坏：{safe_name}")
                 total_bytes += len(data)
@@ -153,7 +156,8 @@ def _read_zip_member_capped(zf, info, max_bytes):
 def _sanitize_mail_config(raw_cfg):
     """移除邮箱同步配置中的 DPAPI 授权码密文与发件人账单密码，避免备份包泄露凭据。"""
     cfg = copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
-    cfg.pop("sender_passwords", None)
+    for k in ("sender_passwords", "secret_dpapi", "auth_code", "password"):
+        cfg.pop(k, None)
     accounts = []
     for acc in (cfg.get("accounts") or []):
         if isinstance(acc, dict):
@@ -164,64 +168,69 @@ def _sanitize_mail_config(raw_cfg):
     return cfg
 
 
-def build_sanitized_backup_zip(root_dir, ledger_mod=None, mail_cfg_path=None):
+def build_sanitized_backup_zip(root_dir, ledger_mod=None, mail_cfg_path=None, data_lock=None):
     """打包本地核心数据为 ZIP 字节流，自动排除邮箱授权码和账单密码等敏感凭据。"""
     root = Path(root_dir)
     buf = io.BytesIO()
     included = []
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        candidates = [
-            (root / "data.json", "data.json"),
-            (root / "models" / "config.json", "models/config.json"),
-        ]
-        if ledger_mod is not None:
-            rules_p = Path(ledger_mod.RULES_PATH)
-            data_dir = Path(ledger_mod.DATA)
-            base_dir = Path(ledger_mod.BASE)
-        else:
-            base_dir = root / "记账"
-            rules_p = base_dir / "rules.json"
-            data_dir = base_dir / "data"
-        candidates.append((rules_p, "记账/rules.json"))
+    with contextlib.ExitStack() as stack:
+        if data_lock is not None:
+            stack.enter_context(data_lock)
+        if ledger_mod is not None and getattr(ledger_mod, "_WRITE_LOCK", None) is not None:
+            stack.enter_context(ledger_mod._WRITE_LOCK)
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            candidates = [
+                (root / "data.json", "data.json"),
+                (root / "models" / "config.json", "models/config.json"),
+            ]
+            if ledger_mod is not None:
+                rules_p = Path(ledger_mod.RULES_PATH)
+                data_dir = Path(ledger_mod.DATA)
+                base_dir = Path(ledger_mod.BASE)
+            else:
+                base_dir = root / "记账"
+                rules_p = base_dir / "rules.json"
+                data_dir = base_dir / "data"
+            candidates.append((rules_p, "记账/rules.json"))
 
-        for src, arc in candidates:
-            if src.exists() and src.is_file():
-                zf.write(src, arc)
-                included.append(arc)
-
-        if data_dir.exists():
-            for p in sorted(data_dir.glob("*.json")):
-                if p.is_file() and p.stem[:4].isdigit():
-                    arc = f"记账/data/{p.name}"
-                    zf.write(p, arc)
+            for src, arc in candidates:
+                if src.exists() and src.is_file():
+                    zf.write(src, arc)
                     included.append(arc)
 
-        mail_cfg_p = None
-        if mail_cfg_path is not None and Path(mail_cfg_path).is_file():
-            mail_cfg_p = Path(mail_cfg_path)
-        elif os.environ.get("PRISVEST_MAIL_DIR"):
-            env_mc = Path(os.environ["PRISVEST_MAIL_DIR"]) / "config.json"
-            if env_mc.is_file():
-                mail_cfg_p = env_mc
-        if mail_cfg_p is None:
-            mail_cfg_p = base_dir / "mail_sync_config.json"
-        if mail_cfg_p.exists() and mail_cfg_p.is_file():
-            try:
-                raw_mc = json.loads(mail_cfg_p.read_text(encoding="utf-8"))
-                sanitized = _sanitize_mail_config(raw_mc)
-                arc = "记账/mail_sync_config.sanitized.json"
-                zf.writestr(arc, json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n")
-                included.append(arc)
-            except Exception:
-                pass
+            if data_dir.exists():
+                for p in sorted(data_dir.glob("*.json")):
+                    if p.is_file() and p.stem[:4].isdigit():
+                        arc = f"记账/data/{p.name}"
+                        zf.write(p, arc)
+                        included.append(arc)
 
-        manifest = {
-            "app": "Prisvest",
-            "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "files": included,
-            "excluded_credentials": ["secret_dpapi", "sender_passwords", "auth_code"],
-        }
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+            mail_cfg_p = None
+            if mail_cfg_path is not None and Path(mail_cfg_path).is_file():
+                mail_cfg_p = Path(mail_cfg_path)
+            elif os.environ.get("PRISVEST_MAIL_DIR"):
+                env_mc = Path(os.environ["PRISVEST_MAIL_DIR"]) / "config.json"
+                if env_mc.is_file():
+                    mail_cfg_p = env_mc
+            if mail_cfg_p is None:
+                mail_cfg_p = base_dir / "mail_sync_config.json"
+            if mail_cfg_p.exists() and mail_cfg_p.is_file():
+                try:
+                    raw_mc = json.loads(mail_cfg_p.read_text(encoding="utf-8"))
+                    sanitized = _sanitize_mail_config(raw_mc)
+                    arc = "记账/mail_sync_config.sanitized.json"
+                    zf.writestr(arc, json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n")
+                    included.append(arc)
+                except Exception:
+                    pass
+
+            manifest = {
+                "app": "Prisvest",
+                "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "files": included,
+                "excluded_credentials": ["secret_dpapi", "sender_passwords", "auth_code"],
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return buf.getvalue()
 
 
@@ -337,29 +346,64 @@ def restore_sanitized_backup_zip(zip_bytes, root_dir, ledger_mod=None, backup_ba
     backup_root = bdir / f"pre_restore_{ts}"
     backed_up = False
     restored = []
+    restore_month_names = {Path(arc).name for arc, _, _ in pending if _MONTH_ARCHIVE_RE.match(arc)}
+    should_prune_months = bool(restore_month_names) or any(arc == "记账/rules.json" for arc, _, _ in pending)
     with contextlib.ExitStack() as stack:
         if data_lock is not None:
             stack.enter_context(data_lock)
         if ledger_mod is not None and getattr(ledger_mod, "_WRITE_LOCK", None) is not None:
             stack.enter_context(ledger_mod._WRITE_LOCK)
-        for arc, target, parsed in pending:
-            if target.exists() and target.is_file():
-                bak_dest = backup_root / arc
-                bak_dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, bak_dest)
-                backed_up = True
-            _atomic_write_json_file(target, parsed)
-            restored.append(arc)
-
-        if ledger_mod is not None:
-            mc = getattr(ledger_mod, "_MONTH_CACHE", None)
-            if isinstance(mc, dict):
-                mc.clear()
-            for cache_name in ("_RULES_CACHE", "_TREND_CACHE"):
-                c = getattr(ledger_mod, cache_name, None)
-                if isinstance(c, dict):
-                    c["key"] = None
-                    c["value"] = None
+        written_targets = []
+        removed_extra_months = []
+        try:
+            for arc, target, parsed in pending:
+                bak_dest = None
+                if target.exists() and target.is_file():
+                    bak_dest = backup_root / arc
+                    bak_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, bak_dest)
+                    backed_up = True
+                written_targets.append((target, bak_dest))
+                _atomic_write_json_file(target, parsed)
+                restored.append(arc)
+            if should_prune_months and data_dir.exists():
+                for p in sorted(data_dir.glob("*.json")):
+                    if p.is_file() and re.fullmatch(r"\d{4}-\d{2}", p.stem) and p.name not in restore_month_names:
+                        bak_dest = backup_root / "记账" / "data" / p.name
+                        bak_dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, bak_dest)
+                        backed_up = True
+                        p.unlink()
+                        removed_extra_months.append((p, bak_dest))
+        except Exception:
+            for orig_p, bak_p in reversed(removed_extra_months):
+                try:
+                    if bak_p.exists():
+                        orig_p.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(bak_p, orig_p)
+                except OSError:
+                    pass
+            for target, bak_p in reversed(written_targets):
+                try:
+                    if bak_p is not None and bak_p.exists():
+                        shutil.copy2(bak_p, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if ledger_mod is not None:
+                clock = getattr(ledger_mod, "_CACHE_LOCK", None)
+                with (clock if clock is not None else contextlib.nullcontext()):
+                    mc = getattr(ledger_mod, "_MONTH_CACHE", None)
+                    if isinstance(mc, dict):
+                        mc.clear()
+                    for cache_name in ("_RULES_CACHE", "_TREND_CACHE"):
+                        c = getattr(ledger_mod, cache_name, None)
+                        if isinstance(c, dict):
+                            c["key"] = None
+                            c["value"] = None
 
     mail_shells_restored = 0
     target_mail_cfg = None
@@ -371,13 +415,18 @@ def restore_sanitized_backup_zip(zip_bytes, root_dir, ledger_mod=None, backup_ba
         src_accounts = sanitized_mail_cfg.get("accounts") or []
         if isinstance(src_accounts, list) and src_accounts:
             has_local_accounts = False
+            skip_mail_restore = False
+            existing_sender_passwords = {}
             if target_mail_cfg.exists() and target_mail_cfg.is_file():
                 try:
                     cur_mc = json.loads(target_mail_cfg.read_text(encoding="utf-8"))
-                    has_local_accounts = bool(isinstance(cur_mc, dict) and (cur_mc.get("accounts") or []))
+                    if isinstance(cur_mc, dict):
+                        has_local_accounts = bool(cur_mc.get("accounts") or [])
+                        if isinstance(cur_mc.get("sender_passwords"), dict):
+                            existing_sender_passwords = cur_mc["sender_passwords"]
                 except Exception:
-                    has_local_accounts = False
-            if not has_local_accounts:
+                    skip_mail_restore = True
+            if not has_local_accounts and not skip_mail_restore:
                 shells = []
                 for acc in src_accounts:
                     if isinstance(acc, dict) and acc.get("email"):
@@ -388,7 +437,7 @@ def restore_sanitized_backup_zip(zip_bytes, root_dir, ledger_mod=None, backup_ba
                     shell_cfg = {
                         "version": 2,
                         "accounts": shells,
-                        "sender_passwords": {},
+                        "sender_passwords": existing_sender_passwords,
                         "updated_at": datetime.now().isoformat(timespec="seconds"),
                     }
                     _atomic_write_json_file(target_mail_cfg, shell_cfg)
@@ -404,7 +453,7 @@ def restore_sanitized_backup_zip(zip_bytes, root_dir, ledger_mod=None, backup_ba
     }
 
 
-def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mail_sync=None):
+def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mail_sync=None, data_lock=None):
     if path == "/api/books/summary":
         if ledger is None:
             handler._json({"ok": False, "err": "记账模块未加载"}, 500)
@@ -420,8 +469,13 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
             res["sidebar_badges"] = get_sidebar_badges()
             if data_path.exists() and hasattr(ledger, "investment_reconcile"):
                 try:
-                    dca = json.loads(data_path.read_text(encoding="utf-8")).get("dca")
-                    res["reconcile_alert"] = ledger.investment_reconcile(dca, month=month)
+                    d_obj = json.loads(data_path.read_text(encoding="utf-8"))
+                    rec = ledger.investment_reconcile(d_obj.get("dca"), month=month)
+                    dismissed = str(d_obj.get("reconcile_dismissed_month") or "")
+                    if rec and rec.get("alert") and dismissed and rec.get("month") and str(rec["month"]) <= dismissed:
+                        rec["alert"] = False
+                        rec["dismissed"] = True
+                    res["reconcile_alert"] = rec
                 except Exception:
                     pass
             handler._json(res)
@@ -444,8 +498,13 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
             res["sidebar_badges"] = get_sidebar_badges()
             if data_path.exists() and hasattr(ledger, "investment_reconcile"):
                 try:
-                    dca = json.loads(data_path.read_text(encoding="utf-8")).get("dca")
-                    res["reconcile_alert"] = ledger.investment_reconcile(dca, month=res.get("month"))
+                    d_obj = json.loads(data_path.read_text(encoding="utf-8"))
+                    rec = ledger.investment_reconcile(d_obj.get("dca"), month=res.get("month"))
+                    dismissed = str(d_obj.get("reconcile_dismissed_month") or "")
+                    if rec and rec.get("alert") and dismissed and rec.get("month") and str(rec["month"]) <= dismissed:
+                        rec["alert"] = False
+                        rec["dismissed"] = True
+                    res["reconcile_alert"] = rec
                 except Exception:
                     pass
             handler._json(res)
@@ -483,7 +542,7 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
     if path == "/api/backup/export":
         try:
             mail_cfg_p = mail_sync.config_path() if mail_sync is not None and hasattr(mail_sync, "config_path") else None
-            zip_bytes = build_sanitized_backup_zip(data_path.parent, ledger, mail_cfg_path=mail_cfg_p)
+            zip_bytes = build_sanitized_backup_zip(data_path.parent, ledger, mail_cfg_path=mail_cfg_p, data_lock=data_lock)
             fname = f"prisvest_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
             handler.send_response(200)
             handler.send_header("Content-Type", "application/zip")
@@ -499,7 +558,7 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
     return False
 
 
-def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=None, mail_sync=None):
+def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=None, mail_sync=None, ensure_initialized=None):
     if path == "/api/books/txn":
         if ledger is None:
             handler._json({"ok": False, "err": "记账模块未加载"}, 500)
@@ -735,6 +794,8 @@ def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=Non
             out = restore_sanitized_backup_zip(body, root_dir, ledger_mod=ledger, data_lock=data_lock, mail_cfg_path=mail_cfg_p)
             if any(a.startswith("记账/") for a in (out.get("restored") or [])):
                 sync_cashflow_actual()
+            if callable(ensure_initialized):
+                ensure_initialized()
             handler._json(out)
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)

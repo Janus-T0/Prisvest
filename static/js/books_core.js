@@ -65,6 +65,15 @@ async function fetchCachedJson(url) {
   return d;
 }
 
+function clearSelection() {
+  state.selected.clear();
+  state.lastChkIdx = -1;
+  const sa = $('#selAll');
+  if (sa) sa.checked = false;
+  document.querySelectorAll('#txnBody .row-chk').forEach(c => { c.checked = false; });
+  if (typeof syncBulkBar === 'function') syncBulkBar();
+}
+
 async function load(month) {
   const seq = ++loadSeq;
   try {
@@ -78,6 +87,7 @@ async function load(month) {
     state.allMonths = data.months || [];
     state.rangeStart = data.month;
     state.rangeEnd = data.month;
+    clearSelection();
     renderAll();
   } catch (e) {
     if (seq === loadSeq) toast('加载失败：' + e.message);
@@ -104,6 +114,7 @@ async function loadRange(start, end) {
     state.allMonths = d.months || state.allMonths;
     state.rangeStart = d.range_start || picked[0];
     state.rangeEnd = d.range_end || picked[picked.length - 1];
+    clearSelection();
     renderAll();
   } catch (err) {
     if (seq === loadSeq) toast('加载失败：' + err.message);
@@ -316,7 +327,28 @@ function renderInvestment(d) {
   }
   if (rec && rec.alert && rec.message) {
     recEl.hidden = false;
-    recEl.textContent = rec.message;
+    recEl.innerHTML = `<span>${esc(rec.message)}</span><button type="button" class="btn-mini" id="invRecDismissBtn" title="关闭本月对账提醒，下个新账单月若再有偏差仍会提示" style="margin-left:auto;flex:none">忽略本月</button>`;
+    const dBtn = recEl.querySelector('#invRecDismissBtn');
+    if (dBtn) {
+      dBtn.addEventListener('click', async () => {
+        dBtn.disabled = true;
+        try {
+          const res = await fetch('/api/reconcile/dismiss', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ month: rec.month || '' }),
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '操作失败');
+          recEl.hidden = true;
+          if (typeof apiCache !== 'undefined' && apiCache.clear) apiCache.clear();
+          toast('已忽略本月对账提醒');
+        } catch (err) {
+          dBtn.disabled = false;
+          toast('操作失败：' + (err.message || err));
+        }
+      });
+    }
   } else {
     recEl.hidden = true;
   }
@@ -333,7 +365,7 @@ function renderInvestment(d) {
     return `<tr>
       <td class="date">${esc(fmtDate(t.date))}</td>
       <td><span class="chip">${kinds[t.kind] || '其他'}</span></td>
-      <td class="merchant">${esc(t.merchant)}</td>
+      <td class="merchant" title="${esc(t.merchant)}"><span class="m-txt">${esc(t.merchant)}</span></td>
       <td class="desc" title="${esc(t.desc)}">${esc(t.desc)}</td>
       <td class="plat">${esc(t.platform)}</td>
       <td class="num ${cls}">${sign}${money(t.amount)}</td>

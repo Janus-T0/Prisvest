@@ -28,7 +28,8 @@
       "stress_test": false,
       "strategy_notes": false
     },
-    "strategy_memo": ""
+    "strategy_memo": "",
+    "nav_order": ["invest", "books"]
   },
   "monthly": {
     "base_equity": 2500,

@@ -7,6 +7,7 @@
 3. 历史月度 Bootstrap 置信带（P25/P50/P75）与 85 岁存活率（支持 --write-data 写入 ../data.json）
 """
 import json
+import os
 import random
 import sys
 from pathlib import Path
@@ -20,10 +21,11 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 import market_data  # noqa: E402
-from safeio import atomic_write_json, load_json_with_example, recompute_fi_derived  # noqa: E402
+from safeio import atomic_write_json, file_lock, load_json_with_example, recompute_fi_derived  # noqa: E402
 
-DATA_JSON = BASE.parent / "data.json"
-CFG = load_json_with_example(BASE / "config.json")
+ROOT = Path(os.environ["FINANCE_ROOT"]) if os.environ.get("FINANCE_ROOT") else BASE.parent
+DATA_JSON = ROOT / "data.json"
+CFG = load_json_with_example(ROOT / "models" / "config.json")
 EQ_MONTHLY = int(CFG["monthly"].get("base_equity", 3500))
 BOND_MONTHLY = int(CFG["monthly"].get("bond", 0))
 HS_SHARE = float(CFG["targets"]["hs300_share_of_equity"])
@@ -143,6 +145,8 @@ def run_combined(hs, dv, start, use_val=False, use_l4=False, use_guard=False, k_
         last_year = d.year
         curve.append((d, has_hs * hs.loc[d, "close"] + has_dv * dv.loc[d, "close"] + bond))
 
+    if not curve:
+        return {"final": 0.0, "in": 0.0, "irr": None, "mdd": 0.0, "ks": []}
     s = pd.Series(dict(curve)).sort_index()
     cfs.append((s.index[-1], float(s.iloc[-1])))
     return {
@@ -234,7 +238,8 @@ def compute_fi_bootstrap(hs, dv, fi_base, annual_save, fi_target,
 
         rng = random.Random(seed)
 
-        n_years = end_age - start_age
+        n_years = max(1, int(end_age) - int(start_age))
+        eff_end_age = int(start_age) + n_years
         paths = np.zeros((n_sim, n_years + 1))
         hit_ages = []
         m_save = annual_save / 12.0
@@ -379,8 +384,10 @@ def main():
     print(f"  85 岁存活率(全历史2005+):      3.5%={mc['full']['survival_35']}% | 4%={mc['full']['survival_40']}% | 4%动态={mc['full']['survival_40_dyn']}%")
 
     if "--write-data" in sys.argv:
-        data["fi_mc"] = mc
-        atomic_write_json(DATA_JSON, data)
+        with file_lock(DATA_JSON):
+            latest_data = load_json_with_example(DATA_JSON)
+            latest_data["fi_mc"] = mc
+            atomic_write_json(DATA_JSON, latest_data)
         print(f"已写入 {DATA_JSON} 的 fi_mc 字段")
 
 

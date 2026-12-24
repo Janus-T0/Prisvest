@@ -1587,5 +1587,350 @@ class LedgerCoreTest(unittest.TestCase):
                 ledger._TREND_CACHE = {"key": None, "value": None}
 
 
+    def test_mixed_platform_zip_reports_all_platforms_and_matches_bank(self):
+        import csv
+        import io
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = d, d / "data", d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                ali_buf = io.StringIO()
+                aw = csv.writer(ali_buf)
+                aw.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                aw.writerow(["2026-12-05 10:00:00", "餐饮美食", "瑞幸咖啡", "拿铁", "支出", "18.00", "招商银行信用卡(1234)", "交易成功", "MIX_ALI_1", ""])
+
+                wx_buf = io.StringIO()
+                ww = csv.writer(wx_buf)
+                ww.writerow(["交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)", "支付方式", "当前状态", "交易单号", "商户单号", "备注"])
+                ww.writerow(["2026-12-06 12:00:00", "商户消费", "肯德基", "汉堡", "支出", "¥28.00", "零钱", "支付成功", "MIX_WX_1", "M1", ""])
+
+                bk_buf = io.StringIO()
+                bw = csv.writer(bk_buf)
+                bw.writerow(["记账日期", "交易金额", "联机余额", "交易摘要", "对手信息", "币种", "卡号"])
+                bw.writerow(["2026-12-05", "-18.00", "1000.00", "支付宝-瑞幸咖啡", "瑞幸", "人民币", "****1234"])
+
+                zpath = d / "mixed.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr("alipay.csv", ali_buf.getvalue().encode("utf-8-sig"))
+                    zf.writestr("wechat.csv", wx_buf.getvalue().encode("utf-8-sig"))
+                    zf.writestr("bank.csv", bk_buf.getvalue().encode("utf-8-sig"))
+
+                rep = ledger.import_files([str(zpath)])
+                self.assertTrue(rep["ok"])
+                self.assertEqual(rep["files"][0]["platform"], "支付宝 / 微信支付 / 银行卡")
+                self.assertEqual(rep["added"], 3)
+                self.assertEqual(rep["matched"], 1)
+                txns = ledger.load_month("2026-12")["transactions"]
+                ali_txn = next(t for t in txns if t["platform"] == "支付宝")
+                bk_txn = next(t for t in txns if ledger.is_bank_platform(t["platform"]))
+                self.assertEqual(bk_txn["dup_of"], ali_txn["id"])
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+
+    def test_nested_zip_import_and_depth_limit(self):
+        import csv
+        import io
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = d, d / "data", d / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                ali_buf = io.StringIO()
+                aw = csv.writer(ali_buf)
+                aw.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                aw.writerow(["2026-12-05 10:00:00", "餐饮美食", "瑞幸咖啡", "拿铁", "支出", "18.00", "招商银行信用卡(1234)", "交易成功", "NEST_ALI_1", ""])
+
+                bk_buf = io.StringIO()
+                bw = csv.writer(bk_buf)
+                bw.writerow(["记账日期", "交易金额", "联机余额", "交易摘要", "对手信息", "币种", "卡号"])
+                bw.writerow(["2026-12-05", "-18.00", "1000.00", "支付宝-瑞幸咖啡", "瑞幸", "人民币", "****1234"])
+
+                # Build depth-3 zip (skipped safely) inside depth-2 zip (supported) inside outer zip
+                z3 = io.BytesIO()
+                with zipfile.ZipFile(z3, "w") as zf:
+                    zf.writestr("deep.csv", bk_buf.getvalue().encode("utf-8-sig"))
+                z2 = io.BytesIO()
+                with zipfile.ZipFile(z2, "w") as zf:
+                    zf.writestr("nested_bank.csv", bk_buf.getvalue().encode("utf-8-sig"))
+                    zf.writestr("too_deep.zip", z3.getvalue())
+                z1 = io.BytesIO()
+                with zipfile.ZipFile(z1, "w") as zf:
+                    zf.writestr("level1.zip", z2.getvalue())
+
+                outer = d / "outer.zip"
+                with zipfile.ZipFile(outer, "w") as zf:
+                    zf.writestr("alipay.csv", ali_buf.getvalue().encode("utf-8-sig"))
+                    zf.writestr("inner.zip", z1.getvalue())
+
+                rep = ledger.import_files([str(outer)])
+                self.assertTrue(rep["ok"])
+                self.assertEqual(rep["files"][0]["platform"], "支付宝 / 银行卡")
+                self.assertEqual(rep["added"], 2)
+                self.assertEqual(rep["matched"], 1)
+                self.assertEqual(rep["files"][0]["skipped_zip_entries"], 1)
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_v1_mail_sanitize_and_sender_passwords_preserve(self):
+        import io
+        import zipfile
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        sanitized = routes_books._sanitize_mail_config({
+            "version": 1,
+            "email": "a@qq.com",
+            "secret_dpapi": "TOP_SECRET",
+            "auth_code": "PLAIN",
+            "password": "PWD",
+            "sender_passwords": {"b@cmb.com": {"secret_dpapi": "PW"}},
+        })
+        for k in ("secret_dpapi", "auth_code", "password", "sender_passwords"):
+            self.assertNotIn(k, sanitized)
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as mail_td, tempfile.TemporaryDirectory() as bak_td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 1}}', encoding="utf-8")
+            mail_cfg = Path(mail_td) / "config.json"
+            mail_cfg.write_text(json.dumps({
+                "version": 2,
+                "accounts": [],
+                "sender_passwords": {"bill@cmb.com": {"secret_dpapi": "KEEP_ME"}},
+            }), encoding="utf-8")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                zf.writestr("data.json", '{"hero": {"net_worth": 2}}')
+                zf.writestr("记账/mail_sync_config.sanitized.json", json.dumps({
+                    "version": 2,
+                    "accounts": [{"id": "acc1", "provider": "qq", "email": "newpc@qq.com", "lookback_days": 35}],
+                }))
+            zbytes = buf.getvalue()
+
+            r1 = routes_books.restore_sanitized_backup_zip(zbytes, root, backup_base_dir=bak_td, mail_cfg_path=mail_cfg)
+            self.assertEqual(r1["mail_shells_restored"], 1)
+            saved1 = json.loads(mail_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved1["sender_passwords"]["bill@cmb.com"]["secret_dpapi"], "KEEP_ME")
+
+            # Corrupted local mail config must NOT be overwritten
+            mail_cfg.write_text("{bad json", encoding="utf-8")
+            r2 = routes_books.restore_sanitized_backup_zip(zbytes, root, backup_base_dir=bak_td, mail_cfg_path=mail_cfg)
+            self.assertEqual(r2["mail_shells_restored"], 0)
+            self.assertEqual(mail_cfg.read_text(encoding="utf-8"), "{bad json")
+
+    def test_core_spend_alert_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "记账"
+            data_dir = base / "data"
+            models_dir = root / "models"
+            data_dir.mkdir(parents=True)
+            models_dir.mkdir(parents=True)
+            (models_dir / "config.json").write_text(json.dumps({"params": {"core_spend_alert_monthly": 0}}), encoding="utf-8")
+            rules = json.loads((ledger.BASE / "rules.example.json").read_text(encoding="utf-8"))
+            old_base, old_data, old_rules = ledger.BASE, ledger.DATA, ledger.RULES_PATH
+            ledger.BASE, ledger.DATA, ledger.RULES_PATH = base, data_dir, base / "rules.json"
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            try:
+                for m in ("2026-10", "2026-11", "2026-12"):
+                    ledger.add_manual_txn(f"{m}-10", "expense", "住房", 6500.0, "房租")
+                rc = ledger.rolling_cashflow(months=12)
+                self.assertEqual(rc["months"], 3)
+                self.assertGreater(rc["core_expense_month_avg"], 5000.0)
+                self.assertFalse(rc["core_spend_alert"])
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_backup_restore_rollback_and_stale_month_cleanup(self):
+        import io
+        import zipfile
+        from unittest import mock
+        models_dir = Path(__file__).resolve().parents[2] / "models"
+        if str(models_dir) not in sys.path:
+            sys.path.insert(0, str(models_dir))
+        import routes_books
+
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as bak_td:
+            root = Path(td)
+            (root / "models").mkdir(parents=True)
+            (root / "记账" / "data").mkdir(parents=True)
+            (root / "data.json").write_text('{"hero": {"net_worth": 1}}', encoding="utf-8")
+            (root / "记账" / "data" / "2026-12.json").write_text('{"month": "2026-12", "imports": [], "transactions": []}', encoding="utf-8")
+            (root / "记账" / "data" / "2026-10.json").write_text('{"month": "2026-10", "imports": [], "transactions": []}', encoding="utf-8")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"app": "Prisvest"}))
+                zf.writestr("data.json", '{"hero": {"net_worth": 2}}')
+                zf.writestr("记账/data/2026-12.json", '{"month": "2026-12", "imports": [], "transactions": [{"id": "x"}]}')
+            zbytes = buf.getvalue()
+
+            # Simulate PermissionError on 2nd write -> must rollback 1st write & keep 2026-10
+            orig_write = routes_books._atomic_write_json_file
+            calls = {"n": 0}
+            def _fail_second(p, obj):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise PermissionError("locked by OneDrive")
+                return orig_write(p, obj)
+            with mock.patch.object(routes_books, "_atomic_write_json_file", side_effect=_fail_second):
+                with self.assertRaises(PermissionError):
+                    routes_books.restore_sanitized_backup_zip(zbytes, root, backup_base_dir=bak_td)
+            self.assertEqual(json.loads((root / "data.json").read_text(encoding="utf-8"))["hero"]["net_worth"], 1)
+            self.assertTrue((root / "记账" / "data" / "2026-10.json").exists())
+
+            # Successful restore prunes stale 2026-10.json
+            routes_books.restore_sanitized_backup_zip(zbytes, root, backup_base_dir=bak_td)
+            self.assertEqual(json.loads((root / "data.json").read_text(encoding="utf-8"))["hero"]["net_worth"], 2)
+            self.assertFalse((root / "记账" / "data" / "2026-10.json").exists())
+
+    def test_cross_month_partial_refund_and_no_negative_dashboard_cats(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_data, old_rules = ledger.DATA, ledger.RULES_PATH
+            ledger.DATA = Path(td) / "data"
+            ledger.RULES_PATH = Path(td) / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            ledger.RULES_PATH.write_text(json.dumps({
+                "spend_categories": ["购物", "餐饮", "其他"],
+                "income_categories": ["工资", "差旅报销", "代付回款", "其他收入"],
+                "keywords": {}, "merchant_overrides": {},
+            }, ensure_ascii=False), encoding="utf-8")
+            try:
+                (ledger.DATA / "2026-03.json").write_text(json.dumps({
+                    "month": "2026-03", "imports": [], "transactions": [
+                        {"id": "e1", "date": "2026-03-30", "time": "2026-03-30 12:00:00", "platform": "支付宝",
+                         "type": "expense", "amount": 2000.0, "cat": "购物", "merchant": "某旗舰店", "dup_of": None},
+                    ],
+                }, ensure_ascii=False), encoding="utf-8")
+                (ledger.DATA / "2026-04.json").write_text(json.dumps({
+                    "month": "2026-04", "imports": [], "transactions": [
+                        {"id": "r1", "date": "2026-04-02", "time": "2026-04-02 10:00:00", "platform": "支付宝",
+                         "type": "refund", "amount": 600.0, "cat": "购物", "merchant": "某旗舰店", "dup_of": None},
+                        {"id": "r2", "date": "2026-04-03", "time": "2026-04-03 10:00:00", "platform": "支付宝",
+                         "type": "refund", "amount": 100.0, "cat": "餐饮", "merchant": "餐馆", "dup_of": None},
+                    ],
+                }, ensure_ascii=False), encoding="utf-8")
+                rc = ledger.rolling_cashflow(months=12)
+                self.assertAlmostEqual(rc["core_expense_total"], 0.0, places=2)
+                self.assertAlmostEqual(rc["non_core_expense_total"], 1400.0, places=2)
+                dc = ledger.dashboard_cashflow(months=12)
+                for row in dc.get("expenses") or []:
+                    self.assertGreater(row["value"], 0.0)
+            finally:
+                ledger.DATA, ledger.RULES_PATH = old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_undo_import_cross_month_rollback_and_same_day_pair_match(self):
+        from unittest import mock
+
+        # 1) Same-day same-amount same-card equal-count 1-to-1 pair matching
+        c1 = {"id": "wx:1", "date": "2026-11-05", "time": "2026-11-05 09:00:00", "platform": "微信支付",
+              "type": "expense", "amount": 50.0, "pay": "招商银行储蓄卡(6688)"}
+        c2 = {"id": "wx:2", "date": "2026-11-05", "time": "2026-11-05 18:00:00", "platform": "微信支付",
+              "type": "expense", "amount": 50.0, "pay": "招商银行储蓄卡(6688)"}
+        b1 = {"id": "b1", "date": "2026-11-05", "time": "2026-11-05 09:05:00", "type": "expense", "amount": 50.0,
+              "raw_cat": "快捷支付", "merchant": "财付通-某店", "desc": "快捷支付", "pay": "招商银行储蓄卡(6688)"}
+        b2 = {"id": "b2", "date": "2026-11-05", "time": "2026-11-05 18:05:00", "type": "expense", "amount": 50.0,
+              "raw_cat": "快捷支付", "merchant": "财付通-某店", "desc": "快捷支付", "pay": "招商银行储蓄卡(6688)"}
+        bm = ledger._match_bank_batch([b1, b2], [c1, c2], set())
+        self.assertEqual(len(bm), 2)
+        self.assertEqual(bm["b1"]["id"], "wx:1")
+        self.assertEqual(bm["b2"]["id"], "wx:2")
+        # Unequal count (1 bank vs 2 platform) must stay unmatched
+        self.assertEqual(ledger._match_bank_batch([b1], [c1, c2], set()), {})
+
+        # 2) Cross-month undo rollback & delete_spend_category rule cleanup
+        with tempfile.TemporaryDirectory() as td:
+            old_data, old_rules = ledger.DATA, ledger.RULES_PATH
+            ledger.DATA = Path(td) / "data"
+            ledger.RULES_PATH = Path(td) / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            ledger.RULES_PATH.write_text(json.dumps({
+                "spend_categories": ["宠物", "餐饮", "其他"],
+                "income_categories": ["工资", "差旅报销", "代付回款", "其他收入"],
+                "keywords": {"宠物": ["猫粮"]},
+                "merchant_overrides": {"好宠店": "宠物", "餐馆": "餐饮"},
+                "merchant_contains": {"猫": "宠物"},
+                "person_rules": {"小明": "宠物"},
+            }, ensure_ascii=False), encoding="utf-8")
+            try:
+                ledger.delete_spend_category("宠物")
+                r_after = ledger.load_rules()
+                self.assertNotIn("好宠店", r_after.get("merchant_overrides", {}))
+                self.assertIn("餐馆", r_after.get("merchant_overrides", {}))
+                self.assertNotIn("猫", r_after.get("merchant_contains", {}))
+                self.assertNotIn("小明", r_after.get("person_rules", {}))
+
+                (ledger.DATA / "2026-08.json").write_text(json.dumps({
+                    "month": "2026-08", "imports": [{"batch_id": "B1", "at": "2026-08-31", "added": 1, "files": ["a.csv"]}],
+                    "transactions": [{"id": "wx:old", "date": "2026-08-31", "time": "2026-08-31 23:00:00",
+                                      "platform": "微信支付", "type": "expense", "amount": 99.0, "batch_id": "B1", "dup_of": None}],
+                }, ensure_ascii=False), encoding="utf-8")
+                (ledger.DATA / "2026-09.json").write_text(json.dumps({
+                    "month": "2026-09", "imports": [],
+                    "transactions": [{"id": "bk:new", "date": "2026-09-01", "time": "2026-09-01 08:00:00",
+                                      "platform": "银行卡", "type": "expense", "amount": 99.0, "dup_of": "wx:old"}],
+                }, ensure_ascii=False), encoding="utf-8")
+
+                with mock.patch.object(ledger, "_unlink_with_retry", side_effect=PermissionError("locked")):
+                    with self.assertRaises(PermissionError):
+                        ledger.undo_import("B1")
+                # Rollback restored 2026-09 dup_of & kept 2026-08 intact
+                self.assertTrue((ledger.DATA / "2026-08.json").exists())
+                self.assertEqual(ledger.load_month("2026-09")["transactions"][0]["dup_of"], "wx:old")
+
+                # Retry succeeds cleanly with no orphan dup_of
+                res = ledger.undo_import("B1")
+                self.assertTrue(res["ok"])
+                self.assertFalse((ledger.DATA / "2026-08.json").exists())
+                self.assertIsNone(ledger.load_month("2026-09")["transactions"][0]["dup_of"])
+            finally:
+                ledger.DATA, ledger.RULES_PATH = old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
+
 if __name__ == "__main__":
     unittest.main()

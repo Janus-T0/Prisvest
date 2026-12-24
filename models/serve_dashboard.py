@@ -56,6 +56,9 @@ from safeio import (  # noqa: E402
     asset_category,
     atomic_write_json,
     compute_equity_pct,
+    compute_lot_yesterday_pnl,
+    estimate_asset_value,
+    last_scheduled,
     normalize_preferences,
     enabled_qdii_radars,
     fetch_bond_10y_latest,
@@ -79,13 +82,19 @@ def _finance_root():
     return Path(__file__).resolve().parent.parent
 
 
+CODE_ROOT = Path(__file__).resolve().parent.parent
+
+
 def _resource(name):
-    # 优先用外部文件（改页面不用重新打包），没有则用打包内置副本
+    # 优先用外部文件（改页面不用重新打包），没有则用打包内置副本或源码仓库目录
     external = ROOT / name
     if external.exists():
         return external
     if FROZEN:
         return Path(sys._MEIPASS) / name
+    repo_file = CODE_ROOT / name
+    if repo_file.exists():
+        return repo_file
     return external
 
 
@@ -94,6 +103,7 @@ BASE = ROOT / "models"
 DATA = ROOT / "data.json"
 TPL = _resource("dashboard.template.html")
 BOOKS = _resource("books.template.html")
+WELCOME = _resource("welcome.template.html")
 CFG = BASE / "config.json"
 PORT = 8765
 _DATA_LOCK = threading.RLock()
@@ -112,7 +122,7 @@ def _data_write_lock(include_cfg=False):
             with file_lock(DATA):
                 yield
 
-sys.path.insert(0, str(ROOT / "记账"))
+sys.path.insert(0, str(CODE_ROOT / "记账"))
 try:
     import ledger  # noqa: E402
 except Exception:  # 记账模块缺失时投资页照常工作
@@ -145,12 +155,7 @@ _REFRESH_LAST_OK = {"ts": 0.0, "data_path": "", "result": None}
 
 
 def _last_scheduled(today_d, day):
-    if today_d.day >= day:
-        last_d = calendar.monthrange(today_d.year, today_d.month)[1]
-        return today_d.replace(day=min(day, last_d))
-    prev = today_d.replace(day=1) - timedelta(days=1)
-    last_d = calendar.monthrange(prev.year, prev.month)[1]
-    return prev.replace(day=min(day, last_d))
+    return last_scheduled(today_d, day)
 
 
 def _fast_refresh_in_process(auto=False):
@@ -328,18 +333,7 @@ def _fast_refresh_in_process(auto=False):
                 continue
             (d0, n0), (d1, n1) = rows[-2], rows[-1]
             total_shares = float(a.get("shares") or 0)
-            lots = [l for l in (a.get("lots") or []) if l.get("date") and l["date"] >= d0 and l.get("shares") and l.get("nav")]
-            if lots:
-                a["lots"] = lots
-            else:
-                a.pop("lots", None)
-            lot_shares = sum(l["shares"] for l in lots)
-            pnl = (total_shares - lot_shares) * (n1 - n0)
-            for l in lots:
-                if l["date"] == d0 and l.get("amount") is not None:
-                    pnl += l["shares"] * n1 - float(l["amount"])
-                else:
-                    pnl += l["shares"] * (n1 - l["nav"])
+            pnl = compute_lot_yesterday_pnl(a, n1, n0, d0)
             a["yesterday_pnl"] = round(pnl, 2)
             if d1 != a.get("nav_date") and d1 == today_iso and a.get("index") in idx_px:
                 a["nav_index"] = idx_px[a["index"]]
@@ -347,11 +341,7 @@ def _fast_refresh_in_process(auto=False):
             a["nav_date"] = d1
             pend = float(a.get("pending") or 0)
             a["value"] = round(total_shares * n1 + pend, 2)
-            ni, idx = a.get("nav_index"), a.get("index")
-            if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
-                a["est_value"] = round(total_shares * n1 * idx_px[idx] / ni + pend, 2)
-            else:
-                a["est_value"] = a["value"]
+            a["est_value"] = estimate_asset_value(a, idx_px)
             pnl_rows.append((a["name"], d1, pnl))
 
         if pnl_rows:
@@ -394,7 +384,7 @@ def _run_refresh_impl(auto=False):
             py = Path(sys.executable)
         if py is None:
             return False, "当前轻量版 exe 未内置全量行情依赖，请改用 GitHub Releases 免安装版或先运行 models/setup.bat", False
-        script = BASE / "update_market.py"
+        script = CODE_ROOT / "models" / "update_market.py"
         args = [str(py), "-I", str(script), flag]
     try:
         r = subprocess.run(
@@ -453,6 +443,52 @@ def run_refresh(auto=False):
             inflight["event"].set()
 
 
+def _refresh_reconcile_alert(data, dismiss_latest=False):
+    """按最新定投计划重算对账告警，并尊重已核对月份。"""
+    if ledger is None or not hasattr(ledger, "investment_reconcile"):
+        return
+    if dismiss_latest and hasattr(ledger, "all_months"):
+        try:
+            ms = ledger.all_months()
+            if ms:
+                prev = str(data.get("reconcile_dismissed_month") or "")
+                data["reconcile_dismissed_month"] = max(prev, str(ms[-1]))
+        except Exception:
+            pass
+    try:
+        rec = ledger.investment_reconcile(data.get("dca"))
+    except Exception:
+        return
+    dismissed = str(data.get("reconcile_dismissed_month") or "")
+    if rec and rec.get("alert"):
+        rec_m = str(rec.get("month") or "")
+        if dismissed and rec_m and rec_m <= dismissed:
+            data.pop("reconcile_alert", None)
+        else:
+            data["reconcile_alert"] = rec
+    else:
+        data.pop("reconcile_alert", None)
+
+
+def dismiss_reconcile(req=None):
+    """将指定账单月标记为已核对，当月及更早月份不再弹对账提示。"""
+    req = req if isinstance(req, dict) else {}
+    raw_m = str(req.get("month") or "").strip()
+    with _data_write_lock():
+        data = json.loads(DATA.read_text(encoding="utf-8")) if DATA.exists() else {}
+        month = raw_m or str((data.get("reconcile_alert") or {}).get("month") or "").strip()
+        if not month and ledger is not None and hasattr(ledger, "all_months"):
+            ms = ledger.all_months()
+            month = str(ms[-1]) if ms else ""
+        if not re.fullmatch(r"\d{4}-\d{2}", month):
+            raise ValueError("月份格式无效（需 YYYY-MM）")
+        prev = str(data.get("reconcile_dismissed_month") or "")
+        data["reconcile_dismissed_month"] = max(prev, month)
+        _refresh_reconcile_alert(data)
+        atomic_write_json(DATA, data)
+    return {"ok": True, "dismissed_month": data["reconcile_dismissed_month"]}
+
+
 def sync_cashflow_actual():
     """把记账近 12 个月实际收支同步写入 data.json（纯标准库，不依赖 pandas）。"""
     if ledger is None or not DATA.exists():
@@ -467,12 +503,7 @@ def sync_cashflow_actual():
             data.pop("cashflow_actual", None)
         else:
             data["cashflow_actual"] = cf
-        if hasattr(ledger, "investment_reconcile"):
-            rec = ledger.investment_reconcile(data.get("dca"))
-            if rec and rec.get("alert"):
-                data["reconcile_alert"] = rec
-            else:
-                data.pop("reconcile_alert", None)
+        _refresh_reconcile_alert(data)
         _recompute_hero(data)
         atomic_write_json(DATA, data)
 
@@ -530,7 +561,8 @@ def setup_init(req):
     has_med = req.get("medical_annual") not in (None, "")
     has_cash = "cash" in req
     cash_param = round(_num(req.get("cash"), "cash", 0.0), 2) if has_cash else None
-    equity_ratio = round(_num(req.get("equity_ratio"), "equity_ratio", 60, 0, 100) / 100.0, 4)
+    has_eq = req.get("equity_ratio") not in (None, "")
+    equity_ratio_param = round(_num(req.get("equity_ratio"), "equity_ratio", 60, 0, 100) / 100.0, 4) if has_eq else None
     today_s = date.today().strftime("%Y-%m-%d")
 
     raw_assets = req.get("assets")
@@ -566,6 +598,12 @@ def setup_init(req):
                 for a in old_assets
                 if a.get("key") and key_counts.get(str(a.get("key") or "")) == 1
             }
+            old_dca = data.get("dca") or {}
+            old_dca_day = int(old_dca.get("day", 1) or 1)
+            old_dca_codes = {it.get("fund_code") for it in (old_dca.get("items") or []) if it.get("fund_code")}
+            old_dca_keys = {it.get("key") for it in (old_dca.get("items") or []) if it.get("key")}
+            next_day_s = (date.today() + timedelta(days=1)).isoformat()
+            cur_plan_ym = _last_scheduled(date.today(), old_dca_day).strftime("%Y-%m")
             seen_keys = set()
             for i, row in enumerate(raw_assets):
                 name = str(row.get("name") or "").strip()
@@ -633,6 +671,7 @@ def setup_init(req):
                     same_code = (old.get("fund_code") or "") == code
                     if not same_code:
                         item.pop("index", None)
+                        item.pop("fee_rate", None)
                     if same_val and same_code and old.get("shares") is not None:
                         item["shares"] = old["shares"]
                     else:
@@ -653,13 +692,23 @@ def setup_init(req):
                         cost_v = val
                     item["cost"] = cost_v
                     item["hold_pnl"] = round(val - cost_v, 2) if cost_v > 0 else 0.0
+                    raw_fee = row.get("fee_rate")
+                    if raw_fee not in (None, ""):
+                        fr = _num(raw_fee, f"{name}.fee_rate", 0.0)
+                        if not (0.0 <= fr < 0.1):
+                            raise ValueError("申购费率超出合理范围 (0..10%)")
+                        item["fee_rate"] = round(fr, 6)
                 else:
                     item["hold_pnl"] = None
                 new_assets.append(item)
                 if mdca > 0:
+                    if not item.get("last_dca_month") and code not in old_dca_codes and key not in old_dca_keys:
+                        item["last_dca_month"] = cur_plan_ym
                     dca_item = {"key": key, "name": name, "amount": mdca}
                     if code:
                         dca_item["fund_code"] = code
+                    if item.get("fee_rate") is not None:
+                        dca_item["fee_rate"] = item["fee_rate"]
                     dca_items.append(dca_item)
                     if cat == "equity":
                         eq_monthly += mdca
@@ -680,6 +729,7 @@ def setup_init(req):
                 raise ValueError("请至少保留一项资产")
 
             cfg = load_json_with_example(CFG, default={})
+            equity_ratio = equity_ratio_param if has_eq else float((cfg.get("targets") or {}).get("equity_ratio", 0.6))
             old_cf = data.get("cashflow") or {}
             old_fi = cfg.get("fi") or {}
             annual_income = round(_num(req.get("annual_income"), "annual_income", old_cf.get("income", old_fi.get("annual_income", 120000))), 2) if has_inc else float(old_cf.get("income", old_fi.get("annual_income", 120000)))
@@ -717,13 +767,16 @@ def setup_init(req):
                 "end_age": max(start_age + 25, 55),
             })
             data["projection"] = proj
-            dca = dict(data.get("dca") or {"day": 1})
+            dca = dict(old_dca or {"day": 1})
             if was_demo:
-                dca.pop("start", None)
                 dca.pop("note", None)
+                dca["start"] = next_day_s
+            elif dca_items and not dca.get("start") and not (old_dca.get("items") or []):
+                dca["start"] = next_day_s
             dca["items"] = dca_items
             data["dca"] = dca
             data.setdefault("signal", {})["target_pct"] = int(round(equity_ratio * 100))
+            _refresh_reconcile_alert(data, dismiss_latest=True)
             _recompute_hero(data, cfg)
             recompute_fi_derived(data, cfg)
             atomic_write_json(DATA, data)
@@ -890,9 +943,20 @@ def calibrate(req):
                 raise ValueError("金额不能为负数")
             cash_asset = next((a for a in assets if asset_category(a) == "cash"), None)
             if not cash_asset:
-                raise ValueError("未找到现金资产项")
-            cash_asset["value"] = round(cash_val, 2)
-            cash_asset["est_value"] = round(cash_val, 2)
+                slot = max((int(x.get("slot") or 0) for x in assets), default=0) + 1
+                cash_asset = {
+                    "name": "现金/货币基金",
+                    "key": "cash",
+                    "category": "cash",
+                    "slot": slot,
+                    "value": round(cash_val, 2),
+                    "hold_pnl": None,
+                    "est_value": round(cash_val, 2),
+                }
+                assets.append(cash_asset)
+            else:
+                cash_asset["value"] = round(cash_val, 2)
+                cash_asset["est_value"] = round(cash_val, 2)
             hero["debt"] = round(debt_val, 2)
             hero.pop("gjj", None)
         elif mode == "emergency":
@@ -1015,6 +1079,25 @@ def calibrate(req):
                 raise ValueError(f"未找到基金 {code}")
             nav = _ensure_nav(a)
             a["shares"] = round(shares, 4)
+            if a["shares"] <= 0:
+                a.pop("lots", None)
+            elif a.get("lots"):
+                lot_sum = sum(float(l.get("shares") or 0) for l in a["lots"])
+                if lot_sum > a["shares"] + 1e-6:
+                    scale = a["shares"] / lot_sum if lot_sum > 0 else 0.0
+                    trimmed = []
+                    for l in a["lots"]:
+                        ns = round(float(l.get("shares") or 0) * scale, 4)
+                        if ns > 1e-6:
+                            nl = dict(l)
+                            nl["shares"] = ns
+                            if nl.get("amount") is not None:
+                                nl["amount"] = round(float(nl["amount"]) * scale, 2)
+                            trimmed.append(nl)
+                    if trimmed:
+                        a["lots"] = trimmed
+                    else:
+                        a.pop("lots", None)
             if req.get("cost") is not None and str(req.get("cost")).strip() != "":
                 cost_v = _fnum(req.get("cost"), "持仓成本", required=True)
                 if cost_v < 0:
@@ -1129,6 +1212,8 @@ def calibrate(req):
             cash_idx = next((i for i, x in enumerate(assets) if asset_category(x) == "cash"), len(assets))
             assets.insert(cash_idx, new_asset)
 
+            if (data.get("meta") or {}).get("version") == "演示数据":
+                data["meta"] = {"as_of": date.today().isoformat(), "version": "本地配置"}
             if dca_amount > 0:
                 dca_amt_i = int(round(dca_amount))
                 dca = data.setdefault("dca", {"day": 27, "items": []})
@@ -1139,8 +1224,8 @@ def calibrate(req):
                     "fund_code": code,
                     "fee_rate": round(fee_rate, 6),
                 })
-                if CFG.exists() and cat in ("equity", "bond"):
-                    cfg = json.loads(CFG.read_text(encoding="utf-8"))
+                if cat in ("equity", "bond"):
+                    cfg = load_json_with_example(CFG, default={})
                     m_cfg = cfg.setdefault("monthly", {})
                     if cat == "bond":
                         m_cfg["bond"] = int(m_cfg.get("bond", 0)) + dca_amt_i
@@ -1149,6 +1234,10 @@ def calibrate(req):
                     atomic_write_json(CFG, cfg)
         else:
             raise ValueError("无效校准模式")
+        if mode == "reconcile":
+            _refresh_reconcile_alert(data, dismiss_latest=True)
+        elif mode == "add_fund":
+            _refresh_reconcile_alert(data, dismiss_latest=False)
         _recompute_hero(data)
         atomic_write_json(DATA, data)
     return {"ok": True, "hero": data["hero"]}
@@ -1254,6 +1343,13 @@ def save_preferences(req):
                     cur_prefs["modules"][k] = bool(req["modules"][k])
         if "strategy_memo" in req:
             cur_prefs["strategy_memo"] = str(req.get("strategy_memo") or "")[:2000]
+        if "nav_order" in req:
+            ro = req.get("nav_order")
+            if not (isinstance(ro, list) and len(ro) == 2 and set(ro) == {"invest", "books"}):
+                raise ValueError("nav_order 必须为 invest 与 books 的排列")
+            cur_prefs["nav_order"] = [str(ro[0]), str(ro[1])]
+        if "enable_invest" in req:
+            cur_prefs["enable_invest"] = bool(req.get("enable_invest"))
         cfg["preferences"] = cur_prefs
 
         if isinstance(req.get("allocation"), dict):
@@ -1329,8 +1425,8 @@ def save_preferences(req):
 def build_dashboard_data():
     data = load_json_with_example(DATA)
     # 规则/参数从 config.json 合并（目标配比、阈值等），并实时重算 FI 派生字段
-    cfg = load_json_with_example(CFG, default=None)
-    if cfg is not None:
+    cfg = load_json_with_example(CFG, default={})
+    if cfg:
         recompute_fi_derived(data, cfg)
         data["rules"] = cfg
     data.setdefault("rules", {})["preferences"] = normalize_preferences(cfg or {})
@@ -1347,11 +1443,344 @@ def build_dashboard_data():
     return data
 
 
+def _is_initialized():
+    """本地 data.json 不存在，或显式标记 meta.initialized == False 时视为未初始化。"""
+    if not DATA.exists():
+        return False
+    try:
+        d = json.loads(DATA.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            return False
+        if (d.get("meta") or {}).get("initialized") is False:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _current_prefs():
+    try:
+        cfg = load_json_with_example(CFG, default={})
+        return normalize_preferences(cfg)
+    except Exception:
+        return normalize_preferences({})
+
+
+def _current_nav_order():
+    return _current_prefs().get("nav_order") or ["invest", "books"]
+
+
+def _apply_html_prefs(html_str, prefs=None):
+    pf = prefs if isinstance(prefs, dict) else _current_prefs()
+    attrs = []
+    order = pf.get("nav_order") or ["invest", "books"]
+    if order and order[0] == "books":
+        attrs.append('data-nav-order="books-first"')
+    if not pf.get("enable_invest", True):
+        attrs.append('data-invest-off="1"')
+    if attrs:
+        return html_str.replace('<html lang="zh-CN">', f'<html lang="zh-CN" {" ".join(attrs)}>', 1)
+    return html_str
+
+
+def _apply_nav_order(html_str, nav_order=None):
+    pf = dict(_current_prefs())
+    if nav_order is not None:
+        pf["nav_order"] = nav_order
+    return _apply_html_prefs(html_str, pf)
+
+
+def _build_blank_data(today_s, cfg):
+    """生成干净的空白初始档（不含任何演示假持仓）。"""
+    tgt = (cfg or {}).get("targets") or {}
+    eq_ratio = float(tgt.get("equity_ratio", 0.6))
+    fi = (cfg or {}).get("fi") or {}
+    inc = float(fi.get("annual_income", 120000))
+    spd = float(fi.get("base_spend", 60000))
+    rate = float(fi.get("real_return_rate", 0.036))
+    next_day_s = (date.fromisoformat(today_s) + timedelta(days=1)).isoformat()
+    return {
+        "meta": {"as_of": today_s, "version": "本地配置", "initialized": True},
+        "hero": {
+            "net_worth": 0,
+            "debt": 0.0,
+            "fi_base": 0,
+            "pending_total": 0.0,
+            "total_cost": 0.0,
+            "xirr": None,
+        },
+        "assets": [],
+        "signal": {"as_of": today_s, "target_pct": int(round(eq_ratio * 100)), "equity_pct": None, "note": ""},
+        "cashflow": {
+            "income": inc,
+            "spend": spd,
+            "save": inc - spd,
+            "source": "budget",
+            "label": "预算基线 · 年度",
+        },
+        "expenses": [],
+        "milestones": [],
+        "projection": {
+            "start_age": 25,
+            "balance": 0,
+            "annual_save": max(0.0, inc - spd),
+            "rate": rate,
+            "end_age": 55,
+        },
+        "history": [],
+        "checklist": [],
+        "dca": {"day": 1, "start": next_day_s, "items": []},
+        "market": {"updated": "", "stale": False, "groups": []},
+    }
+
+
+def welcome_complete(req):
+    """冷启动欢迎页 / 分步初始化向导提交：原子写入 data.json、config.json 及可选 rules.json。"""
+    if not isinstance(req, dict):
+        raise ValueError("请求体必须为 JSON 对象")
+    mode = str(req.get("mode") or "full").strip().lower()
+    if mode not in ("skip", "books_only", "full"):
+        raise ValueError("mode 必须为 skip / books_only / full")
+
+    def _num(raw, field, default=0.0, lo=0.0, hi=1e12):
+        if raw is None or raw == "":
+            return float(default)
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"字段 {field} 必须为数字")
+        if not math.isfinite(v):
+            raise ValueError(f"字段 {field} 必须为有限数字")
+        if v < lo or v > hi:
+            raise ValueError(f"字段 {field} 超出范围 ({lo}..{hi})")
+        return v
+
+    today_s = date.today().isoformat()
+    with _data_write_lock(include_cfg=True):
+        cfg = json.loads(json.dumps(load_json_with_example(CFG, default={})))
+        cfg.setdefault("monthly", {})["base_equity"] = 0
+        cfg["monthly"]["bond"] = 0
+        data = _build_blank_data(today_s, cfg)
+        prefs = normalize_preferences(cfg)
+
+        if mode == "skip":
+            prefs["enable_invest"] = True
+            prefs["goal_mode"] = "none"
+            prefs["nav_order"] = ["invest", "books"]
+        elif mode == "books_only":
+            prefs["enable_invest"] = False
+            prefs["goal_mode"] = "none"
+            prefs["nav_order"] = ["books", "invest"]
+            if "core_spend_alert_monthly" in req and req.get("core_spend_alert_monthly") not in (None, ""):
+                cfg.setdefault("params", {})["core_spend_alert_monthly"] = round(
+                    _num(req.get("core_spend_alert_monthly"), "core_spend_alert_monthly", 5000, 0.0, 1e7), 2
+                )
+        else:
+            prefs["enable_invest"] = True
+            nav_first = str(req.get("nav_first") or "invest").strip().lower()
+            prefs["nav_order"] = ["books", "invest"] if nav_first == "books" else ["invest", "books"]
+
+            gm = str(req.get("goal_mode") or "none").strip().lower()
+            if gm not in ("none", "custom", "fire"):
+                raise ValueError("goal_mode 必须为 none / custom / fire")
+            prefs["goal_mode"] = gm
+            if "custom_goal_name" in req:
+                prefs["custom_goal_name"] = str(req.get("custom_goal_name") or "").strip()[:40] or "储蓄目标"
+            if "custom_goal_amount" in req and req.get("custom_goal_amount") not in (None, ""):
+                prefs["custom_goal_amount"] = round(_num(req.get("custom_goal_amount"), "custom_goal_amount", 500000, 0.0, 1e11), 2)
+            if gm == "fire":
+                prefs["modules"]["projection"] = True
+                prefs["modules"]["post_fi"] = True
+                fi = cfg.setdefault("fi", {})
+                if req.get("start_age") not in (None, ""):
+                    sa = int(round(_num(req.get("start_age"), "start_age", 25, 18, 80)))
+                    data["projection"]["start_age"] = sa
+                    data["projection"]["end_age"] = max(sa + 25, 55)
+                if req.get("annual_income") not in (None, ""):
+                    fi["annual_income"] = round(_num(req.get("annual_income"), "annual_income", fi.get("annual_income", 120000), 0.0, 1e10), 2)
+                if req.get("base_spend") not in (None, ""):
+                    fi["base_spend"] = round(_num(req.get("base_spend"), "base_spend", fi.get("base_spend", 60000), 1.0, 1e10), 2)
+
+            if "core_spend_alert_monthly" in req and req.get("core_spend_alert_monthly") not in (None, ""):
+                cfg.setdefault("params", {})["core_spend_alert_monthly"] = round(
+                    _num(req.get("core_spend_alert_monthly"), "core_spend_alert_monthly", 5000, 0.0, 1e7), 2
+                )
+
+            if isinstance(req.get("allocation"), dict):
+                cats = ("equity", "bond", "gold", "cash", "other")
+                alloc = {c: round(_num(req["allocation"].get(c), f"allocation.{c}", 0.0, 0.0, 100.0), 2) for c in cats}
+                total_pct = sum(alloc.values())
+                if total_pct < 99.5 or total_pct > 100.5:
+                    raise ValueError(f"各类别目标占比之和必须为 100%（当前 {total_pct:.1f}%）")
+                cfg.setdefault("targets", {})["allocation"] = alloc
+                cfg["targets"]["equity_ratio"] = round(alloc["equity"] / 100.0, 4)
+                data["signal"]["target_pct"] = int(round(alloc["equity"]))
+
+            if req.get("dca_day") not in (None, ""):
+                data["dca"]["day"] = int(round(_num(req.get("dca_day"), "dca_day", 1, 1, 28)))
+
+            debt_v = round(_num(req.get("debt"), "debt", 0.0, 0.0, 1e12), 2)
+            cash_v = round(_num(req.get("cash"), "cash", 0.0, 0.0, 1e12), 2)
+            data["hero"]["debt"] = debt_v
+
+            raw_assets = req.get("assets")
+            if raw_assets is None:
+                raw_assets = []
+            if not isinstance(raw_assets, list):
+                raise ValueError("assets 必须为数组")
+
+            new_assets = []
+            dca_items = []
+            seen_names = set()
+            seen_codes = set()
+            seen_keys = set()
+            slot_order = [1, 5, 3, 2, 6, 7, 4]
+            invest_slot_idx = 0
+            eq_monthly = 0.0
+            bond_monthly = 0.0
+
+            for i, row in enumerate(raw_assets):
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("name") or "").strip()[:60]
+                code = str(row.get("fund_code") or "").strip()
+                if not name and not code:
+                    continue
+                if not name:
+                    raise ValueError(f"第 {i + 1} 行持仓名称不能为空")
+                if name in seen_names:
+                    raise ValueError(f"持仓名称重复：{name}")
+                seen_names.add(name)
+                if code:
+                    if not re.fullmatch(r"\d{6}", code):
+                        raise ValueError(f"基金代码格式无效：{code}（需为 6 位数字）")
+                    if code in seen_codes:
+                        raise ValueError(f"基金代码重复：{code}")
+                    seen_codes.add(code)
+                cat = str(row.get("category") or "other").strip().lower()
+                if cat not in ("equity", "bond", "cash", "gold", "other"):
+                    cat = "other"
+                val = round(_num(row.get("value"), f"{name}.value", 0.0), 2)
+                mdca = round(_num(row.get("monthly_dca"), f"{name}.monthly_dca", 0.0), 2)
+                base_k = f"fund_{code}" if code else f"asset_{i + 1}"
+                key = base_k
+                n_dup = 2
+                while key in seen_keys:
+                    key = f"{base_k}_{n_dup}"
+                    n_dup += 1
+                seen_keys.add(key)
+                if cat == "cash":
+                    slot = 8
+                else:
+                    slot = slot_order[invest_slot_idx % len(slot_order)]
+                    invest_slot_idx += 1
+                item = {
+                    "name": name,
+                    "key": key,
+                    "category": cat,
+                    "slot": slot,
+                    "value": val,
+                    "est_value": val,
+                }
+                if code:
+                    item["fund_code"] = code
+                if cat != "cash":
+                    inferred_idx = infer_fund_meta(name).get("index")
+                    if inferred_idx:
+                        item["index"] = inferred_idx
+                    raw_cost = row.get("cost")
+                    cost_v = round(_num(raw_cost, f"{name}.cost", val), 2) if raw_cost not in (None, "") else val
+                    item["cost"] = cost_v
+                    item["hold_pnl"] = round(val - cost_v, 2) if cost_v > 0 else 0.0
+                    raw_fee = row.get("fee_rate")
+                    if raw_fee not in (None, ""):
+                        fr = _num(raw_fee, f"{name}.fee_rate", 0.0)
+                        if not (0.0 <= fr < 0.1):
+                            raise ValueError("申购费率超出合理范围 (0..10%)")
+                        item["fee_rate"] = round(fr, 6)
+                else:
+                    item["hold_pnl"] = None
+                new_assets.append(item)
+                if mdca > 0:
+                    di = {"key": key, "name": name, "amount": mdca}
+                    if code:
+                        di["fund_code"] = code
+                    if item.get("fee_rate") is not None:
+                        di["fee_rate"] = item["fee_rate"]
+                    dca_items.append(di)
+                    if cat == "equity":
+                        eq_monthly += mdca
+                    elif cat == "bond":
+                        bond_monthly += mdca
+
+            if cash_v > 0 and not any(a.get("category") == "cash" for a in new_assets):
+                new_assets.append({
+                    "name": "现金/应急金",
+                    "key": "cash",
+                    "category": "cash",
+                    "slot": 8,
+                    "value": cash_v,
+                    "est_value": cash_v,
+                    "hold_pnl": None,
+                })
+
+            data["assets"] = new_assets
+            data["dca"]["items"] = dca_items
+            cfg["monthly"]["base_equity"] = round(eq_monthly, 2)
+            cfg["monthly"]["bond"] = round(bond_monthly, 2)
+
+        cfg["preferences"] = prefs
+        _refresh_reconcile_alert(data, dismiss_latest=True)
+        _recompute_hero(data, cfg)
+        recompute_fi_derived(data, cfg)
+        data["signal"]["equity_pct"] = compute_equity_pct(data["assets"], cfg)
+        format_signal_note(data["signal"])
+        atomic_write_json(CFG, cfg)
+        atomic_write_json(DATA, data)
+
+    # 锁外写入记账自划转关键词与同步收支
+    kws = req.get("self_wallet_keywords")
+    if mode in ("books_only", "full") and kws and ledger is not None and hasattr(ledger, "save_self_wallet_keywords"):
+        if isinstance(kws, str):
+            kws = [x.strip() for x in re.split(r"[,，\n;；]+", kws) if x.strip()]
+        if isinstance(kws, list) and kws:
+            try:
+                ledger.save_self_wallet_keywords(kws, apply_existing=True)
+            except Exception:
+                pass
+    if ledger is not None and hasattr(ledger, "all_months"):
+        try:
+            if ledger.all_months():
+                sync_cashflow_actual()
+        except Exception:
+            pass
+
+    target = "/books" if (not prefs["enable_invest"] or prefs["nav_order"][0] == "books") else "/invest"
+    return {
+        "ok": True,
+        "redirect": target,
+        "enable_invest": prefs["enable_invest"],
+        "nav_order": prefs["nav_order"],
+    }
+
+
+def _ensure_initialized_after_restore():
+    """纯记账备份恢复后若本地仍无 data.json，补一份空白已初始化档，避免跳转后死循环回 /welcome。"""
+    if not _is_initialized():
+        welcome_complete({"mode": "books_only"})
+
+
+def render_welcome():
+    tpl = WELCOME.read_text(encoding="utf-8")
+    return _inject_session_token(tpl)
+
+
 def render():
     data = build_dashboard_data()
     tpl = TPL.read_text(encoding="utf-8")
     payload = json.dumps(data, ensure_ascii=False, indent=2).replace("<", "\\u003c")
-    return _inject_session_token(tpl.replace("__DATA__", payload))
+    prefs = ((data.get("rules") or {}).get("preferences") or {})
+    return _apply_html_prefs(_inject_session_token(tpl.replace("__DATA__", payload)), prefs)
 
 
 _STATIC_MIME = {
@@ -1372,6 +1801,8 @@ def _resolve_static_file(rel_path):
     roots = [ROOT / "static"]
     if FROZEN and hasattr(sys, "_MEIPASS"):
         roots.append(Path(sys._MEIPASS) / "static")
+    elif CODE_ROOT != ROOT:
+        roots.append(CODE_ROOT / "static")
     for base in roots:
         try:
             base_resolved = base.resolve()
@@ -1392,6 +1823,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -1400,12 +1837,23 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8")
 
+    def _redirect(self, location, code=302):
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def _is_local_request(self, require_token=False):
         raw_host = (self.headers.get("Host") or "").strip()
         host_parts = raw_host.split(":")
         host = host_parts[0].lower()
         host_port = host_parts[1] if len(host_parts) > 1 else ""
         if host not in ("127.0.0.1", "localhost"):
+            return False
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "same-site", "none"):
             return False
         for hdr in ("Origin", "Referer"):
             val = self.headers.get(hdr)
@@ -1415,7 +1863,8 @@ class Handler(BaseHTTPRequestHandler):
                 u = urlparse(val)
                 if (u.hostname or "").lower() not in ("127.0.0.1", "localhost"):
                     return False
-                if host_port and u.port is not None and str(u.port) != host_port:
+                u_port = u.port or (443 if u.scheme == "https" else (80 if u.scheme == "http" else None))
+                if host_port and str(u_port or "") != host_port:
                     return False
         if require_token:
             tok = self.headers.get("X-Prisvest-Token") or ""
@@ -1440,12 +1889,37 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, target.read_bytes(), ctype)
             return
-        if path in ("/", "/index.html", "/invest"):
-            self._send(200, render().encode("utf-8"), "text/html; charset=utf-8")
+        if path == "/welcome":
+            if _is_initialized():
+                self._redirect("/")
+                return
+            if WELCOME.exists():
+                self._send(200, render_welcome().encode("utf-8"), "text/html; charset=utf-8")
+            else:
+                self.send_error(404)
             return
-        if path == "/books":
+        if path in ("/", "/index.html", "/invest", "/books"):
+            if not _is_initialized():
+                self._redirect("/welcome")
+                return
+            prefs = _current_prefs()
+            enable_invest = bool(prefs.get("enable_invest", True))
+            order = prefs.get("nav_order") or ["invest", "books"]
+            if path in ("/", "/index.html"):
+                if (not enable_invest or order[0] == "books") and BOOKS.exists():
+                    bhtml = _apply_html_prefs(_inject_session_token(BOOKS.read_text(encoding="utf-8")), prefs)
+                    self._send(200, bhtml.encode("utf-8"), "text/html; charset=utf-8")
+                else:
+                    self._send(200, render().encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path == "/invest":
+                if not enable_invest:
+                    self._redirect("/books")
+                    return
+                self._send(200, render().encode("utf-8"), "text/html; charset=utf-8")
+                return
             if BOOKS.exists():
-                bhtml = _inject_session_token(BOOKS.read_text(encoding="utf-8"))
+                bhtml = _apply_html_prefs(_inject_session_token(BOOKS.read_text(encoding="utf-8")), prefs)
                 self._send(200, bhtml.encode("utf-8"), "text/html; charset=utf-8")
             else:
                 self.send_error(404)
@@ -1455,11 +1929,14 @@ class Handler(BaseHTTPRequestHandler):
             updater=updater, frozen=FROZEN,
             fetch_tencent_quotes=fetch_tencent_quotes,
             fetch_fund_info=fetch_fund_info,
+            is_initialized=_is_initialized,
+            ledger=ledger,
+            get_default_core_alert=lambda: ((load_json_with_example(CFG, default={}).get("params") or {}).get("core_spend_alert_monthly", 5000)),
         ):
             return
         if routes_mail.handle_get(self, path, parsed, mail_sync):
             return
-        if routes_books.handle_get(self, path, parsed, ledger, DATA, get_sidebar_badges, mail_sync=mail_sync):
+        if routes_books.handle_get(self, path, parsed, ledger, DATA, get_sidebar_badges, mail_sync=mail_sync, data_lock=_DATA_LOCK):
             return
         self.send_error(404)
 
@@ -1489,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if routes_mail.handle_post(self, path, body, mail_sync, sync_cashflow_actual):
             return
-        if routes_books.handle_post(self, path, body, ledger, sync_cashflow_actual, data_lock=_DATA_LOCK, mail_sync=mail_sync):
+        if routes_books.handle_post(self, path, body, ledger, sync_cashflow_actual, data_lock=_DATA_LOCK, mail_sync=mail_sync, ensure_initialized=_ensure_initialized_after_restore):
             return
         if routes_invest.handle_post(
             self, path, parsed, body,
@@ -1498,6 +1975,7 @@ class Handler(BaseHTTPRequestHandler):
             setup_init=setup_init, save_radars=save_radars, calibrate=calibrate,
             load_json_with_example=load_json_with_example, atomic_write_json=atomic_write_json,
             build_dashboard_data=build_dashboard_data, save_preferences=save_preferences,
+            welcome_complete=welcome_complete, dismiss_reconcile=dismiss_reconcile,
         ):
             return
         self.send_error(404)

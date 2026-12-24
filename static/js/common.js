@@ -475,6 +475,27 @@ function applyThemeBtn() {
     syncThemeBtn();
   }, document.getElementById('themeBtn'));
 }
+function getAppThemeMode() {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    if (v === 'light' || v === 'dark') return v;
+  } catch (e) {}
+  return 'system';
+}
+window.getAppThemeMode = getAppThemeMode;
+window.setAppTheme = (mode, originEl) => {
+  const m = (mode === 'light' || mode === 'dark') ? mode : 'system';
+  runThemeSwitch(() => {
+    if (m === 'system') {
+      document.documentElement.removeAttribute('data-theme');
+      try { localStorage.removeItem(THEME_KEY); } catch (e) {}
+    } else {
+      document.documentElement.setAttribute('data-theme', m);
+      try { localStorage.setItem(THEME_KEY, m); } catch (e) {}
+    }
+    syncThemeBtn();
+  }, originEl || document.getElementById('themeBtn'));
+};
 try {
   const _savedTheme = localStorage.getItem(THEME_KEY);
   if (_savedTheme) document.documentElement.setAttribute('data-theme', _savedTheme);
@@ -558,7 +579,7 @@ syncThemeBtn();
       el.addEventListener('mousedown', e => {
         if (e.button !== 0 || e.target.closest('button,a,input,select')) return;
         if (e.detail === 2) { toggleMax(); return; }
-        api.win_drag();
+        Promise.resolve(api.win_drag()).then(r => { if (r && typeof r.maximized === 'boolean') syncMaxIcon(r.maximized); });
       });
     });
 
@@ -584,6 +605,230 @@ syncThemeBtn();
   }
   initWinChrome();
   window.addEventListener('pywebviewready', initWinChrome);
+
+  // Sidebar nav ordering (drag-and-drop or swap button; persisted via /api/preferences)
+  window.isInvestEnabled = () => document.documentElement.getAttribute('data-invest-off') !== '1';
+  window.getNavOrder = () => (document.documentElement.getAttribute('data-nav-order') === 'books-first') ? ['books', 'invest'] : ['invest', 'books'];
+  window.navigateByNavSlot = (idx) => {
+    if (!window.isInvestEnabled()) { location.href = '/books'; return; }
+    const order = window.getNavOrder();
+    const target = order[idx] || (idx === 0 ? 'invest' : 'books');
+    location.href = target === 'books' ? '/books' : '/invest';
+  };
+  window.applyNavOrderAttr = (order) => {
+    if (Array.isArray(order) && order[0] === 'books') document.documentElement.setAttribute('data-nav-order', 'books-first');
+    else document.documentElement.removeAttribute('data-nav-order');
+  };
+  window.saveNavOrder = async (nextOrder) => {
+    const prev = window.getNavOrder();
+    const norm = (Array.isArray(nextOrder) && nextOrder[0] === 'books') ? ['books', 'invest'] : ['invest', 'books'];
+    window.applyNavOrderAttr(norm);
+    try {
+      const res = await fetch('/api/preferences', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nav_order: norm }),
+      });
+      const out = await res.json();
+      if (!res.ok || !out.ok) throw new Error((out && out.err) || '保存失败');
+      if (typeof DATA === 'object' && DATA && DATA.rules && DATA.rules.preferences) DATA.rules.preferences.nav_order = norm;
+      if (typeof toast === 'function') toast(norm[0] === 'books' ? '已改为「记账 → 投资」（启动默认打开记账）' : '已改为「投资 → 记账」（启动默认打开投资）');
+    } catch (err) {
+      window.applyNavOrderAttr(prev);
+      if (typeof toast === 'function') toast('调换顺序失败：' + (err.message || err));
+    }
+  };
+  (function initSidebarNavOrder() {
+    const navList = document.getElementById('navList');
+    if (navList) {
+      let activeItem = null, otherItem = null, startY = 0, pointerId = null;
+      let dragged = false, suppressClick = false, willSwap = false;
+
+      navList.addEventListener('click', e => {
+        if (suppressClick) {
+          e.preventDefault();
+          e.stopPropagation();
+          suppressClick = false;
+        }
+      }, true);
+
+      navList.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        const a = e.target.closest && e.target.closest('a[data-nav]');
+        if (!a) return;
+        const items = [...navList.querySelectorAll('a[data-nav]')].filter(x => !(x.dataset.nav === 'invest' && !window.isInvestEnabled()));
+        if (items.length < 2) return;
+        activeItem = a;
+        otherItem = items.find(x => x !== a) || null;
+        startY = e.clientY;
+        pointerId = e.pointerId;
+        dragged = false;
+        willSwap = false;
+      });
+
+      const onMove = e => {
+        if (!activeItem || e.pointerId !== pointerId) return;
+        const dy = e.clientY - startY;
+        if (!dragged && Math.abs(dy) < 6) return;
+        if (!dragged) {
+          dragged = true;
+          activeItem.classList.add('dragging');
+          try { if (activeItem.setPointerCapture) activeItem.setPointerCapture(pointerId); } catch (err) {}
+        }
+        e.preventDefault();
+        const clamped = Math.max(-56, Math.min(56, dy));
+        activeItem.style.transform = `translateY(${clamped}px)`;
+        if (otherItem && activeItem.getBoundingClientRect && otherItem.getBoundingClientRect) {
+          const cur = window.getNavOrder();
+          const activeIsFirst = activeItem.dataset.nav === cur[0];
+          const otherRect = otherItem.getBoundingClientRect();
+          const otherMid = otherRect.top + otherRect.height / 2;
+          willSwap = activeIsFirst ? (e.clientY > otherMid) : (e.clientY < otherMid);
+          otherItem.classList.toggle('drag-over', willSwap);
+        }
+      };
+
+      const finish = e => {
+        if (!activeItem || (e && e.pointerId !== undefined && e.pointerId !== pointerId)) return;
+        const didDrag = dragged;
+        const doSwap = didDrag && willSwap;
+        try { if (activeItem.releasePointerCapture && pointerId != null) activeItem.releasePointerCapture(pointerId); } catch (err) {}
+        activeItem.classList.remove('dragging');
+        activeItem.style.transform = '';
+        if (otherItem) otherItem.classList.remove('drag-over');
+        activeItem = null;
+        otherItem = null;
+        pointerId = null;
+        dragged = false;
+        willSwap = false;
+        if (didDrag) {
+          suppressClick = true;
+          setTimeout(() => { suppressClick = false; }, 120);
+        }
+        if (doSwap) {
+          const cur = window.getNavOrder();
+          window.saveNavOrder([cur[1], cur[0]]);
+        }
+      };
+
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    }
+  })();
+
+  // Global App Settings modal (dynamically mounted so dashboard & books share one source of truth)
+  (function initAppSettings() {
+    const openBtn = document.getElementById('appSettingsBtn');
+    if (!openBtn) return;
+    let modal = null;
+    const ensureModal = () => {
+      if (modal) return modal;
+      modal = document.createElement('div');
+      modal.id = 'appSettingsModal';
+      modal.className = 'modal';
+      modal.hidden = true;
+      modal.innerHTML =
+        '<div class="box" style="width:min(460px,92vw)">' +
+        '<div class="modal-head"><h3>应用设置</h3><button type="button" class="modal-x" id="asCloseX" aria-label="关闭">×</button></div>' +
+        '<div class="as-list">' +
+          '<div class="as-row">' +
+            '<div class="as-row-main"><b>启用投资模块</b><span class="as-hint">关闭后隐藏左侧「投资」入口，已有持仓数据不会删除。</span></div>' +
+            '<label class="as-switch" aria-label="启用投资模块"><input type="checkbox" id="asInvestToggle"><i></i></label>' +
+          '</div>' +
+          '<div class="as-row" id="asNavRow">' +
+            '<div class="as-row-main"><b>默认首页顺序</b><span class="as-hint">与左侧栏拖拽排序保持同步</span></div>' +
+            '<div class="as-seg" id="asNavSeg"><button type="button" data-order="invest">投资优先</button><button type="button" data-order="books">记账优先</button></div>' +
+          '</div>' +
+          '<div class="as-row">' +
+            '<div class="as-row-main"><b>外观主题</b><span class="as-hint">跟随系统或固定浅色/深色</span></div>' +
+            '<div class="as-seg" id="asThemeSeg"><button type="button" data-theme-opt="system">跟随系统</button><button type="button" data-theme-opt="light">浅色</button><button type="button" data-theme-opt="dark">深色</button></div>' +
+          '</div>' +
+        '</div>' +
+        '<button type="button" id="asGoInvestBtn" class="as-go" hidden>前往投资页配置持仓</button>' +
+        '<div class="foot"><button type="button" id="asCloseBtn" class="primary">完成</button></div>' +
+        '</div>';
+      document.body.appendChild(modal);
+      if (typeof window._observeModalScroll === 'function') window._observeModalScroll(modal);
+
+      const invChk = modal.querySelector('#asInvestToggle');
+      const navRow = modal.querySelector('#asNavRow');
+      const goBtn = modal.querySelector('#asGoInvestBtn');
+      const navBtns = [...modal.querySelectorAll('#asNavSeg button[data-order]')];
+      const themeBtns = [...modal.querySelectorAll('#asThemeSeg button[data-theme-opt]')];
+
+      const syncUI = () => {
+        const invOn = window.isInvestEnabled();
+        if (invChk) invChk.checked = invOn;
+        if (navRow) navRow.hidden = !invOn;
+        const first = window.getNavOrder()[0];
+        navBtns.forEach(b => b.classList.toggle('on', b.dataset.order === first));
+        const curT = getAppThemeMode();
+        themeBtns.forEach(b => b.classList.toggle('on', b.dataset.themeOpt === curT));
+      };
+      modal._syncUI = syncUI;
+
+      invChk.addEventListener('change', async () => {
+        const nextVal = !!invChk.checked;
+        invChk.disabled = true;
+        try {
+          const res = await fetch('/api/preferences', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enable_invest: nextVal }),
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '保存失败');
+          if (nextVal) {
+            document.documentElement.removeAttribute('data-invest-off');
+            if (goBtn) goBtn.hidden = location.pathname === '/invest';
+            toast('已启用投资模块');
+          } else {
+            document.documentElement.setAttribute('data-invest-off', '1');
+            if (goBtn) goBtn.hidden = true;
+            toast('已切换为纯记账模式（已有持仓数据已保留）');
+            if (location.pathname === '/invest' || location.pathname === '/') {
+              setTimeout(() => { location.href = '/books'; }, 280);
+            }
+          }
+          if (typeof DATA === 'object' && DATA && DATA.rules && DATA.rules.preferences) DATA.rules.preferences.enable_invest = nextVal;
+          syncUI();
+        } catch (err) {
+          invChk.checked = !nextVal;
+          toast('保存失败：' + (err.message || err));
+        } finally {
+          invChk.disabled = false;
+        }
+      });
+
+      navBtns.forEach(b => b.addEventListener('click', async () => {
+        const first = b.dataset.order === 'books' ? 'books' : 'invest';
+        const next = first === 'books' ? ['books', 'invest'] : ['invest', 'books'];
+        await window.saveNavOrder(next);
+        syncUI();
+      }));
+
+      themeBtns.forEach(b => b.addEventListener('click', () => {
+        window.setAppTheme(b.dataset.themeOpt, b);
+        themeBtns.forEach(x => x.classList.toggle('on', x === b));
+      }));
+
+      if (goBtn) goBtn.addEventListener('click', () => { location.href = '/invest'; });
+      const close = () => { modal.hidden = true; };
+      modal.querySelector('#asCloseX').addEventListener('click', close);
+      modal.querySelector('#asCloseBtn').addEventListener('click', close);
+      registerModalEsc(modal, 45);
+      return modal;
+    };
+
+    openBtn.addEventListener('click', () => {
+      const m = ensureModal();
+      const goBtn = m.querySelector('#asGoInvestBtn');
+      if (goBtn) goBtn.hidden = true;
+      m._syncUI();
+      m.hidden = false;
+    });
+  })();
 
   // Unified architectural tooltip (replaces native browser title popups)
   const tipEl = document.getElementById('uiTip');
@@ -625,15 +870,34 @@ syncThemeBtn();
       activeTipTarget = t;
       const txt = t.getAttribute('data-tip') || '';
       if (!txt) return;
+      const delay = t.classList && t.classList.contains('help-q') ? 60 : 180;
       tipTimer = setTimeout(() => {
         if (activeTipTarget !== t) return;
         tipEl.textContent = txt;
-        tipEl.classList.toggle('has-money', /[¥元]/.test(txt));
+        tipEl.classList.toggle('has-money', !(t.classList && t.classList.contains('help-q')) && /[¥元]/.test(txt));
         tipEl.style.left = '-9999px';
         tipEl.style.top = '-9999px';
         tipEl.classList.add('on');
         placeTip(tipX, tipY);
-      }, 180);
+      }, delay);
+    }, true);
+    document.addEventListener('focusin', e => {
+      const t = e.target && e.target.closest ? e.target.closest('.help-q[data-tip]') : null;
+      if (!t || !t.getBoundingClientRect) return;
+      hideTip();
+      activeTipTarget = t;
+      const txt = t.getAttribute('data-tip') || '';
+      if (!txt) return;
+      const r = t.getBoundingClientRect();
+      tipEl.textContent = txt;
+      tipEl.classList.remove('has-money');
+      tipEl.style.left = '-9999px';
+      tipEl.style.top = '-9999px';
+      tipEl.classList.add('on');
+      placeTip(r.left + r.width / 2, r.bottom);
+    }, true);
+    document.addEventListener('focusout', e => {
+      if (e.target && e.target.closest && e.target.closest('.help-q[data-tip]')) hideTip();
     }, true);
     document.addEventListener('mousemove', e => {
       if (!activeTipTarget) return;

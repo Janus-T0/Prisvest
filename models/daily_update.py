@@ -30,6 +30,8 @@ def log(msg):
 
 def is_trading_day(day):
     try:
+        if socket.getdefaulttimeout() is None:
+            socket.setdefaulttimeout(15)
         import akshare as ak
         fn = getattr(ak, "calendar_trade_date_hist_sina", None) \
             or getattr(ak, "tool_trade_date_hist_sina")

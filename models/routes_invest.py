@@ -3,13 +3,36 @@
 import json
 import os
 import re
+import sys
 import threading
+from pathlib import Path
 from urllib.parse import parse_qs
 
 
-def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, fetch_fund_info=None):
+def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, fetch_fund_info=None, is_initialized=None, ledger=None, get_default_core_alert=None):
     if path == "/api/ping":
         handler._json({"ok": True})
+        return True
+
+    if path == "/api/welcome/status":
+        books_months = 0
+        if ledger is not None and hasattr(ledger, "all_months"):
+            try:
+                books_months = len(ledger.all_months())
+            except Exception:
+                books_months = 0
+        core_alert = 5000
+        if callable(get_default_core_alert):
+            try:
+                core_alert = get_default_core_alert()
+            except Exception:
+                core_alert = 5000
+        handler._json({
+            "ok": True,
+            "initialized": bool(is_initialized()) if callable(is_initialized) else True,
+            "books_months": books_months,
+            "default_core_alert": core_alert,
+        })
         return True
 
     if path == "/api/fund_info":
@@ -77,7 +100,33 @@ def handle_post(
     atomic_write_json,
     build_dashboard_data=None,
     save_preferences=None,
+    welcome_complete=None,
+    dismiss_reconcile=None,
 ):
+    if path == "/api/reconcile/dismiss":
+        if not callable(dismiss_reconcile):
+            handler._json({"ok": False, "err": "reconcile dismiss api unavailable"}, 503)
+            return True
+        try:
+            req = json.loads(body.decode("utf-8")) if body else {}
+            handler._json(dismiss_reconcile(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+    if path == "/api/welcome/complete":
+        if not callable(welcome_complete):
+            handler._json({"ok": False, "err": "welcome api unavailable"}, 503)
+            return True
+        try:
+            req = json.loads(body.decode("utf-8")) if body else {}
+            handler._json(welcome_complete(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
     if path == "/api/refresh":
         q = parse_qs(parsed.query)
         auto = (q.get("auto") or ["0"])[0] == "1"
@@ -120,7 +169,8 @@ def handle_post(
 
     if path == "/api/update/apply":
         try:
-            out = updater.download_and_apply(root, pid=os.getpid())
+            app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else root
+            out = updater.download_and_apply(app_dir, pid=os.getpid())
 
             def _quit_soon():
                 try:

@@ -10,6 +10,7 @@ import ctypes
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -38,8 +39,21 @@ else:
     CODE_DIR = Path(__file__).resolve().parent
     _default_root = CODE_DIR.parent
 
-ROOT = Path(os.environ.get("FINANCE_ROOT") or _default_root)
-os.environ.setdefault("FINANCE_ROOT", str(ROOT))
+_REPO_ROOT = _default_root
+FRESH_SANDBOX = "--fresh" in sys.argv
+if FRESH_SANDBOX:
+    _SANDBOX_BASE = Path(os.environ.get("LOCALAPPDATA", str(CODE_DIR))) / "FinanceModel" / "sandbox"
+    ROOT = _SANDBOX_BASE / "root"
+    os.environ["FINANCE_ROOT"] = str(ROOT)
+    LOCAL = _SANDBOX_BASE / "local"
+    APP_TITLE = "Prisvest [新用户沙盒]"
+    _MUTEX_NAME = "Local\\FinanceBoardAppSandbox"
+else:
+    ROOT = Path(os.environ.get("FINANCE_ROOT") or _default_root)
+    os.environ.setdefault("FINANCE_ROOT", str(ROOT))
+    LOCAL = Path(os.environ.get("LOCALAPPDATA", str(CODE_DIR))) / "FinanceModel"
+    APP_TITLE = "Prisvest"
+    _MUTEX_NAME = "Local\\FinanceBoardApp"
 WEBVIEW2_ARGS = (
     "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1 "
     "--disable-backgrounding-occluded-windows "
@@ -49,14 +63,13 @@ WEBVIEW2_ARGS = (
 )
 os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", WEBVIEW2_ARGS)
 sys.path.insert(0, str(CODE_DIR))
-sys.path.insert(0, str(ROOT / "记账"))
+sys.path.insert(0, str(_REPO_ROOT / "记账"))
 
-LOCAL = Path(os.environ.get("LOCALAPPDATA", str(CODE_DIR))) / "FinanceModel"
 LOG = LOCAL / "app.log"
 STATE = LOCAL / "window.json"
 INSTANCE_FILE = LOCAL / "instance.json"
-ICON = (Path(sys._MEIPASS) if FROZEN else ROOT) / "icon.ico"
-APP_TITLE = "Prisvest"
+ICON = (Path(sys._MEIPASS) if FROZEN else _REPO_ROOT) / "icon.ico"
+MIN_WIN_SIZE = (1020, 680)
 
 _MUTEX = None
 
@@ -148,7 +161,7 @@ def _kill_zombie_exes():
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             return
-        if not FROZEN:
+        if not FROZEN or FRESH_SANDBOX:
             return
         exe_name = Path(sys.executable).name
         for p in _query_win_processes(exe_name=exe_name):
@@ -263,6 +276,39 @@ def _try_wake_existing(timeout=1.5):
     return "unresponsive", port
 
 
+def _write_instance_placeholder():
+    try:
+        LOCAL.mkdir(parents=True, exist_ok=True)
+        INSTANCE_FILE.write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "exe": str(Path(sys.executable).resolve()),
+                "created_at": time.time(),
+                "port": 0,
+            }),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _cleanup_before_exit(srv_mod=None):
+    try:
+        import routes_books as _rb
+        if hasattr(_rb, "_cleanup_all_upload_stages"):
+            _rb._cleanup_all_upload_stages()
+    except Exception:
+        pass
+    lock = getattr(srv_mod, "_DATA_LOCK", None) if srv_mod is not None else None
+    if lock is not None:
+        try:
+            if hasattr(lock, "acquire"):
+                if lock.acquire(timeout=2.0):
+                    lock.release()
+        except Exception:
+            pass
+
+
 def single_instance():
     """同一时间只允许一个窗口；已有实例时唤醒并切到前台，若卡死/无窗口则自动清理重启。"""
     global _MUTEX
@@ -271,7 +317,7 @@ def single_instance():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.restype = ctypes.c_void_p
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-    _MUTEX = k32.CreateMutexW(None, False, "Local\\FinanceBoardApp")
+    _MUTEX = k32.CreateMutexW(None, False, _MUTEX_NAME)
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         status, port = _try_wake_existing()
         hwnd = _find_main_window()
@@ -291,7 +337,14 @@ def single_instance():
             except OSError:
                 pass
             time.sleep(0.6)
-            _MUTEX = k32.CreateMutexW(None, False, "Local\\FinanceBoardApp")
+            _MUTEX = k32.CreateMutexW(None, False, _MUTEX_NAME)
+            if ctypes.get_last_error() == 183:
+                log("single_instance: lost restart race on mutex")
+                if _MUTEX:
+                    k32.CloseHandle(_MUTEX)
+                    _MUTEX = None
+                return False
+            _write_instance_placeholder()
             return True
         if not hwnd:
             time.sleep(1.5)
@@ -305,7 +358,14 @@ def single_instance():
         _MUTEX = None
         _kill_zombie_exes()
         time.sleep(0.8)
-        _MUTEX = k32.CreateMutexW(None, False, "Local\\FinanceBoardApp")
+        _MUTEX = k32.CreateMutexW(None, False, _MUTEX_NAME)
+        if ctypes.get_last_error() == 183:
+            log("single_instance: lost zombie-cleanup race on mutex")
+            if _MUTEX:
+                k32.CloseHandle(_MUTEX)
+                _MUTEX = None
+            return False
+    _write_instance_placeholder()
     return True
 
 
@@ -345,9 +405,16 @@ def _get_primary_scale():
 def _get_window_hwnd(window=None):
     if os.name != "nt":
         return 0
+    if window is not None:
+        cached = getattr(window, "_cached_hwnd", 0)
+        if cached:
+            return int(cached)
     try:
         if window is not None and getattr(window, "native", None) is not None:
-            return int(window.native.Handle.ToInt64())
+            hwnd = int(window.native.Handle.ToInt64())
+            if hwnd:
+                window._cached_hwnd = hwnd
+            return hwnd
     except Exception:
         pass
     try:
@@ -505,7 +572,19 @@ def _enable_taskbar_minimize(hwnd):
             _ORIG_WNDPROC = get_ptr(h, -4)  # GWLP_WNDPROC
 
             def _wndproc(h_win, msg, wp, lp):
-                if msg == 0x0083 and wp:  # WM_NCCALCSIZE: 去掉原生标题栏与边框，仅保留客户端区域
+                if msg == 0x0083 and wp:  # WM_NCCALCSIZE: 去掉原生标题栏与边框，最大化时扣除缩放边框避免裁切
+                    try:
+                        if lp and u32.IsZoomed(h_win):
+                            rc = wt.RECT.from_address(lp)
+                            pad = u32.GetSystemMetrics(92)  # SM_CXPADDEDBORDER
+                            fx = u32.GetSystemMetrics(32) + pad  # SM_CXSIZEFRAME
+                            fy = u32.GetSystemMetrics(33) + pad  # SM_CYSIZEFRAME
+                            rc.left += fx
+                            rc.right -= fx
+                            rc.top += fy
+                            rc.bottom -= fy
+                    except Exception:
+                        pass
                     return 0
                 return u32.CallWindowProcW(ctypes.c_void_p(_ORIG_WNDPROC), h_win, msg, wp, lp)
 
@@ -546,6 +625,54 @@ def _set_dwm_corners(hwnd, rounded=True):
         dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 33, ctypes.byref(pref), 4)
         border = ctypes.c_uint(0xFFFFFFFF if rounded else 0xFFFFFFFE)
         dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 34, ctypes.byref(border), 4)
+    except Exception:
+        pass
+
+
+def _calc_resize_rect(edge, start_cursor, cur_cursor, start_rect, min_size):
+    sx, sy = start_cursor
+    cx, cy = cur_cursor
+    rx, ry, rw, rh = start_rect
+    min_w = max(1, int(min_size[0]))
+    min_h = max(1, int(min_size[1]))
+    eff_min_w = min(min_w, rw)
+    eff_min_h = min(min_h, rh)
+    dx, dy = cx - sx, cy - sy
+    nx, ny, nw, nh = rx, ry, rw, rh
+    if "e" in edge:
+        nw = max(eff_min_w, rw + dx)
+    if "s" in edge:
+        nh = max(eff_min_h, rh + dy)
+    if "w" in edge:
+        nw = max(eff_min_w, rw - dx)
+        nx = rx + (rw - nw)
+    if "n" in edge:
+        nh = max(eff_min_h, rh - dy)
+        ny = ry + (rh - nh)
+    return (nx, ny, nw, nh)
+
+
+def _sync_form_min_size(form, hwnd, dpi_override=None):
+    """按窗口当前所在屏幕 DPI 实时同步 MinimumSize，避免从 1K 拖到 2K 屏时最小逻辑宽缩水。"""
+    if form is None or os.name != "nt":
+        return
+    try:
+        scale = None
+        if dpi_override:
+            scale = float(dpi_override) / 96.0
+        elif hwnd:
+            u32 = ctypes.windll.user32
+            u32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+            u32.GetDpiForWindow.restype = ctypes.c_uint
+            dpi = u32.GetDpiForWindow(ctypes.c_void_p(hwnd))
+            if dpi:
+                scale = dpi / 96.0
+        if not scale:
+            scale = _get_primary_scale()
+        from System.Drawing import Size
+        mw = int(round(MIN_WIN_SIZE[0] * scale))
+        mh = int(round(MIN_WIN_SIZE[1] * scale))
+        form.MinimumSize = Size(mw, mh)
     except Exception:
         pass
 
@@ -644,8 +771,9 @@ class Api:
     def win_drag(self):
         win, form, hwnd = self._win_form()
         if form is None or not hwnd or os.name != "nt":
-            return
+            return {}
         import System.Windows.Forms as WinForms
+        unmaximized = bool(self._is_max and self._pre_max_rect)
 
         def _do():
             if self._is_max and self._pre_max_rect:
@@ -655,10 +783,6 @@ class Api:
                 win._custom_maximized = False
                 _set_dwm_corners(hwnd, rounded=True)
                 self._set_rect(hwnd, cx - w // 2, cy - 16, w, h)
-                try:
-                    win.evaluate_js("window._syncWinMax && window._syncWinMax(false)")
-                except Exception:
-                    pass
             u32 = ctypes.windll.user32
             u32.ReleaseCapture()
             u32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
@@ -666,15 +790,43 @@ class Api:
             u32.SendMessageW(ctypes.c_void_p(hwnd), 0x00A1, ctypes.c_void_p(2), ctypes.c_void_p(0))
 
         form.BeginInvoke(WinForms.MethodInvoker(_do))
+        return {"maximized": False} if unmaximized else {}
+
+    @staticmethod
+    def _get_min_size(form, hwnd):
+        scale = None
+        if os.name == "nt" and hwnd:
+            try:
+                u32 = ctypes.windll.user32
+                u32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+                u32.GetDpiForWindow.restype = ctypes.c_uint
+                dpi = u32.GetDpiForWindow(ctypes.c_void_p(hwnd))
+                if dpi:
+                    scale = dpi / 96.0
+            except Exception:
+                scale = None
+        if scale:
+            return (int(round(MIN_WIN_SIZE[0] * scale)), int(round(MIN_WIN_SIZE[1] * scale)))
+        try:
+            if form is not None:
+                ms = form.MinimumSize
+                mw, mh = int(ms.Width), int(ms.Height)
+                if mw > 0 and mh > 0:
+                    return (mw, mh)
+        except Exception:
+            pass
+        scale = _get_primary_scale()
+        return (int(round(MIN_WIN_SIZE[0] * scale)), int(round(MIN_WIN_SIZE[1] * scale)))
 
     def win_resize_begin(self, edge):
         if self._is_max:
             return False
-        _, _, hwnd = self._win_form()
+        _, form, hwnd = self._win_form()
         rect = self._get_rect(hwnd) if hwnd else None
         if not rect:
             return False
-        self._resize_state = (str(edge), self._get_cursor(), rect)
+        min_size = self._get_min_size(form, hwnd)
+        self._resize_state = (str(edge), self._get_cursor(), rect, min_size, rect)
         return True
 
     def win_resize_move(self):
@@ -683,22 +835,12 @@ class Api:
         _, _, hwnd = self._win_form()
         if not hwnd:
             return
-        edge, (sx, sy), (rx, ry, rw, rh) = self._resize_state
-        cx, cy = self._get_cursor()
-        dx, dy = cx - sx, cy - sy
-        nx, ny, nw, nh = rx, ry, rw, rh
-        min_w, min_h = 960, 640
-        if "e" in edge:
-            nw = max(min_w, rw + dx)
-        if "s" in edge:
-            nh = max(min_h, rh + dy)
-        if "w" in edge:
-            nw = max(min_w, rw - dx)
-            nx = rx + (rw - nw)
-        if "n" in edge:
-            nh = max(min_h, rh - dy)
-            ny = ry + (rh - nh)
-        self._set_rect(hwnd, nx, ny, nw, nh)
+        edge, start_cursor, start_rect, min_size, last_rect = self._resize_state
+        new_rect = _calc_resize_rect(edge, start_cursor, self._get_cursor(), start_rect, min_size)
+        if new_rect == last_rect:
+            return
+        self._set_rect(hwnd, *new_rect)
+        self._resize_state = (edge, start_cursor, start_rect, min_size, new_rect)
 
     def pick_and_import(self):
         win = self._webview.windows[0]
@@ -821,10 +963,23 @@ def start_server(srv):
     return httpd, port
 
 
+def _reset_sandbox():
+    """清空并重建隔离的新用户沙盒目录（含独立 WebView2 存储），绝不触碰真实仓库数据。"""
+    shutil.rmtree(ROOT, ignore_errors=True)
+    for sub in (ROOT, ROOT / "models", ROOT / "记账"):
+        sub.mkdir(parents=True, exist_ok=True)
+    wv_dir = LOCAL / "webview"
+    shutil.rmtree(wv_dir, ignore_errors=True)
+    wv_dir.mkdir(parents=True, exist_ok=True)
+
+
 def main():
     _enable_high_dpi()
     if not single_instance():
         return
+    if FRESH_SANDBOX:
+        _reset_sandbox()
+        log(f"fresh sandbox reset root={ROOT} local={LOCAL}")
     t0 = time.monotonic()
     webview, srv, ledger = _load_runtime()
     t_imp = time.monotonic() - t0
@@ -838,7 +993,7 @@ def main():
     kwargs = dict(
         width=geo.get("width", 1460),
         height=geo.get("height", 940),
-        min_size=(1020, 680),
+        min_size=MIN_WIN_SIZE,
         frameless=True,
         easy_drag=False,
         background_color=_default_bg_color(),
@@ -941,16 +1096,33 @@ def main():
                 if str(getattr(args, "Reason", "")) == "SessionUnlock":
                     _recover_webview("session_unlock", allow_reload=process_failed[0])
 
-            wv = getattr(form, "webview", None)
-            core = getattr(wv, "CoreWebView2", None) if wv is not None else None
-            if core is not None:
-                core.ProcessFailed += _on_process_failed
-            form.Resize += _on_resize
-            form.Activated += _on_activated
-            SystemEvents.PowerModeChanged += _on_power
-            SystemEvents.SessionSwitch += _on_session
-            sys_hooks.append(("PowerModeChanged", _on_power))
-            sys_hooks.append(("SessionSwitch", _on_session))
+            def _on_dpi_changed(sender, args):
+                try:
+                    new_dpi = getattr(args, "DeviceDpiNew", None)
+                    _sync_form_min_size(form, _get_window_hwnd(window), dpi_override=new_dpi)
+                except Exception:
+                    pass
+
+            def _bind():
+                if closed_ev.is_set():
+                    return
+                try:
+                    wv = getattr(form, "webview", None)
+                    core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                    if core is not None:
+                        core.ProcessFailed += _on_process_failed
+                    form.Resize += _on_resize
+                    form.Activated += _on_activated
+                    if hasattr(form, "DpiChanged"):
+                        form.DpiChanged += _on_dpi_changed
+                    SystemEvents.PowerModeChanged += _on_power
+                    SystemEvents.SessionSwitch += _on_session
+                    sys_hooks.append(("PowerModeChanged", _on_power))
+                    sys_hooks.append(("SessionSwitch", _on_session))
+                except Exception as e:
+                    log(f"attach_webview_hooks bind failed: {e}")
+
+            form.BeginInvoke(WinForms.MethodInvoker(_bind))
         except Exception as e:
             log(f"attach_webview_hooks failed: {e}")
 
@@ -992,6 +1164,7 @@ def main():
         _detach_sys_hooks()
         _clear_instance()
         write_geometry(window)
+        _cleanup_before_exit(srv)
         threading.Timer(1.5, os._exit, args=(0,)).start()
 
     def _watchdog():
@@ -1015,13 +1188,27 @@ def main():
             shown_applied[0] = True
             hwnd = _get_window_hwnd(window)
             if hwnd:
-                _enable_taskbar_minimize(hwnd)
-                _set_dwm_corners(hwnd, rounded=True)
-                if phys_rect:
+                window._cached_hwnd = hwnd
+
+                def _apply_shell():
+                    _enable_taskbar_minimize(hwnd)
+                    _set_dwm_corners(hwnd, rounded=True)
+                    _sync_form_min_size(getattr(window, "native", None), hwnd)
+                    if phys_rect:
+                        try:
+                            Api._set_rect(hwnd, phys_rect[0], phys_rect[1], phys_rect[2], phys_rect[3])
+                        except Exception:
+                            pass
+
+                form = getattr(window, "native", None)
+                if form is not None:
                     try:
-                        Api._set_rect(hwnd, phys_rect[0], phys_rect[1], phys_rect[2], phys_rect[3])
+                        import System.Windows.Forms as WinForms
+                        form.BeginInvoke(WinForms.MethodInvoker(_apply_shell))
+                        return
                     except Exception:
                         pass
+                _apply_shell()
 
     window.events.shown += _on_shown
     window.events.loaded += _on_loaded
@@ -1039,6 +1226,7 @@ def main():
     srv.ON_WAKE = None
     _detach_sys_hooks()
     _clear_instance()
+    _cleanup_before_exit(srv)
     try:
         httpd.server_close()
     except Exception:
@@ -1068,6 +1256,14 @@ def _check_bundle():
             __import__(name)
         except Exception as e:
             missing.append(f"{name}:{e!r}")
+    if not missing:
+        try:
+            import ledger as _ledger
+            rules = _ledger.load_rules()
+            if not isinstance(rules, dict) or not (rules.get("categories") or rules.get("spend_categories")):
+                missing.append("ledger.load_rules:invalid rules payload")
+        except Exception as e:
+            missing.append(f"ledger.load_rules:{e!r}")
     if missing:
         log("check_bundle FAILED " + "; ".join(missing))
         if sys.stdout is not None:

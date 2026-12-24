@@ -54,8 +54,8 @@
 
 - `models/`：桌面入口 `app.py`、本地服务 `serve_dashboard.py`、路由模块（`routes_invest.py` / `routes_books.py` / `routes_mail.py`）、并发文件锁 `safeio.py`、自检脚本 `health_check.py`、行情更新与回测脚本
 - `记账/`：账单解析器 `importers.py`、账本核心 `ledger.py`（分类引擎 `ledger_classify.py`、统计分析 `ledger_analytics.py`）、邮箱同步 `mail_sync.py` 与分类规则
-- `static/`：公共与页面样式（`css/common.css`、`css/dash.css`、`css/books.css`）及前端脚本（`js/common.js`、`js/dash_*.js`、`js/books_*.js`）
-- `dashboard.template.html` / `books.template.html`：投资页与记账页模板
+- `static/`：公共与页面样式（`css/common.css`、`css/dash.css`、`css/books.css`、`css/welcome.css`）及前端脚本（`js/common.js`、`js/dash_*.js`、`js/books_*.js`、`js/welcome.js`）
+- `dashboard.template.html` / `books.template.html` / `welcome.template.html`：投资页、记账页与首次启动欢迎页模板
 - `icon_gen.py` / `icon.ico`：应用图标生成脚本与图标文件
 
 ## 测试

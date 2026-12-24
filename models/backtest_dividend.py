@@ -60,6 +60,8 @@ def run(full, dy, start, mode):
             shares += amt * (1 - FEE) / full.loc[d]
             cfs.append((d, -amt))
         curve.append((d, shares * full.loc[d]))
+    if not curve:
+        return {"final": 0.0, "in": 0.0, "irr": None, "mdd": 0.0}
     s = pd.Series(dict(curve)).sort_index()
     cfs.append((s.index[-1], float(s.iloc[-1])))
     total_in = sum(-a for _, a in cfs if a < 0)
@@ -76,7 +78,8 @@ def main():
     full = get_close("H00922")
     price = get_close("000922")
     idx = full.index.intersection(price.index)
-    r = (full.loc[idx] / price.loc[idx]).dropna()
+    price_pos = price.loc[idx].where(price.loc[idx] > 0)
+    r = (full.loc[idx] / price_pos).dropna()
     dy = ((r / r.shift(250) - 1) * 100).dropna()
     print(f"  股息率序列 {dy.index[0].date()} ~ {dy.index[-1].date()}  {len(dy)} 天")
     print(f"  当前股息率 {dy.iloc[-1]:.2f}%\n")

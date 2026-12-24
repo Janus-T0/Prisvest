@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +31,9 @@ _ALLOWED_HOSTS = (
 )
 _SHA_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 _VER_RE = re.compile(r"^\s*[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_SAFE_VER_RE = re.compile(r"^\d+(?:\.\d+){1,2}(?:-[0-9A-Za-z.-]+)?$")
+_APPLY_LOCK = threading.Lock()
+_APPLY_ACTIVE = False
 _CACHE = {"ts": 0.0, "repo": None, "result": None}
 
 
@@ -179,14 +183,22 @@ def _sha256_file(path):
     return h.hexdigest().lower()
 
 
+class _AllowedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_github_url(newurl):
+            raise ValueError(f"拒绝非 GitHub 官方 HTTPS 重定向地址: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download_to(url, dest, max_bytes=MAX_ZIP_BYTES, timeout=60):
     if not _is_allowed_github_url(url):
         raise ValueError("拒绝非 GitHub 官方 HTTPS 下载地址")
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": f"Prisvest/{APP_VERSION}"})
+    opener = urllib.request.build_opener(_AllowedRedirectHandler)
     got = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         final_url = resp.geturl()
         if not _is_allowed_github_url(final_url):
             raise ValueError("重定向目标非 GitHub 官方 HTTPS 地址")
@@ -229,6 +241,7 @@ def stage_update_zip(zip_path, expected_sha256, stage_dir):
                 total_bytes += int(info.file_size or 0)
                 if total_bytes > MAX_UNCOMPRESSED_BYTES:
                     raise ValueError("更新包解压体积超过上限")
+        written_total = 0
         for info in infos:
             target = (stage_root_resolved / info.filename).resolve()
             if info.is_dir():
@@ -236,7 +249,14 @@ def stage_update_zip(zip_path, expected_sha256, stage_dir):
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with z.open(info, "r") as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                while True:
+                    chunk = src.read(131072)
+                    if not chunk:
+                        break
+                    written_total += len(chunk)
+                    if written_total > MAX_UNCOMPRESSED_BYTES:
+                        raise ValueError("更新包实际解压体积超过上限")
+                    dst.write(chunk)
 
     if (stage_dir / "Prisvest.exe").exists():
         app_root = stage_dir
@@ -259,6 +279,7 @@ def stage_update_zip(zip_path, expected_sha256, stage_dir):
 def _write_apply_script(script_path):
     content = "\r\n".join([
         "@echo off",
+        "chcp 65001 >nul",
         "setlocal",
         "set /a tries=0",
         ":wait_loop",
@@ -269,7 +290,12 @@ def _write_apply_script(script_path):
         "ping 127.0.0.1 -n 2 >nul",
         "goto wait_loop",
         ":do_copy",
-        'robocopy "%PRISVEST_STAGE%" "%PRISVEST_TARGET%" /E /R:5 /W:1 /NFL /NDL /NJH /NJS >nul',
+        'if exist "%PRISVEST_STAGE%\\_internal" (',
+        '  robocopy "%PRISVEST_STAGE%\\_internal" "%PRISVEST_TARGET%\\_internal" /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS >nul',
+        "  if errorlevel 8 exit /b 1",
+        ")",
+        'robocopy "%PRISVEST_STAGE%" "%PRISVEST_TARGET%" /E /XD _internal /R:5 /W:1 /NFL /NDL /NJH /NJS >nul',
+        "if errorlevel 8 exit /b 1",
         'start "" "%PRISVEST_TARGET%\\Prisvest.exe"',
         "endlocal",
         "",
@@ -282,49 +308,63 @@ def _write_apply_script(script_path):
 
 def download_and_apply(app_dir, repo=None, pid=None):
     """下载最新版本、校验 SHA256 并拉起脱离更新脚本覆盖重启（仅限独立 exe 模式）。"""
+    global _APPLY_ACTIVE
     if not getattr(sys, "frozen", False):
         raise ValueError("源码模式请使用 git pull 更新")
-    info = check_update(repo=repo, force=True)
-    if not info.get("ok"):
-        raise ValueError(info.get("err") or info.get("message") or "检查更新失败")
-    if not info.get("has_update"):
-        raise ValueError("当前已是最新版本，无需更新")
-    dl_url = info.get("download_url") or ""
-    sha_url = info.get("sha_url") or ""
-    if not dl_url or not sha_url:
-        raise ValueError("该版本缺少 Windows 安装包或 SHA256 校验文件，请前往 Release 页面手动下载")
+    with _APPLY_LOCK:
+        if _APPLY_ACTIVE:
+            raise ValueError("更新正在进行中，请勿重复操作")
+        _APPLY_ACTIVE = True
+    try:
+        info = check_update(repo=repo, force=True)
+        if not info.get("ok"):
+            raise ValueError(info.get("err") or info.get("message") or "检查更新失败")
+        if not info.get("has_update"):
+            raise ValueError("当前已是最新版本，无需更新")
+        dl_url = info.get("download_url") or ""
+        sha_url = info.get("sha_url") or ""
+        if not dl_url or not sha_url:
+            raise ValueError("该版本缺少 Windows 安装包或 SHA256 校验文件，请前往 Release 页面手动下载")
 
-    latest = info["latest"]
-    upd_base = _updates_dir()
-    ver_dir = upd_base / latest
-    zip_path = ver_dir / ASSET_NAME
-    sha_path = ver_dir / SHA_ASSET_NAME
-    stage_dir = ver_dir / "stage"
+        latest = str(info.get("latest") or "").strip()
+        if not _SAFE_VER_RE.fullmatch(latest):
+            raise ValueError(f"无效的版本号格式：{latest}")
+        upd_base = _updates_dir().resolve()
+        ver_dir = (upd_base / latest).resolve()
+        if upd_base not in ver_dir.parents:
+            raise ValueError(f"非法的更新目录：{latest}")
+        zip_path = ver_dir / ASSET_NAME
+        sha_path = ver_dir / SHA_ASSET_NAME
+        stage_dir = ver_dir / "stage"
 
-    _download_to(sha_url, sha_path, max_bytes=1024 * 64, timeout=20)
-    sha_text = sha_path.read_text(encoding="ascii", errors="ignore")
-    m = _SHA_RE.search(sha_text)
-    if not m:
-        raise ValueError("无法解析 SHA256 校验文件")
-    expected_sha = m.group(1).lower()
+        _download_to(sha_url, sha_path, max_bytes=1024 * 64, timeout=20)
+        sha_text = sha_path.read_text(encoding="ascii", errors="ignore")
+        m = _SHA_RE.search(sha_text)
+        if not m:
+            raise ValueError("无法解析 SHA256 校验文件")
+        expected_sha = m.group(1).lower()
 
-    _download_to(dl_url, zip_path, max_bytes=MAX_ZIP_BYTES, timeout=120)
-    stage_root = stage_update_zip(zip_path, expected_sha, stage_dir)
+        _download_to(dl_url, zip_path, max_bytes=MAX_ZIP_BYTES, timeout=120)
+        stage_root = stage_update_zip(zip_path, expected_sha, stage_dir)
 
-    script_path = _write_apply_script(upd_base / "apply_update.cmd")
-    env = dict(os.environ)
-    env["PRISVEST_STAGE"] = str(stage_root)
-    env["PRISVEST_TARGET"] = str(Path(app_dir))
-    env["PRISVEST_PID"] = str(pid if pid is not None else os.getpid())
-    flags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    )
-    subprocess.Popen(
-        ["cmd.exe", "/c", str(script_path)],
-        env=env,
-        creationflags=flags,
-        close_fds=True,
-    )
-    return {"ok": True, "restarting": True, "version": latest}
+        script_path = _write_apply_script(upd_base / "apply_update.cmd")
+        env = dict(os.environ)
+        env["PRISVEST_STAGE"] = str(stage_root)
+        env["PRISVEST_TARGET"] = str(Path(app_dir))
+        env["PRISVEST_PID"] = str(pid if pid is not None else os.getpid())
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(script_path)],
+            env=env,
+            creationflags=flags,
+            close_fds=True,
+        )
+        return {"ok": True, "restarting": True, "version": latest}
+    except Exception:
+        with _APPLY_LOCK:
+            _APPLY_ACTIVE = False
+        raise

@@ -9,6 +9,21 @@ function makeTooltip(container) {
   return tip;
 }
 
+function positionChartTip(tip, container, prefX, rowY) {
+  const cw = container.clientWidth || 300;
+  const tw = tip.offsetWidth || 200;
+  const th = tip.offsetHeight || 32;
+  const maxLeft = Math.max(4, cw - tw - 8);
+  tip.style.left = clamp(prefX, 4, maxLeft) + 'px';
+  const scrollTop = container.scrollTop || 0;
+  const ch = container.clientHeight || 0;
+  let topPos = rowY - 4;
+  if (ch > 0 && topPos + th > scrollTop + ch - 4) {
+    topPos = Math.max(scrollTop + 4, rowY - th - 4);
+  }
+  tip.style.top = topPos + 'px';
+}
+
 function barColor(i) {
   return i === 0 ? 'var(--bar-1)' : 'var(--bar-rest)';
 }
@@ -70,8 +85,7 @@ function renderCategoryBars(d) {
       tip.textContent = `${it.name} · ${money(it.amount)} (${share}%) · ${it.count} 笔`
         + (cap ? ` · 预算 ${money0(cap)}` : '')
         + (anom ? ` · 高于均额 ${money0(anom.avg)} (${anom.ratio}×)` : '');
-      tip.style.left = clamp(labelW + bw + 8, 0, W - 210) + 'px';
-      tip.style.top = (y - 4) + 'px';
+      positionChartTip(tip, el, labelW + bw + 8, y);
     });
     hit.addEventListener('mouseleave', () => tip.classList.remove('on'));
     hit.addEventListener('click', () => openDrawer({title: it.name, cat: it.name}));
@@ -107,8 +121,7 @@ function renderMerchants(d) {
     hit.addEventListener('mouseenter', () => {
       tip.className = 'tooltip on';
       tip.textContent = `${it.name} · ${money(it.amount)}`;
-      tip.style.left = clamp(labelW + bw + 8, 0, W - 150) + 'px';
-      tip.style.top = (y - 4) + 'px';
+      positionChartTip(tip, el, labelW + bw + 8, y);
     });
     hit.addEventListener('mouseleave', () => tip.classList.remove('on'));
     hit.addEventListener('click', () => openDrawer({title: it.name, merchant: it.name}));
@@ -236,6 +249,12 @@ function renderDailyCalendar(d) {
   }
   const tip = makeTooltip(el);
   const maxAmt = Math.max(0, ...data.map(x => x.amount || 0));
+  const countByDate = new Map();
+  for (const t of (d.transactions || [])) {
+    if (!t.dup_of && (t.type === 'expense' || t.type === 'refund')) {
+      countByDate.set(t.date, (countByDate.get(t.date) || 0) + 1);
+    }
+  }
   data.forEach(x => {
     const date = `${state.month}-${String(x.day).padStart(2, '0')}`;
     const c = document.createElement('div');
@@ -245,7 +264,7 @@ function renderDailyCalendar(d) {
       ? (x.amount / 1000).toFixed(1).replace(/\.0$/, '') + 'k'
       : Math.round(x.amount);
     c.innerHTML = `<span class="d">${x.day}</span>` + (x.amount > 0 ? `<span class="a">${amtTxt}</span>` : '');
-    const cnt = d.transactions.filter(t => t.date === date && !t.dup_of && (t.type === 'expense' || t.type === 'refund')).length;
+    const cnt = countByDate.get(date) || 0;
     c.addEventListener('mouseenter', () => {
       const er = el.getBoundingClientRect(), cr = c.getBoundingClientRect();
       tip.className = 'tooltip on';

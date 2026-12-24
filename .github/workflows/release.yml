@@ -28,6 +28,16 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r models/requirements.txt pyinstaller
 
+      - name: Verify APP_VERSION matches release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v', 'V')
+          $appVer = python -c "import sys; sys.path.insert(0, 'models'); import updater; print(updater.APP_VERSION)"
+          if ($appVer.Trim() -ne $tagVer) {
+            throw "APP_VERSION ($($appVer.Trim())) does not match tag ($tagVer)"
+          }
+
       - name: Run health check and unit tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -42,6 +52,7 @@ jobs:
             --manifest "%CD%\models\FinanceBoard.manifest" ^
             --add-data "%CD%\dashboard.template.html;." ^
             --add-data "%CD%\books.template.html;." ^
+            --add-data "%CD%\welcome.template.html;." ^
             --add-data "%CD%\static;static" ^
             --add-data "%CD%\icon.ico;." ^
             --add-data "%CD%\data.example.json;." ^

@@ -12,6 +12,7 @@ models/reports/
 *.lock
 
 # 本地打包与缓存
+models/start_fresh.bat
 app/
 __pycache__/
 *.py[cod]

@@ -42,6 +42,7 @@ from ledger_classify import (
     _extract_card_tail,
     _is_masked_merchant,
     _match_bank,
+    _match_bank_batch,
     _match_keywords,
     _override_cat,
     _pay_is_card,
@@ -65,6 +66,7 @@ SPEND_TYPES = ("expense", "refund")
 _MONTH_CACHE = {}
 _RULES_CACHE = {"key": None, "value": None}
 _WRITE_LOCK = threading.RLock()
+_CACHE_LOCK = threading.RLock()
 _LAST_BATCH_NS = 0
 
 
@@ -110,22 +112,33 @@ def _load_rules_cached():
     # 打包成 exe 后 rules.json 在外部；首次运行若缺失，从内置副本复制一份
     path = RULES_PATH
     if not path.exists() and getattr(sys, "frozen", False):
-        bundled = Path(sys._MEIPASS) / "记账" / "rules.json"
-        if bundled.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bundled, path)
+        meipass = Path(sys._MEIPASS)
+        for cand in (meipass / "记账" / "rules.json", meipass / "记账" / "rules.example.json"):
+            if cand.exists():
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cand, path)
+                except OSError:
+                    path = cand
+                break
     if not path.exists():
         example = path.with_name("rules.example.json")
         if example.exists():
             path = example
+        else:
+            repo_example = Path(__file__).resolve().parent / "rules.example.json"
+            if repo_example.exists():
+                path = repo_example
     st = path.stat()
     key = (str(path), st.st_mtime_ns, st.st_size)
-    if _RULES_CACHE["key"] == key and _RULES_CACHE["value"] is not None:
-        return _RULES_CACHE["value"]
+    with _CACHE_LOCK:
+        if _RULES_CACHE["key"] == key and _RULES_CACHE["value"] is not None:
+            return _RULES_CACHE["value"]
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    _RULES_CACHE["key"] = key
-    _RULES_CACHE["value"] = data
+    with _CACHE_LOCK:
+        _RULES_CACHE["key"] = key
+        _RULES_CACHE["value"] = data
     return data
 
 
@@ -133,10 +146,22 @@ def load_rules():
     return copy.deepcopy(_load_rules_cached())
 
 
-def _replace_with_retry(src, dst, retries=5, delay=0.05):
+def _replace_with_retry(src, dst, retries=10, delay=0.05):
     for i in range(retries):
         try:
             os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == retries - 1:
+                raise
+            time.sleep(delay * (i + 1))
+
+
+def _unlink_with_retry(path, retries=8, delay=0.05):
+    p = Path(path)
+    for i in range(retries):
+        try:
+            p.unlink(missing_ok=True)
             return
         except PermissionError:
             if i == retries - 1:
@@ -168,7 +193,7 @@ def _atomic_write_json(path, data, indent=2):
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(data, f, ensure_ascii=False, indent=indent)
+                json.dump(data, f, ensure_ascii=False, indent=indent, allow_nan=False)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
@@ -186,10 +211,11 @@ def _atomic_write_json(path, data, indent=2):
 def save_rules(rules):
     with _WRITE_LOCK:
         _atomic_write_json(RULES_PATH, rules, indent=2)
-        _RULES_CACHE["key"] = None
-        _RULES_CACHE["value"] = None
-        _TREND_CACHE["key"] = None
-        _TREND_CACHE["value"] = None
+        with _CACHE_LOCK:
+            _RULES_CACHE["key"] = None
+            _RULES_CACHE["value"] = None
+            _TREND_CACHE["key"] = None
+            _TREND_CACHE["value"] = None
 
 
 def _validate_month(month):
@@ -208,12 +234,14 @@ def _load_month_cached(month):
         return {"month": month, "imports": [], "transactions": []}
     st = p.stat()
     key = (str(p), st.st_mtime_ns, st.st_size)
-    cached = _MONTH_CACHE.get(str(p))
-    if cached and cached[0] == key:
-        return cached[1]
+    with _CACHE_LOCK:
+        cached = _MONTH_CACHE.get(str(p))
+        if cached and cached[0] == key:
+            return cached[1]
     with open(p, encoding="utf-8") as f:
         data = json.load(f)
-    _MONTH_CACHE[str(p)] = (key, data)
+    with _CACHE_LOCK:
+        _MONTH_CACHE[str(p)] = (key, data)
     return data
 
 
@@ -227,9 +255,10 @@ def save_month(data):
         p = month_file(data["month"])
         data["transactions"].sort(key=lambda t: (t["time"], t["id"]))
         _atomic_write_json(p, data, indent=1)
-        _MONTH_CACHE.pop(str(p), None)
-        _TREND_CACHE["key"] = None
-        _TREND_CACHE["value"] = None
+        with _CACHE_LOCK:
+            _MONTH_CACHE.pop(str(p), None)
+            _TREND_CACHE["key"] = None
+            _TREND_CACHE["value"] = None
 
 
 def all_months():
@@ -411,16 +440,16 @@ def _import_files(paths, passwords=None):
         r["dup_of"] = None
         r.pop("_signed", None)
 
-    # 第一遍：平台明细（微信/支付宝），它们是主账
+    # 第一遍：平台明细（微信/支付宝），按每条流水自身平台分流以兼容混合平台 ZIP
     pending_by_month = {}
     platform_new = []
     for (item, rep) in zip(parsed, report):
         if not item:
             continue
-        platform, rows = item
-        if is_bank_platform(platform):
-            continue
+        _, rows = item
         for r in rows:
+            if is_bank_platform(r["platform"]):
+                continue
             if r["type"] == "neutral" and r["platform"] == "支付宝" and r.get("status") == "交易关闭":
                 rep["closed"] += 1
             tid = _txn_id(r)
@@ -434,18 +463,19 @@ def _import_files(paths, passwords=None):
             pending_by_month.setdefault(r["date"][:7], []).append(r)
             rep["added"] += 1
 
-    # 第二遍：银行流水，与平台明细核对
+    # 第二遍：银行流水，与平台明细核对（支持同日同额同卡等笔数成对核销）
     all_platform = [t for m in months.values() for t in m["transactions"]
                     if not is_bank_platform(t["platform"])]
     all_platform.extend(platform_new)
 
+    bank_new = []
     for (item, rep) in zip(parsed, report):
         if not item:
             continue
-        platform, rows = item
-        if not is_bank_platform(platform):
-            continue
+        _, rows = item
         for r in rows:
+            if not is_bank_platform(r["platform"]):
+                continue
             tid = _txn_id(r)
             if tid in existing_ids:
                 rep["dup"] += 1
@@ -453,16 +483,17 @@ def _import_files(paths, passwords=None):
             r["id"] = tid
             existing_ids.add(tid)
             prepare(r)
-            m = _match_bank(r, all_platform, consumed)
+            bank_new.append((r, rep))
+            pending_by_month.setdefault(r["date"][:7], []).append(r)
+            rep["added"] += 1
+    if bank_new:
+        b_matches = _match_bank_batch([r for r, _ in bank_new], all_platform, consumed)
+        for r, rep in bank_new:
+            m = b_matches.get(r["id"])
             if m:
                 r["dup_of"] = m["id"]
                 r["cat"] = m.get("cat") or r["cat"]
-                consumed.add(m["id"])
                 rep["matched"] += 1
-            pending_by_month.setdefault(r["date"][:7], []).append(r)
-            rep["added"] += 1
-
-    archived, archive_months = _archive_originals(paths, parsed, archive_items=archive_items)
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     batch_id = None
@@ -480,25 +511,29 @@ def _import_files(paths, passwords=None):
         save_month(mdata)
         months[month] = mdata
 
+    archived, archive_months = _archive_originals(paths, parsed, archive_items=archive_items)
+
     # 平台账单晚于银行导入时，回头核对已经存在的银行流水
     platform_all = [t for m in months.values() for t in m["transactions"]
                     if not is_bank_platform(t["platform"])]
+    cand_banks = [
+        (m, t)
+        for m in months.values()
+        for t in m["transactions"]
+        if is_bank_platform(t["platform"]) and not t.get("dup_of") and t["type"] != "income"
+    ]
     rematched = 0
-    touched = []
-    for m in months.values():
-        hit = False
-        for t in m["transactions"]:
-            if not is_bank_platform(t["platform"]) or t.get("dup_of") or t["type"] == "income":
-                continue
-            mm = _match_bank(t, platform_all, consumed)
+    touched_map = {}
+    if cand_banks:
+        rm_matches = _match_bank_batch([t for _, t in cand_banks], platform_all, consumed)
+        for m, t in cand_banks:
+            mm = rm_matches.get(t["id"])
             if mm:
                 t["dup_of"] = mm["id"]
                 t["cat"] = mm.get("cat") or t["cat"]
-                consumed.add(mm["id"])
-                hit = True
+                touched_map[m["month"]] = m
                 rematched += 1
-        if hit:
-            touched.append(m)
+    touched = list(touched_map.values())
     for m in touched:
         save_month(m)
 
@@ -671,9 +706,10 @@ def _split_reimb_allowance(raw_reimb, rules):
 def _core_spend_threshold():
     try:
         cfg = json.loads((BASE.parent / "models" / "config.json").read_text(encoding="utf-8"))
-        return float((cfg.get("params") or {}).get("core_spend_alert_monthly", 5200.0))
+        v = float((cfg.get("params") or {}).get("core_spend_alert_monthly", 5000.0))
+        return v if math.isfinite(v) and v >= 0 else 5000.0
     except Exception:
-        return 5200.0
+        return 5000.0
 
 
 def _summary_net_and_cats(month, rules):
@@ -1073,11 +1109,13 @@ def trend(months=None, limit=12):
     if months is not None:
         return _trend_from(months, limit)
     sig = _months_signature()
-    if _TREND_CACHE["key"] == sig and _TREND_CACHE["value"] is not None:
-        return _TREND_CACHE["value"]
+    with _CACHE_LOCK:
+        if _TREND_CACHE["key"] == sig and _TREND_CACHE["value"] is not None:
+            return _TREND_CACHE["value"]
     out = _trend_from({m: _load_month_cached(m) for m in all_months()}, limit)
-    _TREND_CACHE["key"] = sig
-    _TREND_CACHE["value"] = out
+    with _CACHE_LOCK:
+        _TREND_CACHE["key"] = sig
+        _TREND_CACHE["value"] = out
     return out
 
 
@@ -1257,37 +1295,85 @@ def undo_import(batch_id=None):
         }
         if not removed_ids:
             raise ValueError("未找到该批次的导入流水（可能已撤销）")
-        touched_months = []
+        ref_only_updates = []
+        batch_updates = []
         for mk, data in sorted(months.items()):
             orig_txns = data.get("transactions") or []
             orig_imps = data.get("imports") or []
             new_txns = []
-            changed = False
+            removed_from_month = False
+            cleared_dup = False
             for t in orig_txns:
                 if t.get("batch_id") == bid:
-                    changed = True
+                    removed_from_month = True
                     continue
                 if t.get("dup_of") in removed_ids:
                     t["dup_of"] = None
-                    changed = True
+                    cleared_dup = True
                 new_txns.append(t)
             new_imps = [imp for imp in orig_imps if imp.get("batch_id") != bid]
-            if len(new_imps) != len(orig_imps):
-                changed = True
-            if not changed:
+            imp_changed = len(new_imps) != len(orig_imps)
+            if not (removed_from_month or cleared_dup or imp_changed):
                 continue
-            touched_months.append(mk)
             data["transactions"] = new_txns
             data["imports"] = new_imps
-            if not new_txns and not new_imps:
+            if removed_from_month or imp_changed:
+                batch_updates.append((mk, data))
+            else:
+                ref_only_updates.append((mk, data))
+
+        # 先更新仅解除 dup_of 的引用月，再删除/改写批次月，避免中途失败留下孤儿 dup_of
+        ordered = ref_only_updates + batch_updates
+        touched_months = sorted(mk for mk, _ in ordered)
+        orig_snapshots = {}
+        for mk, _ in ordered:
+            p = month_file(mk)
+            orig_snapshots[mk] = p.read_bytes() if p.exists() else None
+        written_months = []
+        try:
+            for mk, data in ordered:
                 p = month_file(mk)
-                if p.exists():
-                    p.unlink()
-                _MONTH_CACHE.pop(str(p), None)
+                written_months.append(mk)
+                if not data["transactions"] and not data["imports"]:
+                    if p.exists():
+                        _unlink_with_retry(p)
+                    with _CACHE_LOCK:
+                        _MONTH_CACHE.pop(str(p), None)
+                        _TREND_CACHE["key"] = None
+                        _TREND_CACHE["value"] = None
+                else:
+                    save_month(data)
+        except Exception:
+            for mk in reversed(written_months):
+                p = month_file(mk)
+                snap = orig_snapshots.get(mk)
+                try:
+                    if snap is None:
+                        _unlink_with_retry(p)
+                    else:
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        fd, tmp_name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+                        try:
+                            with os.fdopen(fd, "wb") as f:
+                                f.write(snap)
+                                f.flush()
+                                os.fsync(f.fileno())
+                            _replace_with_retry(tmp_name, p)
+                            tmp_name = None
+                        finally:
+                            if tmp_name:
+                                try:
+                                    os.unlink(tmp_name)
+                                except OSError:
+                                    pass
+                except OSError:
+                    pass
+                with _CACHE_LOCK:
+                    _MONTH_CACHE.pop(str(p), None)
+            with _CACHE_LOCK:
                 _TREND_CACHE["key"] = None
                 _TREND_CACHE["value"] = None
-            else:
-                save_month(data)
+            raise
     return {"ok": True, "batch_id": bid, "removed": len(removed_ids), "months": touched_months}
 
 
@@ -1504,6 +1590,11 @@ def delete_spend_category(name):
             km = dict(rules["keywords"])
             km.pop(cat, None)
             rules["keywords"] = km
+        for rkey in ("merchant_overrides", "merchant_contains", "person_rules"):
+            if isinstance(rules.get(rkey), dict):
+                cleaned_map = {k: v for k, v in rules[rkey].items() if v != cat}
+                if len(cleaned_map) != len(rules[rkey]):
+                    rules[rkey] = cleaned_map
         save_rules(rules)
         return {
             "ok": True,
@@ -1614,4 +1705,13 @@ def delete_manual_txn(month, tid):
             raise ValueError("仅允许删除手动录入的记录")
         data["transactions"] = [t for t in data["transactions"] if t.get("id") != tid]
         save_month(data)
+        for mk in all_months():
+            mdata = load_month(mk)
+            changed = False
+            for t in mdata.get("transactions") or []:
+                if t.get("dup_of") == tid:
+                    t["dup_of"] = None
+                    changed = True
+            if changed:
+                save_month(mdata)
     return {"ok": True, "month": m, "id": tid}

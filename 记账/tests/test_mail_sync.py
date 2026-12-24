@@ -21,6 +21,8 @@ if str(ROOT) not in sys.path:
 import ledger  # noqa: E402
 import mail_sync  # noqa: E402
 
+_REAL_DPAPI_DECRYPT = mail_sync.dpapi_decrypt
+
 
 ALIPAY_SAMPLE_CSV = (
     "支付宝交易记录明细查询\n"
@@ -543,6 +545,84 @@ class MailSyncTest(unittest.TestCase):
         saved_pws = mail_sync.load_config(mask_secret=True)["saved_passwords"]
         self.assertEqual(len(saved_pws), 1)
         self.assertEqual(saved_pws[0]["sender"], "bill@cmbchina.com")
+
+    def test_imap_ssl_enforces_cert_verification(self):
+        import imaplib
+        import ssl
+
+        with mock.patch.object(imaplib, "IMAP4_SSL") as mock_ssl:
+            mail_sync._create_imap_client("imap.qq.com", 993, use_ssl=True, timeout=10)
+            self.assertEqual(mock_ssl.call_count, 1)
+            _, kw = mock_ssl.call_args
+            ctx = kw.get("ssl_context")
+            self.assertIsNotNone(ctx)
+            self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(ctx.check_hostname)
+
+        with self.assertRaises(mail_sync.MailSyncError) as ctx_plain:
+            mail_sync._create_imap_client("imap.qq.com", 143, use_ssl=False, timeout=10)
+        self.assertEqual(ctx_plain.exception.code, "insecure_transport")
+
+        with self.assertRaises(mail_sync.MailSyncError) as ctx_folder:
+            mail_sync._connect_imap(
+                {"imap_host": "imap.qq.com", "imap_port": 993, "email": "a@qq.com", "folder": "INBOX\r\nLOGOUT"},
+                "SECRET",
+            )
+        self.assertEqual(ctx_folder.exception.code, "invalid_config")
+
+    def test_remove_last_account_keeps_sender_passwords_and_restore_dismissed_rollback(self):
+        saved = mail_sync.save_config({
+            "provider": "qq",
+            "email": "solo@qq.com",
+            "auth_code": "QQAUTH",
+        })
+        acc_id = saved["accounts"][0]["id"]
+        mail_sync.save_sender_password("bill@cmbchina.com", "888888", label="招行")
+        mail_sync.remove_account(acc_id)
+        self.assertTrue(mail_sync.config_path().exists())
+        cfg_after = mail_sync.load_config(mask_secret=True)
+        self.assertEqual(cfg_after["accounts"], [])
+        self.assertEqual(len(cfg_after["saved_passwords"]), 1)
+
+        with self.assertRaises(mail_sync.MailSyncError) as ctx_b64:
+            _REAL_DPAPI_DECRYPT("!!!not-base64!!!")
+        self.assertEqual(ctx_b64.exception.code, "dpapi_failed")
+
+        # Staged path traversal blocked
+        st = mail_sync.load_state()
+        st["pending"].append({
+            "id": "m_evil",
+            "status": "need_password",
+            "filename": "config.json",
+            "staged_path": "../config.json",
+        })
+        st["dismissed"].append({
+            "id": "d_enc",
+            "message_id": "<enc-retry@cmb.com>",
+            "account_id": acc_id,
+            "account_email": "solo@qq.com",
+            "status": "need_password",
+            "mail_date": "2026-12-15",
+        })
+        mail_sync.save_state(st)
+        with self.assertRaises(mail_sync.MailSyncError) as ctx_trav:
+            mail_sync.unlock_pending("m_evil", "123456")
+        self.assertEqual(ctx_trav.exception.code, "invalid_state")
+
+        with mock.patch.object(mail_sync, "sync_mailbox", side_effect=mail_sync.MailSyncError("network_error", "offline")):
+            with self.assertRaises(mail_sync.MailSyncError):
+                mail_sync.restore_dismissed("d_enc")
+        self.assertEqual(len(mail_sync.load_state()["dismissed"]), 1)
+
+    def test_auto_imported_includes_rematched_count(self):
+        mail_sync.save_config({"provider": "qq", "email": "rm@qq.com", "auth_code": "AUTH"})
+        m_ali = _build_email_bytes(
+            "service@alipay.com", "支付宝交易流水", "<rm-ali@alipay.com>",
+            attachments=[("支付宝.csv", ALIPAY_SAMPLE_CSV.encode("utf-8-sig"))],
+        )
+        with mock.patch.object(mail_sync, "_create_imap_client", side_effect=lambda *a, **kw: FakeIMAP({"1": m_ali})):
+            res = mail_sync.sync_mailbox(mode="full")
+        self.assertIn("rematched", res["auto_imported"])
 
 
 if __name__ == "__main__":

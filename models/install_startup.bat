@@ -10,7 +10,7 @@ if not exist "%TARGET%" (
     exit /b 1
 )
 
-powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $s=[Environment]::GetFolderPath('Startup'); $l=Join-Path $s 'FinanceMonthly.lnk'; $sc=$ws.CreateShortcut($l); $sc.TargetPath='%TARGET%'; $sc.WorkingDirectory='%WORKDIR%'; $sc.WindowStyle=7; $sc.Save(); Write-Host ('OK: '+$l)"
+powershell -NoProfile -Command "$ws=New-Object -ComObject WScript.Shell; $s=[Environment]::GetFolderPath('Startup'); $l=Join-Path $s 'FinanceMonthly.lnk'; $sc=$ws.CreateShortcut($l); $sc.TargetPath=$env:TARGET; $sc.WorkingDirectory=$env:WORKDIR; $sc.WindowStyle=7; $sc.Save(); Write-Host ('OK: '+$l)"
 
 echo.
 pause

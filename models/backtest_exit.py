@@ -160,6 +160,8 @@ def run(hs, dv, pe, start, mode, hi=80, lo=50, end=None, bond_r=BOND_ANNUAL, use
         dv_v = has_dv * dv.loc[d, "close"]
         curve.append((d, hs_v + dv_v + bond))
 
+    if not curve:
+        return {"final": 0.0, "in": 0, "curve": pd.Series(dtype=float), "irr": None, "mdd": 0.0}
     s = pd.Series(dict(curve)).sort_index()
     cfs.append((s.index[-1], float(s.iloc[-1])))
     return {

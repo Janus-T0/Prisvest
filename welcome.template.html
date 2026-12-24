@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>欢迎使用 · Prisvest</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%230A0A0C'/%3E%3Cpolygon points='31.5,15.5 40.2,31 35.4,38.2 28.8,26.8' fill='%2371717A'/%3E%3Cpolygon points='13,49 31.5,15.5 36.2,24 22.4,49' fill='%23FFFFFF'/%3E%3Cpolygon points='27.4,49 31.8,41 38.2,41 42.4,49' fill='%23A1A1AA'/%3E%3Cpolygon points='38.2,41 42.8,34.4 50.6,49 42.4,49' fill='%23F4F4F5'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/css/common.css">
+<link rel="stylesheet" href="/static/css/welcome.css">
+</head>
+<body>
+<main class="wl-shell">
+  <!-- 画面 0：独立启动欢迎页 -->
+  <section class="wl-hero" id="wlHero">
+    <div class="wl-brand" aria-hidden="true">
+      <svg viewBox="12 14 40 36" shape-rendering="geometricPrecision" xmlns="http://www.w3.org/2000/svg">
+        <polygon points="31.5,15.5 40.2,31 35.4,38.2 28.8,26.8" fill="var(--lg2)"/>
+        <polygon points="13,49 31.5,15.5 36.2,24 22.4,49" fill="var(--lg1)"/>
+        <polygon points="27.4,49 31.8,41 38.2,41 42.4,49" fill="var(--lg3)"/>
+        <polygon points="38.2,41 42.8,34.4 50.6,49 42.4,49" fill="var(--lg4)"/>
+      </svg>
+    </div>
+    <h1 class="wl-title">Prisvest</h1>
+    <p class="wl-privacy">本地优先，账单与持仓仅保存在本机，不上传任何云端服务器。</p>
+    <div class="wl-hero-actions">
+      <button type="button" class="primary wl-start-btn" id="wlStartBtn">初始化配置向导</button>
+    </div>
+    <div class="wl-hero-links">
+      <button type="button" class="wl-link-btn" id="wlRestoreBtn">从备份 ZIP 恢复</button>
+      <span class="wl-dot" aria-hidden="true">·</span>
+      <button type="button" class="wl-link-btn" id="wlSkipBtn">跳过配置，直接进入</button>
+    </div>
+    <input type="file" id="wlRestoreFile" accept=".zip" hidden>
+  </section>
+
+  <!-- 分步配置向导 -->
+  <section class="wl-wizard" id="wlWizard" hidden>
+    <div class="wl-wiz-top">
+      <button type="button" class="wl-back-home" id="wlBackHomeBtn">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"><path d="M15 18l-6-6 6-6"/></svg>
+        返回欢迎页
+      </button>
+      <div class="wl-stepper" id="wlStepper" aria-label="配置步骤"></div>
+    </div>
+
+    <div class="wl-card card">
+      <!-- 第 1 步：个人基础配置 -->
+      <div class="wl-step" id="wlStep1">
+        <h2 class="wl-step-title">个人基础配置</h2>
+        <p class="wl-step-sub">选择使用场景与外观偏好，后续随时可在「设置」中调整。</p>
+
+        <div class="wl-field-block">
+          <div class="wl-label">使用场景</div>
+          <div class="wl-choice-grid" id="wlSceneGrid">
+            <button type="button" class="wl-choice" data-scene="books_only">
+              <b>仅记账（不投资）</b>
+              <span>聚焦账单导入、分类与收支分析，隐藏投资入口，共 2 步完成。</span>
+            </button>
+            <button type="button" class="wl-choice on" data-scene="full">
+              <b>记账 + 投资理财</b>
+              <span>同时追踪持仓、资产配比、定投与收支，共 4 步完成。</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="wl-field-block">
+          <div class="wl-label">外观主题</div>
+          <div class="wl-seg" id="wlThemeSeg">
+            <button type="button" data-theme-opt="system">跟随系统</button>
+            <button type="button" data-theme-opt="light">浅色</button>
+            <button type="button" data-theme-opt="dark">深色</button>
+          </div>
+        </div>
+
+        <div id="wlFullOnlyS1">
+          <div class="wl-field-block">
+            <div class="wl-label">默认首页</div>
+            <div class="wl-seg" id="wlNavSeg">
+              <button type="button" data-nav-first="invest" class="on">投资优先</button>
+              <button type="button" data-nav-first="books">记账优先</button>
+            </div>
+          </div>
+
+          <div class="wl-field-block">
+            <div class="wl-label">基础资金 <small>可选，留空默认 0</small></div>
+            <div class="wl-grid2">
+              <label class="wl-input-lbl">
+                <span>当前现金 / 应急金（元）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="活期存款、余额宝、货币基金等随时可取的备用资金；计入净资产，但不计入投资仓/FIRE 基数。留空默认 0。">?</span></span>
+                <input type="number" id="wlCash" min="0" step="100" placeholder="0">
+              </label>
+              <label class="wl-input-lbl">
+                <span>当前负债（元）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="信用卡未还账单、消费贷等需要偿还的负债；净资产 = 全部资产 − 负债。留空默认 0。">?</span></span>
+                <input type="number" id="wlDebt" min="0" step="100" placeholder="0">
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 第 2 步：记账配置 -->
+      <div class="wl-step" id="wlStep2" hidden>
+        <h2 class="wl-step-title">记账配置</h2>
+        <p class="wl-step-sub">全部选项均可跳过，进入记账页后也能随时导入或调整规则。</p>
+
+        <div class="wl-info-bar" id="wlBooksStat" hidden></div>
+
+        <div class="wl-grid2">
+          <label class="wl-input-lbl">
+            <span>月度核心消费预警线（元/月，0 关闭）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="剔除偶发大额后的日常开支警戒线；单月超出该金额时记账页会标黄提醒。填 0 表示关闭预警。">?</span></span>
+            <input type="number" id="wlCoreAlert" min="0" step="100" placeholder="5000">
+          </label>
+          <label class="wl-input-lbl">
+            <span>自定义内部划转 / 攒钱账户关键词<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="商家名包含这些关键词的非收益流水会自动归为「内部划转」，不计入消费（如小荷包、零钱通、存钱罐等），多个用逗号分隔。">?</span> <small>逗号分隔</small></span>
+            <input type="text" id="wlSelfWallet" placeholder="如：小荷包, 零钱通, 活期宝">
+          </label>
+        </div>
+
+        <div class="wl-field-block" style="margin-top:16px">
+          <div class="wl-label">导入首批账单 <small>可选，支持 CSV / XLSX / PDF / 加密 ZIP</small></div>
+          <div class="wl-drop" id="wlBillDrop" role="button" tabindex="0" aria-label="选择或拖拽账单文件导入">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square" stroke-linejoin="miter"><path d="M21 15v4H3v-4"/><path d="M17 8l-5-5-5 5M12 3v12"/></svg>
+            <div class="wl-drop-txt">
+              <b>点击选择或拖拽账单文件到此</b>
+              <span>支持微信、支付宝、银行卡账单及加密压缩包</span>
+            </div>
+          </div>
+          <input type="file" id="wlBillFile" accept=".csv,.xlsx,.pdf,.zip" multiple hidden>
+          <div class="wl-pw-box" id="wlBillPwBox" hidden></div>
+          <div class="wl-import-res" id="wlBillResult" hidden></div>
+        </div>
+      </div>
+
+      <!-- 第 3 步：投资目标与当前持仓 -->
+      <div class="wl-step" id="wlStep3" hidden>
+        <h2 class="wl-step-title">投资目标与当前持仓</h2>
+        <p class="wl-step-sub">目标模式与持仓明细均可留空跳过，随时可在投资页维护。</p>
+
+        <div class="wl-field-block">
+          <div class="wl-label">目标模式</div>
+          <div class="wl-choice-grid wl-choice-3" id="wlGoalGrid">
+            <button type="button" class="wl-choice on" data-goal="none">
+              <b>关闭目标（极简）</b>
+              <span>纯资产与收支追踪</span>
+            </button>
+            <button type="button" class="wl-choice" data-goal="custom">
+              <b>自定义目标</b>
+              <span>如首付、备用金目标</span>
+            </button>
+            <button type="button" class="wl-choice" data-goal="fire">
+              <b>FIRE 自由</b>
+              <span>提领率与退休推演</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="wl-grid2 wl-goal-extra" id="wlCustomGoalRow" hidden>
+          <label class="wl-input-lbl">
+            <span>目标名称</span>
+            <input type="text" id="wlGoalName" maxlength="40" placeholder="如：买房首付 / 储蓄目标">
+          </label>
+          <label class="wl-input-lbl">
+            <span>目标金额（元）</span>
+            <input type="number" id="wlGoalAmt" min="0" step="1000" value="500000">
+          </label>
+        </div>
+
+        <div class="wl-grid3 wl-goal-extra" id="wlFireRow" hidden>
+          <label class="wl-input-lbl">
+            <span>当前年龄</span>
+            <input type="number" id="wlStartAge" min="18" max="80" step="1" value="25">
+          </label>
+          <label class="wl-input-lbl">
+            <span>年税后收入（元）</span>
+            <input type="number" id="wlAnnualInc" min="0" step="1000" value="120000">
+          </label>
+          <label class="wl-input-lbl">
+            <span>年生活支出（元）</span>
+            <input type="number" id="wlBaseSpend" min="1" step="1000" value="60000">
+          </label>
+        </div>
+
+        <div class="wl-field-block" style="margin-top:16px">
+          <div class="wl-sec-head">
+            <div class="wl-label" style="margin:0">持仓明细 <small>填 6 位代码可自动补全名称与类别</small></div>
+            <button type="button" class="wl-add-btn" id="wlAddHoldBtn">+ 添加持仓</button>
+          </div>
+          <div class="wl-hold-wrap">
+            <div class="wl-hold-grid wl-hold-head">
+              <span></span>
+              <span>基金代码<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="填 6 位场外基金代码可自动识别名称与类别，后续自动拉取净值与涨跌幅；非基金资产可留空。">?</span></span>
+              <span>名称</span>
+              <span>类别</span>
+              <span class="r">当前金额(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="该资产当前的最新总市值，用于计算净资产、持仓占比与资产配比偏离。">?</span></span>
+              <span class="r">原始成本(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="累计投入该资产的真实本金，用于计算持有收益与收益率；不填则默认等于当前金额（持有收益从 0 起算）。">?</span></span>
+              <span class="r">月定投(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="计划每月自动投入该标的的金额；每月定投日后刷新行情时按计划记入份额，填 0 表示不定投。">?</span></span>
+              <span class="r">申购费率(%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="输入 6 位代码自动带出主流平台 1 折申购费率（C 类为 0%），可按实际购买渠道手改；留空默认 0.10%。">?</span></span>
+            </div>
+            <div id="wlHoldRows"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 第 4 步：目标配比与汇总确认 -->
+      <div class="wl-step" id="wlStep4" hidden>
+        <h2 class="wl-step-title">目标配比与汇总确认</h2>
+        <p class="wl-step-sub">核对初始配置；若跳过配比，将使用默认权益 60% / 债券 40%。</p>
+
+        <div class="wl-field-block">
+          <div class="wl-sec-head">
+            <div class="wl-label" style="margin:0">5 类目标配比<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="设定权益、债券、黄金、现金、其他五类资产的理想占比（合计须为 100%），用于判断超配/低配并给出再平衡提示。">?</span> <small id="wlAllocSum">合计 100%</small></div>
+            <button type="button" class="wl-add-btn" id="wlAllocDefaultBtn">恢复默认 60/40</button>
+          </div>
+          <div class="wl-grid5">
+            <label class="wl-input-lbl"><span>权益 (%)</span><input type="number" id="wlAllocEq" min="0" max="100" step="1" value="60"></label>
+            <label class="wl-input-lbl"><span>债券 (%)</span><input type="number" id="wlAllocBond" min="0" max="100" step="1" value="40"></label>
+            <label class="wl-input-lbl"><span>黄金 (%)</span><input type="number" id="wlAllocGold" min="0" max="100" step="1" value="0"></label>
+            <label class="wl-input-lbl"><span>现金 (%)</span><input type="number" id="wlAllocCash" min="0" max="100" step="1" value="0"></label>
+            <label class="wl-input-lbl"><span>其他 (%)</span><input type="number" id="wlAllocOther" min="0" max="100" step="1" value="0"></label>
+          </div>
+        </div>
+
+        <div class="wl-field-block">
+          <div class="wl-grid2">
+            <label class="wl-input-lbl">
+              <span>每月定投日（1–28）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="每月执行定投扣款的日期（1–28 日）；遇周末或节假日会自动顺延至下一交易日按确认净值记账。">?</span></span>
+              <input type="number" id="wlDcaDay" min="1" max="28" step="1" value="1">
+            </label>
+          </div>
+        </div>
+
+        <div class="wl-summary" id="wlSummary"></div>
+      </div>
+
+      <!-- 底部步骤按钮 -->
+      <div class="wl-wiz-foot">
+        <button type="button" id="wlPrevBtn">上一步</button>
+        <div class="wl-wiz-foot-r">
+          <button type="button" id="wlStepSkipBtn">跳过此步</button>
+          <button type="button" class="primary" id="wlNextBtn">下一步</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="ui-tip" id="uiTip" role="tooltip"></div>
+
+<script src="/static/js/common.js"></script>
+<script src="/static/js/welcome.js"></script>
+</body>
+</html>
