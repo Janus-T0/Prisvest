@@ -53,7 +53,7 @@ atexit.register(_cleanup_all_upload_stages)
 
 def _create_upload_stage():
     token = "up_" + uuid.uuid4().hex[:12]
-    stage_dir = Path(tempfile.mkdtemp(prefix="prisvest_drop_"))
+    stage_dir = Path(tempfile.mkdtemp(prefix="prisvest_drop_")).resolve()
     evict_dirs = []
     with _UPLOAD_LOCK:
         while len(_UPLOAD_STAGES) >= 8:

@@ -1532,6 +1532,16 @@ class LedgerCoreTest(unittest.TestCase):
                 self.assertEqual(r2["added"], 1)
                 self.assertEqual(r2["need_password_files"], [])
                 self.assertNotIn(r1["upload_token"], routes_books._UPLOAD_STAGES)
+
+                # Ensure Windows 8.3 / non-canonical password map keys still match resolved paths
+                p_real = (d / "enc.pdf").resolve()
+                p_unnorm = str(d / "." / "enc.pdf")
+                self.assertEqual(ledger._lookup_password(str(p_real), {p_unnorm: "pw123"}), "pw123")
+                tok_chk, dir_chk = routes_books._create_upload_stage()
+                try:
+                    self.assertEqual(dir_chk, dir_chk.resolve())
+                finally:
+                    routes_books._evict_upload_stage(tok_chk)
             finally:
                 ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
                 ledger._MONTH_CACHE.clear()

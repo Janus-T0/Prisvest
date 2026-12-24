@@ -358,6 +358,12 @@ def _lookup_password(path, passwords):
         rp = str(Path(path).resolve())
         if rp in passwords:
             return passwords[rp]
+        for k, v in passwords.items():
+            try:
+                if str(Path(str(k)).resolve()) == rp:
+                    return v
+            except OSError:
+                continue
     except OSError:
         pass
     name = Path(path).name
