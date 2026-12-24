@@ -2178,7 +2178,8 @@ class FinanceCoreTest(unittest.TestCase):
                     "actual_buy": 500.0, "actual_sell": 0.0, "expected_buy": 0.0,
                     "diff": 500.0, "message": "2027-01 新月对账提醒",
                 }
-                sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 5000.0, "cost": 10000.0})
+                with mock.patch.object(sd, "fetch_fund_lsjz", return_value=[("2026-12-23", 2.0)]):
+                    sd.calibrate({"mode": "reconcile", "fund_code": "000311", "shares": 5000.0, "cost": 10000.0})
                 d = json.loads(sd.DATA.read_text(encoding="utf-8"))
                 self.assertEqual(d["reconcile_dismissed_month"], "2027-01")
                 self.assertNotIn("reconcile_alert", d)
