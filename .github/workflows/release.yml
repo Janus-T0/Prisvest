@@ -82,6 +82,9 @@ jobs:
       - name: Smoke test bundled executable
         shell: pwsh
         run: |
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "prisvest_smoke"
+          New-Item -ItemType Directory -Force -Path $smokeRoot | Out-Null
+          $env:FINANCE_ROOT = $smokeRoot
           $p = Start-Process -FilePath "dist\Prisvest\Prisvest.exe" -ArgumentList "--check-bundle" -Wait -PassThru
           $logPath = Join-Path $env:LOCALAPPDATA "FinanceModel\app.log"
           if (Test-Path $logPath) { Get-Content $logPath -Tail 20 }
@@ -93,6 +96,7 @@ jobs:
       - name: Package zip and checksum
         shell: pwsh
         run: |
+          Remove-Item "dist\Prisvest\记账\rules.json" -Force -ErrorAction SilentlyContinue
           Compress-Archive -Path "dist\Prisvest" -DestinationPath "Prisvest-win64.zip" -Force
           $hash = (Get-FileHash "Prisvest-win64.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  Prisvest-win64.zip" | Out-File -FilePath "Prisvest-win64.zip.sha256" -Encoding ascii
