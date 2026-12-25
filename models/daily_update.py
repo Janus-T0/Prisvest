@@ -14,7 +14,10 @@ from datetime import date, datetime, time as dtime
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-DATA = BASE.parent / "data.json"
+_root_env = os.environ.get("FINANCE_ROOT")
+ROOT = Path(_root_env) if _root_env else BASE.parent
+DATA = ROOT / "data.json"
+CFG_PATH = ROOT / "models" / "config.json"
 UPDATE = BASE / "update_market.py"
 LOG = (Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
        / "FinanceModel" / "update.log")
@@ -44,7 +47,7 @@ def is_trading_day(day):
 
 def is_primary_writer():
     try:
-        cfg = json.loads((BASE / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(CFG_PATH.read_text(encoding="utf-8"))
     except Exception:
         return True
     host = (cfg.get("primary_writer_host") or "").strip().lower()
@@ -83,6 +86,9 @@ def nav_ready(day_iso):
 
 
 def main():
+    if not DATA.exists():
+        log("尚未初始化（缺少 data.json），跳过自动刷新")
+        return
     if not is_primary_writer():
         log(f"当前主机 {socket.gethostname()} 不是主写机，跳过")
         return

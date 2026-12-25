@@ -148,13 +148,13 @@ function syncColors(){ /* CSS vars drive everything; nothing to redraw */ }
   // 6. Donut <-> Legend bidirectional highlight (delegated so in-place refresh preserves hover)
   if (allocBar && allocLeg) {
     const linkHover = (idx, on) => {
-      if (idx < 0) return;
+      if (idx == null || idx === '') return;
       const svg = allocBar.querySelector('svg');
-      const slices = allocBar.querySelectorAll('.donut-slice');
-      const items = allocLeg.querySelectorAll('.item');
-      if (svg) svg.classList.toggle('has-hi', on);
-      if (slices[idx]) slices[idx].classList.toggle('hi', on);
-      if (items[idx]) items[idx].classList.toggle('hi', on);
+      const slice = allocBar.querySelector(`.donut-slice[data-idx="${idx}"]`);
+      const item = allocLeg.querySelector(`.item[data-idx="${idx}"]`);
+      if (svg) svg.classList.toggle('has-hi', on && !!slice);
+      if (slice) slice.classList.toggle('hi', on);
+      if (item) item.classList.toggle('hi', on);
     };
     const clearHover = () => {
       const svg = allocBar.querySelector('svg');
@@ -165,9 +165,8 @@ function syncColors(){ /* CSS vars drive everything; nothing to redraw */ }
     allocBar.addEventListener('mouseover', e => {
       const s = e.target.closest && e.target.closest('.donut-slice');
       if (!s) return;
-      const idx = [...allocBar.querySelectorAll('.donut-slice')].indexOf(s);
       clearHover();
-      linkHover(idx, true);
+      linkHover(s.dataset.idx, true);
     });
     allocBar.addEventListener('mouseout', e => {
       if (e.target.closest && e.target.closest('.donut-slice')) clearHover();
@@ -175,9 +174,8 @@ function syncColors(){ /* CSS vars drive everything; nothing to redraw */ }
     allocLeg.addEventListener('mouseover', e => {
       const it = e.target.closest && e.target.closest('.item');
       if (!it || it.classList.contains('cash-item')) return;
-      const idx = [...allocLeg.querySelectorAll('.item:not(.cash-item)')].indexOf(it);
       clearHover();
-      linkHover(idx, true);
+      linkHover(it.dataset.idx, true);
     });
     allocLeg.addEventListener('mouseout', e => {
       if (e.target.closest && e.target.closest('.item')) clearHover();

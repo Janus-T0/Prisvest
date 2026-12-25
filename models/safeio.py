@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -136,7 +137,8 @@ def _backup_existing(path, backup_dir=None, keep=14):
         dest = bdir / f"{path.stem}_{stamp}{path.suffix}"
         if not dest.exists():
             shutil.copy2(path, dest)
-        olds = sorted(bdir.glob(f"{path.stem}_*{path.suffix}"))
+        bak_re = re.compile(rf"^{re.escape(path.stem)}_\d{{8}}{re.escape(path.suffix)}$")
+        olds = sorted(p for p in bdir.iterdir() if p.is_file() and bak_re.match(p.name))
         for old in olds[:-keep]:
             try:
                 old.unlink()
@@ -158,7 +160,7 @@ def _replace_with_retry(src, dst, retries=10, delay=0.05):
             time.sleep(delay * (i + 1))
 
 
-def atomic_write_json(path, data, *, indent=2, ensure_ascii=False):
+def atomic_write_json(path, data, *, indent=2, ensure_ascii=False, backup=True):
     """持文件锁先写同目录唯一临时文件，再原子替换目标文件。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,7 +174,8 @@ def atomic_write_json(path, data, *, indent=2, ensure_ascii=False):
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
-            _backup_existing(path)
+            if backup:
+                _backup_existing(path)
             _replace_with_retry(tmp_name, path)
             tmp_name = None
         finally:
@@ -408,13 +411,14 @@ def recompute_fi_derived(data, cfg):
     prj["start_age"] = start_age
     prj["end_age"] = end_age
     prj["balance"] = round(fi_base)
-    prj["annual_save"] = annual_save
+    prj["annual_save"] = max(0, annual_save)
     prj["repay_first_year"] = round(repay)
     prj["rate"] = rate
 
+    milestone_save = max(0, annual_save)
     med_suffix = "（含医保）" if medical > 0 else ""
     data["milestones"] = [
-        {"name": "阶段一 · 25×年储蓄", "target": round(annual_save * 25)},
+        {"name": "阶段一 · 25×年储蓄", "target": round(milestone_save * 25)},
         {"name": f"阶段二 · 4% 提款目标{med_suffix}", "target": fi_target_40},
         {"name": f"主目标 · 3.5% 安全提款{med_suffix}", "target": fi_target},
     ]
@@ -424,7 +428,7 @@ def recompute_fi_derived(data, cfg):
             round((1.0 + float(r)) / (1.0 + inf) - 1.0, 4)
             for r in cfg["scenario_nominal_rates"]
         ]
-    cfg.setdefault("post_fi", {})["start_age"] = age35 or 45
+    cfg.setdefault("post_fi", {})["start_age"] = age35 or max(start_age, 45)
 
 
 def format_signal_note(sig):
@@ -507,7 +511,10 @@ def estimate_asset_value(a, quotes):
 
 def fetch_fund_lsjz(code, page_size=20, timeout=8):
     """纯标准库抓取东财基金净值列表，返回按日期升序 [(fsrq_iso, nav_float), ...]。"""
-    url = f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize={page_size}"
+    code_s = str(code or "").strip()
+    if not re.fullmatch(r"\d{6}", code_s):
+        raise ValueError("基金代码必须为 6 位数字")
+    url = f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code_s}&pageIndex=1&pageSize={page_size}"
     req = urllib.request.Request(
         url, headers={"Referer": "http://fundf10.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
     )
@@ -516,16 +523,22 @@ def fetch_fund_lsjz(code, page_size=20, timeout=8):
     for r in (j.get("Data") or {}).get("LSJZList") or []:
         d, v = r.get("FSRQ"), r.get("DWJZ")
         if d and v not in (None, ""):
-            rows.append((str(d)[:10], float(v)))
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                rows.append((str(d)[:10], fv))
     rows.sort(key=lambda x: x[0])
     return rows
 
 
 def fetch_tencent_quotes(codes, timeout=10):
     """纯标准库抓取腾讯实时行情，返回 {code: (close_float, chg_float)}。"""
-    if not codes:
+    valid = [str(c).strip() for c in (codes or []) if re.fullmatch(r"[A-Za-z0-9_]{2,20}", str(c).strip())]
+    if not valid:
         return {}
-    url = "https://qt.gtimg.cn/q=" + ",".join(codes)
+    url = "https://qt.gtimg.cn/q=" + ",".join(valid)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     raw = _http_read_capped(req, timeout=timeout).decode("gbk", errors="replace")
     out = {}
@@ -535,7 +548,17 @@ def fetch_tencent_quotes(codes, timeout=10):
         k, v = line.split("=", 1)
         p = v.strip().strip(";").strip('"').split("~")
         if len(p) > 32 and p[3]:
-            out[k.strip().replace("v_", "")] = (float(p[3]), float(p[32]))
+            try:
+                close_v = float(p[3])
+                if not math.isfinite(close_v):
+                    continue
+                chg_raw = str(p[32]).strip()
+                chg_v = float(chg_raw) if chg_raw else 0.0
+                if not math.isfinite(chg_v):
+                    chg_v = 0.0
+            except (TypeError, ValueError):
+                continue
+            out[k.strip().replace("v_", "")] = (close_v, chg_v)
     return out
 
 
@@ -551,7 +574,12 @@ def fetch_bond_10y_latest(timeout=8):
     for row in (j.get("result") or {}).get("data") or []:
         v = row.get("EMM00166466")
         if v is not None and str(v).strip() != "":
-            return float(v)
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                return fv
     raise ValueError("10Y 国债数据为空")
 
 
@@ -593,16 +621,19 @@ def infer_fund_meta(name, ftype=""):
 
 def fetch_fund_info(code, timeout=6):
     """纯标准库查询东财基金基本信息，返回简称、类型及推断的资产类别与基准指数。"""
+    code_s = str(code or "").strip()
+    if not re.fullmatch(r"\d{6}", code_s):
+        raise ValueError("基金代码必须为 6 位数字")
     url = (
         "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
-        f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code}"
+        f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code_s}"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
     d = j.get("Datas") or {}
     name = str(d.get("SHORTNAME") or d.get("FULLNAME") or "").strip()
     if not name:
-        raise ValueError(f"未查到基金 {code} 的名称信息")
+        raise ValueError(f"未查到基金 {code_s} 的名称信息")
     ftype = str(d.get("FTYPE") or "").strip()
     meta = infer_fund_meta(name, ftype)
     fee_rate = None
@@ -635,25 +666,28 @@ def fetch_sp500_otc_limits(otc_specs, timeout=8):
     """纯标准库并发抓取场外标普500 QDII 申购状态与日限额（不拉全市场 3 万只基金表）。"""
     def _one(spec):
         code, name = spec
-        url = (
-            "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
-            f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code}"
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
-        d = j.get("Datas") or {}
-        if not d:
-            return None
         try:
-            lim = float(d.get("MAXSG") or 0)
-        except (TypeError, ValueError):
-            lim = 0.0
-        return {
-            "code": code,
-            "name": name,
-            "status": str(d.get("SGZT") or ""),
-            "limit": lim,
-        }
+            url = (
+                "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
+                f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
+            d = j.get("Datas") or {}
+            if not d:
+                return None
+            try:
+                lim = float(d.get("MAXSG") or 0)
+            except (TypeError, ValueError):
+                lim = 0.0
+            return {
+                "code": code,
+                "name": name,
+                "status": str(d.get("SGZT") or ""),
+                "limit": lim,
+            }
+        except Exception:
+            return None
 
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(otc_specs)))) as ex:
         rows = [r for r in ex.map(_one, otc_specs) if r is not None]
@@ -831,7 +865,10 @@ def fetch_qdii_radar(radar_id, min_daily=300, max_premium_pct=1.0, timeout=8):
                     px = (quotes.get(qcode) or (None,))[0]
                     if not px:
                         continue
-                    ls = ls_futs[fcode].result()
+                    try:
+                        ls = ls_futs[fcode].result()
+                    except Exception:
+                        continue
                     if ls:
                         nav_date, nav = ls[-1]
                         if nav > 0:

@@ -58,9 +58,11 @@ if ($('#bulkClear')) $('#bulkClear').addEventListener('click', () => {
   syncBulkBar();
 });
 if ($('#bulkApply')) $('#bulkApply').addEventListener('click', async () => {
+  const bulkBtn = $('#bulkApply');
   const cat = $('#bulkCat').value;
-  if (!cat || !state.selected.size) return;
+  if (!cat || !state.selected.size || bulkBtn.disabled) return;
   const items = Array.from(state.selected.values()).map(v => ({month: v.month, id: v.id}));
+  bulkBtn.disabled = true;
   try {
     const res = await fetch('/api/books/bulk', {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({items, cat}),
@@ -74,6 +76,7 @@ if ($('#bulkApply')) $('#bulkApply').addEventListener('click', async () => {
     toast(`已批量更新 ${out.updated} 笔`);
     await reloadCurrent();
   } catch (e) { toast('批量修改失败：' + e.message); }
+  finally { bulkBtn.disabled = false; }
 });
 
 registerEscHandler(() => { if (activeZipPwdCancel) { activeZipPwdCancel(); return true; } return false; }, 60);

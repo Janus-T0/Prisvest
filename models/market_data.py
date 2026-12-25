@@ -6,6 +6,7 @@
 """
 import calendar
 import json
+import math
 import os
 import socket
 import sys
@@ -68,7 +69,11 @@ def _serialize_cache_value(data):
         idx_vals = [x.isoformat() for x in df.index] if idx_is_dt else list(df.index)
         rows = []
         for row in df.itertuples(index=False, name=None):
-            rows.append([None if pd.isna(v) else (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for v in row])
+            rows.append([
+                None if (pd.isna(v) or (isinstance(v, float) and not math.isfinite(v)))
+                else (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+                for v in row
+            ])
         return {
             "__type__": "df",
             "index_name": df.index.name,
@@ -80,7 +85,11 @@ def _serialize_cache_value(data):
     if isinstance(data, pd.Series):
         idx_is_dt = isinstance(data.index, pd.DatetimeIndex)
         idx_vals = [x.isoformat() for x in data.index] if idx_is_dt else list(data.index)
-        vals = [None if pd.isna(v) else (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v) for v in data.values]
+        vals = [
+            None if (pd.isna(v) or (isinstance(v, float) and not math.isfinite(v)))
+            else (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for v in data.values
+        ]
         return {
             "__type__": "series",
             "name": data.name,
@@ -127,6 +136,7 @@ def _save_cache(key, data):
         p,
         {"fetched_at": datetime.now().isoformat(), "payload": _serialize_cache_value(data)},
         indent=None,
+        backup=False,
     )
     # 顺手清理 30 天前的旧缓存（JSON 与遗留 PKL）
     cutoff = datetime.now().timestamp() - 30 * 86400

@@ -171,6 +171,8 @@ function initUpdateModal(defaultVersion = '1.0.0') {
   const closeX = document.getElementById('updCloseX');
   const CACHE_KEY = 'prisvest-upd-check';
   let lastInfo = null;
+  let isChecking = false;
+  let isApplying = false;
   if (lbl) lbl.textContent = `v${defaultVersion}`;
 
   const renderInfo = (info) => {
@@ -203,19 +205,26 @@ function initUpdateModal(defaultVersion = '1.0.0') {
   };
 
   const runCheck = async (force = false) => {
+    if (isChecking || isApplying) return;
+    isChecking = true;
+    if (recheckBtn) recheckBtn.disabled = true;
     if (force) metaEl.textContent = '正在检查 GitHub Releases…';
     try {
       const res = await fetch('/api/update/check' + (force ? '?force=1' : ''));
       const info = await res.json();
       try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(info)); } catch (e) {}
-      renderInfo(info);
+      if (!isApplying) renderInfo(info);
     } catch (err) {
-      renderInfo({ ok: false, current: defaultVersion, err: err.message || String(err) });
+      if (!isApplying) renderInfo({ ok: false, current: defaultVersion, err: err.message || String(err) });
+    } finally {
+      isChecking = false;
+      if (recheckBtn && !isApplying) recheckBtn.disabled = false;
     }
   };
 
   btn.addEventListener('click', () => {
     modal.hidden = false;
+    if (isApplying) return;
     if (lastInfo) renderInfo(lastInfo);
     else runCheck(false);
   });
@@ -225,7 +234,10 @@ function initUpdateModal(defaultVersion = '1.0.0') {
   registerModalEsc(modal, 45);
 
   applyBtn.addEventListener('click', async () => {
+    if (isApplying) return;
+    isApplying = true;
     applyBtn.disabled = true;
+    if (recheckBtn) recheckBtn.disabled = true;
     applyBtn.textContent = '下载并校验中…';
     try {
       const res = await fetch('/api/update/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -234,8 +246,10 @@ function initUpdateModal(defaultVersion = '1.0.0') {
       metaEl.innerHTML = `校验通过，正在重启并应用 <b>v${esc(out.version || '')}</b>…`;
       applyBtn.textContent = '正在重启…';
     } catch (err) {
+      isApplying = false;
       metaEl.innerHTML = `更新失败：${esc(err.message || err)}`;
       applyBtn.disabled = false;
+      if (recheckBtn) recheckBtn.disabled = false;
       applyBtn.textContent = '立即更新并重启';
     }
   });
@@ -744,6 +758,18 @@ syncThemeBtn();
             '<div class="as-row-main"><b>外观主题</b><span class="as-hint">跟随系统或固定浅色/深色</span></div>' +
             '<div class="as-seg" id="asThemeSeg"><button type="button" data-theme-opt="system">跟随系统</button><button type="button" data-theme-opt="light">浅色</button><button type="button" data-theme-opt="dark">深色</button></div>' +
           '</div>' +
+          '<div class="as-fb">' +
+            '<img class="as-fb-qr" src="/static/img/qq_group.jpg" alt="Prisvest QQ 交流群二维码">' +
+            '<div class="as-fb-body">' +
+              '<b>问题反馈与交流群</b>' +
+              '<span class="as-fb-num">QQ 群：1137523521</span>' +
+              '<div class="as-fb-acts">' +
+                '<button type="button" id="asCopyQqBtn">复制群号</button>' +
+                '<a class="as-fb-link" href="https://github.com/Janus-T0/Prisvest/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>' +
+              '</div>' +
+              '<span class="as-hint">请勿在群内发送真实账单原件或个人金额截图。</span>' +
+            '</div>' +
+          '</div>' +
         '</div>' +
         '<button type="button" id="asGoInvestBtn" class="as-go" hidden>前往投资页配置持仓</button>' +
         '<div class="foot"><button type="button" id="asCloseBtn" class="primary">完成</button></div>' +
@@ -813,6 +839,31 @@ syncThemeBtn();
         themeBtns.forEach(x => x.classList.toggle('on', x === b));
       }));
 
+      const copyQqBtn = modal.querySelector('#asCopyQqBtn');
+      if (copyQqBtn) copyQqBtn.addEventListener('click', async () => {
+        const qq = '1137523521';
+        let copied = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(qq);
+            copied = true;
+          }
+        } catch (_) {}
+        if (!copied) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = qq;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand('copy');
+            ta.remove();
+          } catch (_) {}
+        }
+        toast(copied ? '已复制 QQ 群号 1137523521' : '请手动复制群号：1137523521');
+      });
       if (goBtn) goBtn.addEventListener('click', () => { location.href = '/invest'; });
       const close = () => { modal.hidden = true; };
       modal.querySelector('#asCloseX').addEventListener('click', close);

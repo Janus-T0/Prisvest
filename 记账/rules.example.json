@@ -271,7 +271,7 @@
     "退款",
     "消费退货"
   ],
-  "bank_transfer_small_max": 200,
+  "bank_transfer_small_max": 0,
   "reimb_merchants": [
     "示例公司"
   ]

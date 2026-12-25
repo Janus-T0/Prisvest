@@ -1941,6 +1941,53 @@ class LedgerCoreTest(unittest.TestCase):
                 ledger._RULES_CACHE = {"key": None, "value": None}
                 ledger._TREND_CACHE = {"key": None, "value": None}
 
+    def test_conflict_files_ignored_invalid_month_rejected_and_delete_cleanup(self):
+        ex_rules = json.loads((Path(__file__).resolve().parent.parent / "rules.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(ex_rules.get("bank_transfer_small_max"), 0)
+
+        with self.assertRaises(ValueError):
+            ledger._validate_month("2026-00")
+        with self.assertRaises(ValueError):
+            ledger._validate_month("2026-13")
+
+        with tempfile.TemporaryDirectory() as td:
+            old_data, old_rules = ledger.DATA, ledger.RULES_PATH
+            ledger.DATA = Path(td) / "data"
+            ledger.RULES_PATH = Path(td) / "rules.json"
+            ledger.DATA.mkdir()
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            ledger.RULES_PATH.write_text(json.dumps({
+                "spend_categories": ["医疗", "餐饮", "其他"],
+                "income_categories": ["工资", "其他收入"],
+                "keywords": {"医疗": ["医院"]},
+                "alipay_category_map": {"医疗健康": "医疗"},
+                "bank_transfer_rent_cat": "医疗",
+                "bank_transfer_other_cat": "医疗",
+            }, ensure_ascii=False), encoding="utf-8")
+            try:
+                (ledger.DATA / "2026-01-DESKTOP-ABC.json").write_text("{}", encoding="utf-8")
+                (ledger.DATA / "2026-13.json").write_text("{}", encoding="utf-8")
+                (ledger.DATA / "2026-01.json").write_text(json.dumps({"month": "2026-01", "imports": [], "transactions": []}, ensure_ascii=False), encoding="utf-8")
+                self.assertEqual(ledger.all_months(), ["2026-01"])
+
+                ledger.delete_spend_category("医疗")
+                r = ledger.load_rules()
+                self.assertIsNone(r["alipay_category_map"]["医疗健康"])
+                self.assertEqual(r["bank_transfer_rent_cat"], "其他")
+                self.assertEqual(r["bank_transfer_other_cat"], "其他")
+
+                add = ledger.add_manual_txn("2026-02-10", "expense", "餐饮", 25.0, "快餐")
+                self.assertIn("2026-02", ledger.all_months())
+                ledger.delete_manual_txn("2026-02", add["id"])
+                self.assertNotIn("2026-02", ledger.all_months())
+            finally:
+                ledger.DATA, ledger.RULES_PATH = old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,7 +128,7 @@ function renderHoldingsMarket(){
 
   const mktEl = document.getElementById('market');
   if(!DATA.assets.some(a=>a.fund_code)){
-    mktEl.innerHTML = '<div class="hold-empty" style="padding:18px 8px;text-align:center;color:var(--ink3);font-size:13px">暂无基金持仓，点击右上角「投资设置」或「校准 / 记一笔 → 添加基金」开始记录。</div>';
+    mktEl.innerHTML = '<div class="hold-empty" style="padding:18px 8px;text-align:center;color:var(--ink3);font-size:13px">暂无基金持仓，点击右上角「+ 新增基金」或「投资设置」开始记录。</div>';
     return;
   }
   mktEl.innerHTML = head + rows;
@@ -289,10 +289,11 @@ function renderSignalsAndRadars(){
   const _assets = DATA.assets || [];
   const _assetTotal = _assets.reduce((acc, x) => acc + (Number(x.value) || 0), 0);
   const equityPct = (() => {
+    if (_assetTotal <= 0) return null;
     const v = (typeof computeEquityPct === 'function') ? computeEquityPct(_assets) : null;
     return v != null ? v : s.equity_pct;
   })();
-  const dev=equityPct-s.target_pct;
+  const dev = equityPct != null ? (equityPct - s.target_pct) : 0;
   const bondBase=(RULES.monthly && (RULES.monthly.bond>0 ? RULES.monthly.bond : (RULES.monthly.normal_bond||0))) || 0;
   const dcaPhrase = '固定金额定投';
   const showRebal = (typeof MODS === 'undefined') ? true : Boolean(MODS.rebalance_hint);
@@ -318,6 +319,9 @@ function renderSignalsAndRadars(){
   if(!showRebal){
     todo = `当前总资产 ¥${fmt(_assetTotal)}，按既定计划记录与复盘`;
     tone = '';
+  } else if(_assetTotal <= 0 || equityPct == null){
+    todo = '尚未配置持仓，添加持仓后将按目标配比给出操作建议';
+    tone = '';
   } else if(has5Class && worst5){
     if(Math.abs(worst5.diff) <= 1){
       todo = '各类别配置均衡（最大偏离 ≤1pp），按既定计划定投。';
@@ -340,8 +344,9 @@ function renderSignalsAndRadars(){
   else if(dev<0){ todo=`${dcaPhrase}。距目标还差 ${Math.abs(dev).toFixed(1)}pp`; }
   else { todo=`${dcaPhrase}。已超目标 ${dev.toFixed(1)}pp，暂不加码`; tone='warn'; }
   const t=document.getElementById('actTitle');
-  t.textContent = (showRebal && !has5Class) ? ((s.note && String(s.note).trim()) || todo) : todo;
+  t.textContent = (showRebal && !has5Class && equityPct != null) ? ((s.note && String(s.note).trim()) || todo) : todo;
   t.className='act-title '+tone;
+  t.classList.toggle('has-money', !showRebal);
   const actCard=t.closest('.act-card');
   if(actCard){ actCard.classList.toggle('is-warn', tone==='warn'); actCard.classList.toggle('is-ok', tone==='ok'); }
   document.getElementById('sigHint').textContent='更新于 '+(s.as_of || (DATA.meta && DATA.meta.as_of) || '—');
@@ -412,13 +417,15 @@ function renderSignalsAndRadars(){
       const ok = worst5 && Math.abs(worst5.diff) <= Math.max(1, rebalBand || 5);
       const badge = worst5 ? (Math.abs(worst5.diff) <= 1 ? '✓ 均衡' : `${worst5.lbl}${worst5.diff > 0 ? '超' : '缺'} ${Math.abs(worst5.diff).toFixed(1)}pp`) : '—';
       allocSigHtml = `<div class="sig"><span class="sig-k">配置偏离</span><span class="sig-v">${allocSummary5}</span><span class="sig-a ${ok?'ok':''}">${badge}</span></div>`;
+    } else if(equityPct == null){
+      allocSigHtml = `<div class="sig"><span class="sig-k">权益占比</span><span class="sig-v">暂无持仓 / 目标 ${s.target_pct}%</span><span class="sig-a">待配置</span></div>`;
     } else {
       allocSigHtml = `<div class="sig"><span class="sig-k">权益占比</span><span class="sig-v">${equityPct}% / 目标 ${s.target_pct}%</span><span class="sig-a ${Math.abs(dev)<=1?'ok':''}">${Math.abs(dev)<=1?'✓ 已达标':(dev<0?`还差 ${Math.abs(dev).toFixed(1)}pp`:`超 ${dev.toFixed(1)}pp`)}</span></div>`;
     }
   }
   document.getElementById('signals').innerHTML=
     allocSigHtml +
-    `<div class="sig"><span class="sig-k">${pauseBondHint ? '已配定投' : `每月 ${dcaDay} 日`}</span><span class="sig-v">${dcaDesc}</span><span class="sig-a">¥${fmt(dcaTotal)}/月</span></div>` +
+    `<div class="sig is-dca"><span class="sig-k">${pauseBondHint ? '已配定投' : `每月 ${dcaDay} 日`}</span><span class="sig-v">${dcaDesc}</span><span class="sig-a">¥${fmt(dcaTotal)}/月</span></div>` +
     (valParts.length ? `<div class="sig"><span class="sig-k">大盘估值参考</span><span class="sig-v">${valParts.join(' · ')}</span><span class="sig-a">仅供参考</span></div>` : '');
 
   const noticesEl = document.getElementById('sigNotices');
@@ -531,7 +538,7 @@ renderSignalsAndRadars();
   const has5Class=!!(TGT.allocation && typeof TGT.allocation === 'object' && Object.keys(TGT.allocation).length);
   const allTotal=(DATA.assets||[]).reduce((acc,x)=>acc+(Number(x.value)||0),0);
   const ratioBefore=has5Class ? (allTotal>0 ? eqVal/allTotal*100 : 0) : eqShare*100;
-  const targetPct=(s && s.target_pct) || 90;
+  const targetPct=(s && s.target_pct != null) ? s.target_pct : 90;
   const anxDrop=eqShare ? 30/eqShare : 40.6;   // 可投资金 −30% 对应的权益跌幅
   const scaleTicks=[5,20,30,50].map(v=>{
     const r=(v-5)/45;

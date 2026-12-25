@@ -265,7 +265,7 @@ def check_invariants():
         ROOT / "dist" / "Prisvest" / "_internal",
     ):
         if app_dir.exists():
-            for rel in ("dashboard.template.html", "books.template.html", "记账/rules.json"):
+            for rel in ("dashboard.template.html", "books.template.html", "welcome.template.html"):
                 a, b = ROOT / rel, app_dir / rel
                 if a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
                     issues.append(f"[BUNDLE_DRIFT] {rel} != {app_dir.relative_to(ROOT)}/{rel}")
@@ -374,7 +374,7 @@ function makeDom(extraBtns) {
 
     for (const [id, el] of els.entries()) {
       const txt = strip(el.textContent || el.innerHTML);
-      if (/\b(?:NaN|undefined|Infinity)\b/.test(txt)) errs.push(`dashboard #${id} contains NaN/undefined/Infinity`);
+      if (/\b(?:NaN|undefined|Infinity)\b/.test(txt) || /\bnull%/.test(txt)) errs.push(`dashboard #${id} contains NaN/undefined/Infinity/null%`);
     }
     const endAge = (data.projection && data.projection.end_age) || 55;
     const scenTxt = strip(getEl("scenarios").innerHTML);

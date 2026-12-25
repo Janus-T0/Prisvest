@@ -345,7 +345,7 @@ function donutSVG(items, size=150){
   let paths='';
   if(rawSum > 0){
     let acc=0;
-    paths=items.map(it=>{
+    paths=items.map((it, idx)=>{
       const v=Number(it.value)||0;
       if(v <= 0) return '';
       const a0=(acc/rawSum)*2*Math.PI-Math.PI/2;
@@ -355,12 +355,12 @@ function donutSVG(items, size=150){
       if(a1 - a0 >= Math.PI * 2 - 0.0005){
         const d = `M${cx.toFixed(2)},${(cy - R).toFixed(2)} A${R},${R} 0 1 1 ${cx.toFixed(2)},${(cy + R).toFixed(2)} A${R},${R} 0 1 1 ${cx.toFixed(2)},${(cy - R).toFixed(2)} Z ` +
                   `M${cx.toFixed(2)},${(cy - r).toFixed(2)} A${r},${r} 0 1 0 ${cx.toFixed(2)},${(cy + r).toFixed(2)} A${r},${r} 0 1 0 ${cx.toFixed(2)},${(cy - r).toFixed(2)} Z`;
-        return `<path class="donut-slice" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（100.0%）" d="${d}" fill="var(--s${sIdx})" fill-rule="evenodd" stroke="none"></path>`;
+        return `<path class="donut-slice" data-idx="${idx}" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（100.0%）" d="${d}" fill="var(--s${sIdx})" fill-rule="evenodd" stroke="none"></path>`;
       }
       const large=(a1-a0)>Math.PI?1:0;
       const pt=(rad,a)=>[cx+rad*Math.cos(a),cy+rad*Math.sin(a)];
       const [x1,y1]=pt(R,a0),[x2,y2]=pt(R,a1),[x3,y3]=pt(r,a1),[x4,y4]=pt(r,a0);
-      return `<path class="donut-slice" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（${(v/rawSum*100).toFixed(1)}%）" d="M${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L${x3.toFixed(2)},${y3.toFixed(2)} A${r},${r} 0 ${large} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z" fill="var(--s${sIdx})" stroke="var(--surface)" stroke-width="2"></path>`;
+      return `<path class="donut-slice" data-idx="${idx}" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（${(v/rawSum*100).toFixed(1)}%）" d="M${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L${x3.toFixed(2)},${y3.toFixed(2)} A${r},${r} 0 ${large} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z" fill="var(--s${sIdx})" stroke="var(--surface)" stroke-width="2"></path>`;
     }).join('');
   }else{
     paths=`<circle cx="${cx}" cy="${cy}" r="${((R+r)/2).toFixed(2)}" fill="none" stroke="var(--track)" stroke-width="${(R-r).toFixed(2)}"/>`;
@@ -438,11 +438,11 @@ function renderHeroLive(){
   const ab = document.getElementById('allocBar');
   if(ab) ab.innerHTML = donutSVG(INVEST);
   const al = document.getElementById('allocLegend');
-  if(al) al.innerHTML = INVEST.map(a => {
+  if(al) al.innerHTML = INVEST.map((a, idx) => {
     const tag = a.pending ? `<span class="pending-tag">在途 ${fmt(a.pending)}</span>` : '';
     const sIdx = getSlotIdx(a);
     const share = investTotal > 0 ? pct(a.value,investTotal).toFixed(1) : '0.0';
-    return `<div class="item"><span class="sw" style="background:var(--s${sIdx})"></span>
+    return `<div class="item" data-idx="${idx}"><span class="sw" style="background:var(--s${sIdx})"></span>
     <span class="nm">${esc(a.name)}${tag}</span><span class="val">¥${fmt2(a.value)} · ${share}%</span></div>`;
   }).join('') + (CASH ? (() => {
     const cashNet = Math.max(0, CASH.value - (hh.debt || 0));

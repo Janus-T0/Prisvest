@@ -186,7 +186,7 @@ def _file_lock_ctx(path):
 def _atomic_write_json(path, obj):
     try:
         import safeio
-        safeio.atomic_write_json(path, obj, indent=2, ensure_ascii=False)
+        safeio.atomic_write_json(path, obj, indent=2, ensure_ascii=False, backup=False)
         return
     except ImportError:
         pass
@@ -232,7 +232,13 @@ def _probe_encryption(path):
     if suffix == ".pdf":
         try:
             from pypdf import PdfReader
-            return bool(PdfReader(str(p)).is_encrypted)
+            reader = PdfReader(str(p))
+            if not reader.is_encrypted:
+                return False
+            try:
+                return not bool(reader.decrypt(""))
+            except Exception:
+                return True
         except Exception:
             return False
     return False
@@ -484,6 +490,8 @@ def _normalize_config_patch(base, patch):
         cfg["enabled"] = bool(cfg.get("enabled", True))
     if "email" in patch:
         em = str(patch["email"] or "").strip()
+        if any(ch in em for ch in ("\r", "\n", "\x00")):
+            raise MailSyncError("invalid_config", "邮箱地址包含非法字符")
         suf = preset.get("email_suffix") or ""
         if em and "@" not in em and suf:
             em = em + suf
@@ -653,7 +661,9 @@ def remove_account(account_id):
             if (removed_id and item_acc_id == removed_id) or (removed_email and item_email == removed_email):
                 if item.get("staged_path"):
                     try:
-                        (mail_base_dir() / item["staged_path"]).unlink(missing_ok=True)
+                        ap = (mail_base_dir() / item["staged_path"]).resolve()
+                        if staging_dir().resolve() in ap.parents:
+                            ap.unlink(missing_ok=True)
                     except OSError:
                         pass
             else:
@@ -872,6 +882,11 @@ def _decode_filename(part):
     name = _decode_mime_header(raw)
     name = name.replace("\\", "/").split("/")[-1].strip()
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(". ")
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.IGNORECASE):
+        name = "_" + name
+    if len(name) > 120:
+        stem, ext = os.path.splitext(name)
+        name = stem[:max(1, 100 - len(ext))] + ext
     return name
 
 
@@ -948,6 +963,8 @@ def _connect_imap(cfg, secret, timeout=DEFAULT_TIMEOUT):
     folder = (cfg.get("folder") or "INBOX").strip() or "INBOX"
     if any(ch in folder for ch in ("\r", "\n", "\x00")):
         raise MailSyncError("invalid_config", "邮箱文件夹名称非法")
+    if any(ch in user for ch in ("\r", "\n", "\x00")) or any(ch in secret for ch in ("\r", "\n", "\x00")):
+        raise MailSyncError("invalid_config", "邮箱地址或授权码包含非法字符")
     if not host or not user or not secret:
         raise MailSyncError("not_configured", "尚未完成邮箱配置或授权码为空")
 
@@ -983,7 +1000,12 @@ def _connect_imap(cfg, secret, timeout=DEFAULT_TIMEOUT):
         _send_netease_id(imap)
 
     try:
-        typ, data = imap.select(folder, readonly=True)
+        sel_folder = (
+            '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            if any(c.isspace() or c in '(){"%*' for c in folder)
+            else folder
+        )
+        typ, data = imap.select(sel_folder, readonly=True)
         if typ != "OK":
             msg = data[0].decode("utf-8", errors="replace") if data and isinstance(data[0], bytes) else str(data)
             if "unsafe login" in msg.lower():
@@ -1331,7 +1353,13 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
                             continue
                         with tempfile.TemporaryDirectory(prefix="prisvest_mail_") as tmpdir:
                             tmp_file = Path(tmpdir) / fname
-                            tmp_file.write_bytes(payload)
+                            try:
+                                tmp_file.write_bytes(payload)
+                            except OSError as e:
+                                parse_errors.append({"filename": fname, "subject": h["subject"], "error": f"暂存附件失败：{e}"})
+                                if mail_outcome == "imported":
+                                    mail_outcome = "parse_error"
+                                continue
                             is_enc = _probe_encryption(tmp_file)
                             if is_enc and not saved_pw:
                                 item = _stage_attachment(payload, fname, h, "附件已加密，请输入解压或打开密码", account=acc)
@@ -1393,29 +1421,50 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
         sync_ts = datetime.now().isoformat(timespec="seconds")
         with _STATE_LOCK:
             if not config_path().exists():
+                staging_root = staging_dir().resolve()
                 for p in new_pending:
                     if p.get("staged_path"):
                         try:
-                            (mail_base_dir() / p["staged_path"]).unlink(missing_ok=True)
+                            ap = (mail_base_dir() / p["staged_path"]).resolve()
+                            if staging_root in ap.parents:
+                                ap.unlink(missing_ok=True)
                         except OSError:
                             pass
                 pending_cnt = 0
             else:
+                cur_cfg = load_config(mask_secret=False)
+                active_ids = {a.get("id") for a in (cur_cfg.get("accounts") or []) if a.get("id")}
+                staging_root = staging_dir().resolve()
                 latest = load_state()
                 latest_hashes = {(p.get("account_id") or "", p.get("sha256")) for p in latest["pending"] if p.get("sha256")}
                 for p in new_pending:
-                    hkey = (p.get("account_id") or "", p.get("sha256"))
+                    paid = p.get("account_id") or ""
+                    if active_ids and paid and paid not in active_ids:
+                        if p.get("staged_path"):
+                            try:
+                                ap = (mail_base_dir() / p["staged_path"]).resolve()
+                                if staging_root in ap.parents:
+                                    ap.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        continue
+                    hkey = (paid, p.get("sha256"))
                     if p.get("sha256") and hkey in latest_hashes:
                         continue
                     latest["pending"].append(p)
                     if p.get("sha256"):
                         latest_hashes.add(hkey)
                 latest["pending"] = _sort_pending_desc(latest["pending"])
-                latest["seen_messages"].update(new_seen)
+                for skey, sinfo in new_seen.items():
+                    said = (sinfo.get("account_id") if isinstance(sinfo, dict) else "") or ""
+                    if active_ids and said and said not in active_ids:
+                        continue
+                    latest["seen_messages"][skey] = sinfo
                 latest["last_sync_at"] = sync_ts
                 acc_sync = latest.get("account_sync_at") or {}
                 for aid in synced_account_ids:
-                    acc_sync[aid] = sync_ts
+                    if not active_ids or aid in active_ids:
+                        acc_sync[aid] = sync_ts
                 latest["account_sync_at"] = acc_sync
                 latest["last_error"] = account_errors[0]["error"] if account_errors else None
                 save_state(latest)
@@ -1455,9 +1504,11 @@ def sync_mailbox(mode="full", days=None, account_id=None, include_dismissed=Fals
                             ap.unlink(missing_ok=True)
                     except OSError:
                         pass
-        st = load_state()
-        st["last_error"] = e.message
-        save_state(st)
+        with _STATE_LOCK:
+            if config_path().exists():
+                st = load_state()
+                st["last_error"] = e.message
+                save_state(st)
         raise
     except Exception:
         if not locals().get("state_persisted"):
@@ -1557,7 +1608,7 @@ def dismiss_pending(item_id):
         if item.get("staged_path"):
             try:
                 p = (mail_base_dir() / item["staged_path"]).resolve()
-                if p.exists():
+                if staging_dir().resolve() in p.parents and p.exists():
                     p.unlink()
             except OSError:
                 pass

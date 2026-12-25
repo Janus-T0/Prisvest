@@ -317,6 +317,8 @@ def _fast_refresh_in_process(auto=False):
             if not a.get("fund_code"):
                 a["est_value"] = a.get("value")
                 continue
+            if a.get("shares") is None:
+                continue
             rows = nav_rows.get(_asset_id(a))
             if not rows or len(rows) < 2:
                 # 净值接口临时限流时沿用现有净值，仅按最新指数行情重算盘中估算市值
@@ -626,6 +628,8 @@ def setup_init(req):
                 mdca = round(_num(row.get("monthly_dca"), f"{name}.monthly_dca", 0.0), 2)
                 code = str(row.get("fund_code") or "").strip()
                 if code:
+                    if not re.fullmatch(r"\d{6}", code):
+                        raise ValueError(f"基金代码格式无效：{code}（需为 6 位数字）")
                     if code in seen_codes:
                         raise ValueError(f"基金代码重复：{code}")
                     seen_codes.add(code)
@@ -814,9 +818,12 @@ def _recompute_hero(data, cfg=None):
             pass
 
     eq_pct = compute_equity_pct(assets, cfg_use)
-    if eq_pct is not None:
-        data.setdefault("signal", {})["equity_pct"] = eq_pct
-    format_signal_note(data.get("signal") or {})
+    sig = data.setdefault("signal", {})
+    sig["equity_pct"] = eq_pct
+    if eq_pct is None:
+        sig["note"] = ""
+    else:
+        format_signal_note(sig)
 
     ym = date.today().strftime("%Y-%m")
     hist = data.setdefault("history", [])
@@ -898,7 +905,10 @@ def calibrate(req):
     mode = req.get("mode")
     with _data_write_lock(include_cfg=(mode == "add_fund")):
         data = load_json_with_example(DATA)
-        assets = data.get("assets") or []
+        assets = data.get("assets")
+        if not isinstance(assets, list):
+            assets = []
+        data["assets"] = assets
         hero = data.setdefault("hero", {})
         def _fnum(v, label="数值", default=0.0, required=False):
             if v is None or str(v).strip() == "":
@@ -1216,7 +1226,11 @@ def calibrate(req):
                 data["meta"] = {"as_of": date.today().isoformat(), "version": "本地配置"}
             if dca_amount > 0:
                 dca_amt_i = int(round(dca_amount))
-                dca = data.setdefault("dca", {"day": 27, "items": []})
+                dca = data.setdefault("dca", {"day": 1, "items": []})
+                dca_day = int(dca.get("day", 1) or 1)
+                if not dca.get("start") and not (dca.get("items") or []):
+                    dca["start"] = (date.today() + timedelta(days=1)).isoformat()
+                new_asset["last_dca_month"] = _last_scheduled(date.today(), dca_day).strftime("%Y-%m")
                 dca.setdefault("items", []).append({
                     "key": asset_key,
                     "name": name,
@@ -1400,12 +1414,17 @@ def save_preferences(req):
         post_fi = cfg.setdefault("post_fi", {})
         sw_age = int(round(_num(req.get("switch_age"), "switch_age", post_fi.get("switch_age", 60), 30, 90))) if "switch_age" in req and req.get("switch_age") not in (None, "") else int(post_fi.get("switch_age", 60))
         end_age = int(round(_num(req.get("end_age"), "end_age", post_fi.get("end_age", 85), 40, 110))) if "end_age" in req and req.get("end_age") not in (None, "") else int(post_fi.get("end_age", 85))
-        if end_age <= sw_age:
-            raise ValueError("终了年龄必须大于切换年龄")
-        if cur_start_age >= end_age:
-            raise ValueError("终了年龄必须大于当前年龄")
-        if cur_start_age > sw_age:
-            raise ValueError("切换年龄不能小于当前年龄")
+        check_ages = (
+            cur_prefs.get("goal_mode") == "fire"
+            or any(k in req and req.get(k) not in (None, "") for k in ("start_age", "switch_age", "end_age"))
+        )
+        if check_ages:
+            if end_age <= sw_age:
+                raise ValueError("终了年龄必须大于切换年龄")
+            if cur_start_age >= end_age:
+                raise ValueError("终了年龄必须大于当前年龄")
+            if cur_start_age > sw_age:
+                raise ValueError("切换年龄不能小于当前年龄")
         if "start_age" in req and req.get("start_age") not in (None, ""):
             data.setdefault("projection", {})["start_age"] = cur_start_age
         post_fi["switch_age"] = sw_age
@@ -1789,6 +1808,8 @@ _STATIC_MIME = {
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
     ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
     ".json": "application/json; charset=utf-8",
 }
 

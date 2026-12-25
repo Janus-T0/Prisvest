@@ -350,3 +350,11 @@ html.privacy-mode .ui-tip.has-money{filter:blur(6px)}
 .as-switch input:checked + i::after{transform:translateX(18px);background:var(--accent-fg)}
 .as-switch input:focus-visible + i{outline:2px solid var(--accent);outline-offset:2px}
 .as-go{margin-top:10px;width:100%;justify-content:center}
+.as-fb{display:flex;align-items:center;gap:14px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-ctrl);background:var(--surface2)}
+.as-fb-qr{width:96px;height:96px;flex:none;border-radius:var(--r-ctrl);border:1px solid var(--border);object-fit:contain;background:var(--surface)}
+.as-fb-body{min-width:0;display:flex;flex-direction:column;gap:5px}
+.as-fb-body b{font-size:13.5px;font-weight:600;color:var(--ink)}
+.as-fb-num{font-family:var(--font-mono);font-size:12.5px;color:var(--ink2);user-select:all}
+.as-fb-acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px}
+.as-fb-acts button,.as-fb-link{height:28px;padding:0 10px;font-size:12px;border-radius:var(--r-sm);display:inline-flex;align-items:center;justify-content:center;text-decoration:none;border:1px solid var(--border-strong);background:var(--surface);color:var(--ink);cursor:pointer;box-sizing:border-box}
+.as-fb-acts button:hover,.as-fb-link:hover{background:var(--surface-hover)}

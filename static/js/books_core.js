@@ -82,6 +82,10 @@ async function load(month) {
     const data = await fetchCachedJson(url);
     if (seq !== loadSeq) return;
     if (!data.ok) throw new Error(data.err || '加载失败');
+    if (data.is_empty && month && Array.isArray(data.months) && data.months.length > 0) {
+      await load(data.months[data.months.length - 1]);
+      return;
+    }
     state.data = data;
     state.month = data.month;
     state.allMonths = data.months || [];
@@ -183,19 +187,27 @@ function renderSidebarBadges(sb) {
 function renderAll() {
   const d = state.data;
   renderSidebarBadges(d.sidebar_badges);
-  $('#meta').textContent = isRangeMode()
-    ? `数据区间 ${rangeText()}（${d.range_months} 个月） · ${d.months.length} 个月已导入 · 金额单位：元`
-    : `数据月份 ${monthLabel(d.month)} · ${d.months.length} 个月已导入 · 金额单位：元`;
+  const empty = d.is_empty || !d.months.length;
+  $('#meta').textContent = empty
+    ? '暂无已导入账单 · 金额单位：元'
+    : (isRangeMode()
+      ? `数据区间 ${rangeText()}（${d.range_months} 个月） · ${d.months.length} 个月已导入 · 金额单位：元`
+      : `数据月份 ${monthLabel(d.month)} · ${d.months.length} 个月已导入 · 金额单位：元`);
   fillMonthSelect(d.months, d.month);
 
-  const empty = d.is_empty || !d.months.length;
   $('#emptyState').hidden = !empty;
   $('#kpis').hidden = empty;
   $('#chartsTop').hidden = empty;
   $('#chartsBottom').hidden = empty;
   $('#investCard').hidden = empty;
   $('#listCard').hidden = empty;
-  if (empty) return;
+  if (empty) {
+    ['#transferNotice', '#reimbNotice', '#invReconcileNotice', '#insightsBar', '#undoImportBtn'].forEach(sel => {
+      const el = $(sel);
+      if (el) el.hidden = true;
+    });
+    return;
+  }
 
   renderKpis(d);
   renderCategoryBars(d);

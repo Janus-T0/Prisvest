@@ -624,6 +624,41 @@ class MailSyncTest(unittest.TestCase):
             res = mail_sync.sync_mailbox(mode="full")
         self.assertIn("rematched", res["auto_imported"])
 
+    def test_owner_pdf_probe_filename_sanitize_and_imap_crlf_quote(self):
+        import io
+        from pypdf import PdfWriter
+
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        w.encrypt(user_password="", owner_password="owner_only")
+        with tempfile.TemporaryDirectory() as td_pdf:
+            p_pdf = Path(td_pdf) / "owner_only.pdf"
+            buf = io.BytesIO()
+            w.write(buf)
+            p_pdf.write_bytes(buf.getvalue())
+            self.assertFalse(mail_sync._probe_encryption(p_pdf))
+
+        class _FakePart:
+            def __init__(self, fn):
+                self._fn = fn
+            def get_filename(self):
+                return self._fn
+
+        self.assertTrue(mail_sync._decode_filename(_FakePart("CON.csv")).startswith("_"))
+        self.assertLessEqual(len(mail_sync._decode_filename(_FakePart("a" * 180 + ".csv"))), 120)
+
+        with self.assertRaises(mail_sync.MailSyncError) as ctx_em:
+            mail_sync._normalize_config_patch({}, {"provider": "custom", "email": "a@b.com\r\nLOGOUT", "imap_host": "imap.example.com"})
+        self.assertEqual(ctx_em.exception.code, "invalid_config")
+
+        fake = FakeIMAP({})
+        with mock.patch.object(mail_sync, "_create_imap_client", return_value=fake):
+            mail_sync._connect_imap(
+                {"imap_host": "imap.gmail.com", "imap_port": 993, "email": "u@gmail.com", "folder": "[Gmail]/All Mail"},
+                "SECRET",
+            )
+        self.assertEqual(fake.selected, ('"[Gmail]/All Mail"', True))
+
 
 if __name__ == "__main__":
     unittest.main()

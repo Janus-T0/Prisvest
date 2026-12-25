@@ -454,7 +454,7 @@ function drawProjectionChart(annualSave, rate){
     </defs>
     ${grid}${xTicksHtml}
     ${chartTarget > 0 ? `<line x1="${L}" y1="${targetY}" x2="${W-R}" y2="${targetY}" stroke="var(--axis)" stroke-width="1"/>
-    <text x="${L+6}" y="${targetY-7}" font-size="10.5" fill="var(--ink2)">${esc(targetLabel)} ${(chartTarget/1e4).toFixed(1)}万</text>` : ''}
+    <text class="pv-svg" x="${L+6}" y="${targetY-7}" font-size="10.5" fill="var(--ink2)">${esc(targetLabel)} ${(chartTarget/1e4).toFixed(1)}万</text>` : ''}
     ${mcBand}
     <path d="${area}" fill="url(#ag)"/>
     <path d="${line}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>

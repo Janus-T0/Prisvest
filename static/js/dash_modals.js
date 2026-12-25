@@ -48,7 +48,7 @@ function renderCalForm(preFund){
       <label>负债（元）<input id="cfDebtOnly" type="number" step="0.01" min="0" value="${h.debt||0}"></label>`;
   }else if(calMode==='trade'){
     if(!FUNDS.length){
-      calForm.innerHTML='<p class="hint">暂无持仓基金，请先切换到「添加基金」或「投资设置」添加持仓。</p>';
+      calForm.innerHTML='<p class="hint">暂无持仓基金，请先在持仓列表点击「+ 新增基金」或「投资设置」添加持仓。</p>';
       if(calSaveBtn) calSaveBtn.disabled = true;
       return;
     }
@@ -62,7 +62,7 @@ function renderCalForm(preFund){
     if(preFund) document.getElementById('cfFund').value=preFund;
   }else if(calMode==='reconcile'){
     if(!FUNDS.length){
-      calForm.innerHTML='<p class="hint">暂无持仓基金，请先切换到「添加基金」或「投资设置」添加持仓。</p>';
+      calForm.innerHTML='<p class="hint">暂无持仓基金，请先在持仓列表点击「+ 新增基金」或「投资设置」添加持仓。</p>';
       if(calSaveBtn) calSaveBtn.disabled = true;
       return;
     }
@@ -154,7 +154,8 @@ function renderCalForm(preFund){
       <div class="bonus-box" id="cfBonusRes"></div>`;
     const updBonus = () => {
       const gross = Math.max(0, parseFloat(document.getElementById('cfBonus').value) || 0);
-      const rPct = parseFloat(document.getElementById('cfRat').value) || 75;
+      const rawRat = parseFloat(document.getElementById('cfRat').value);
+      const rPct = Number.isFinite(rawRat) ? rawRat : 75;
       document.getElementById('cfRatLbl').textContent = rPct + '%';
       const inv = Math.round(gross * rPct / 100);
       const keep = Math.max(0, Math.round(gross - inv));

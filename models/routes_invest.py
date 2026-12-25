@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from safeio import file_lock
+
 
 def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, fetch_fund_info=None, is_initialized=None, ledger=None, get_default_core_alert=None):
     if path == "/api/ping":
@@ -238,12 +240,13 @@ def handle_post(
             idx = int(req.get("index"))
             done = bool(req.get("done"))
             with data_lock:
-                data = load_json_with_example(data_path)
-                items = data.get("checklist") or []
-                if idx < 0 or idx >= len(items):
-                    raise ValueError("清单索引越界")
-                items[idx]["status"] = "done" if done else "pending"
-                atomic_write_json(data_path, data)
+                with file_lock(data_path):
+                    data = load_json_with_example(data_path)
+                    items = data.get("checklist") or []
+                    if idx < 0 or idx >= len(items):
+                        raise ValueError("清单索引越界")
+                    items[idx]["status"] = "done" if done else "pending"
+                    atomic_write_json(data_path, data)
             handler._json({"ok": True, "index": idx, "status": items[idx]["status"]})
         except (ValueError, TypeError) as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)

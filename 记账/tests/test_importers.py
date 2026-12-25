@@ -599,6 +599,21 @@ class ImportersTest(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertAlmostEqual(out[0]["amount"], 18.0)
 
+    def test_owner_password_only_pdf_auto_unlocks_without_prompt(self):
+        from pypdf import PdfReader, PdfWriter
+
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        w.encrypt(user_password="", owner_password="owner_secret_only")
+        buf = io.BytesIO()
+        w.write(buf)
+        raw = buf.getvalue()
+        self.assertTrue(PdfReader(io.BytesIO(raw)).is_encrypted)
+        # Blank page decrypted cleanly with empty password (raises ValueError for no rows, NOT PasswordRequiredError)
+        with self.assertRaises(ValueError) as ctx:
+            imp._parse_bank_pdf_bytes(raw)
+        self.assertNotIsInstance(ctx.exception, imp.PasswordRequiredError)
+
 
 if __name__ == "__main__":
     unittest.main()

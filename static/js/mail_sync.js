@@ -527,6 +527,9 @@
   registerModalEsc(modal, 45);
 
   $('#mailTestBtn').addEventListener('click', async () => {
+    const b = $('#mailTestBtn');
+    if (b.disabled) return;
+    b.disabled = true;
     statusEl.textContent = '正在测试 IMAP 只读连接…';
     try {
       const res = await fetch('/api/books/mail/test', {
@@ -538,10 +541,15 @@
       statusEl.textContent = `连接成功！收件箱共 ${out.inbox_count} 封邮件（耗时 ${out.latency_ms}ms，只读模式）`;
     } catch (e) {
       statusEl.textContent = '测试失败：' + e.message;
+    } finally {
+      b.disabled = false;
     }
   });
 
   $('#mailSaveBtn').addEventListener('click', async () => {
+    const b = $('#mailSaveBtn');
+    if (b.disabled) return;
+    b.disabled = true;
     const wasEditing = !!editingAccId;
     statusEl.textContent = '正在保存…';
     try {
@@ -565,11 +573,16 @@
       switchTab('pending');
     } catch (e) {
       statusEl.textContent = '保存失败：' + e.message;
+    } finally {
+      b.disabled = false;
     }
   });
 
   $('#mailClearBtn').addEventListener('click', async () => {
+    const b = $('#mailClearBtn');
+    if (b.disabled) return;
     if (!await uiConfirm('确定清空全部已保存的邮箱配置、授权码和待处理暂存附件？', { title: '清空全部邮箱', okText: '确认清空' })) return;
+    b.disabled = true;
     try {
       const res = await fetch('/api/books/mail/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const out = await res.json();
@@ -582,6 +595,8 @@
       toast('已清空全部邮箱配置');
     } catch (e) {
       statusEl.textContent = '清除失败：' + e.message;
+    } finally {
+      b.disabled = false;
     }
   });
 
@@ -720,6 +735,8 @@
       return;
     }
     if (e.target.classList.contains('mi-dismiss')) {
+      if (e.target.disabled) return;
+      e.target.disabled = true;
       try {
         const res = await fetch('/api/books/mail/dismiss', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -731,6 +748,8 @@
         await refreshMailData();
       } catch (err) {
         toast('忽略失败：' + err.message);
+      } finally {
+        e.target.disabled = false;
       }
       return;
     }

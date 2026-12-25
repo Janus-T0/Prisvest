@@ -10,7 +10,7 @@
 
 1. 克隆或下载仓库到本地
 2. 双击 `setup.bat`（装 Python 环境，约 1–3 分钟；国内网络可先设 `PIP_INDEX_URL`）
-3. （可选）复制 `config.example.json` → `config.json` 与 `../data.example.json` → `../data.json`；不复制时默认加载 `*.example.json`
+3. （可选）复制 `config.example.json` → `config.json` 与 `../data.example.json` → `../data.json`；桌面端首次无 `data.json` 时会进入 `/welcome` 向导，仅命令行脚本（如 `valuation.py`）会回退读取 `*.example.json`
 4. （可选）双击 `install_startup.bat`（装月度自动提醒）
 
 日常想看信号，随时双击 `run.bat`。

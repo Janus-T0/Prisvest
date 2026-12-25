@@ -219,7 +219,7 @@ def save_rules(rules):
 
 
 def _validate_month(month):
-    if not re.fullmatch(r"\d{4}-\d{2}", str(month or "")):
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(month or "")):
         raise ValueError(f"无效月份格式: {month}")
     return str(month)
 
@@ -264,7 +264,7 @@ def save_month(data):
 def all_months():
     if not DATA.exists():
         return []
-    return sorted(p.stem for p in DATA.glob("*.json") if p.stem[:4].isdigit())
+    return sorted(p.stem for p in DATA.glob("*.json") if re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", p.stem))
 
 
 def load_all():
@@ -1601,6 +1601,18 @@ def delete_spend_category(name):
                 cleaned_map = {k: v for k, v in rules[rkey].items() if v != cat}
                 if len(cleaned_map) != len(rules[rkey]):
                     rules[rkey] = cleaned_map
+        if isinstance(rules.get("alipay_category_map"), dict):
+            amap = dict(rules["alipay_category_map"])
+            changed_a = False
+            for k, v in list(amap.items()):
+                if v == cat:
+                    amap[k] = None
+                    changed_a = True
+            if changed_a:
+                rules["alipay_category_map"] = amap
+        for bcat_key in ("bank_transfer_rent_cat", "bank_transfer_other_cat"):
+            if rules.get(bcat_key) == cat:
+                rules[bcat_key] = "其他"
         save_rules(rules)
         return {
             "ok": True,
@@ -1710,7 +1722,16 @@ def delete_manual_txn(month, tid):
         if target.get("platform") != "手动记账" and target.get("source_file") != "manual":
             raise ValueError("仅允许删除手动录入的记录")
         data["transactions"] = [t for t in data["transactions"] if t.get("id") != tid]
-        save_month(data)
+        p = month_file(m)
+        if not data["transactions"] and not data.get("imports"):
+            if p.exists():
+                _unlink_with_retry(p)
+            with _CACHE_LOCK:
+                _MONTH_CACHE.pop(str(p), None)
+                _TREND_CACHE["key"] = None
+                _TREND_CACHE["value"] = None
+        else:
+            save_month(data)
         for mk in all_months():
             mdata = load_month(mk)
             changed = False

@@ -24,6 +24,7 @@
     uploadToken: '',
     pendingPwFiles: [],
     submitting: false,
+    skippedHoldings: false,
   };
 
   const getSteps = () => (state.scene === 'books_only' ? [1, 2] : [1, 2, 3, 4]);
@@ -225,6 +226,9 @@
     billPwBox.hidden = false;
     billPwBox.querySelector('#wlPwCancelBtn').addEventListener('click', cancelPendingUpload);
     billPwBox.querySelector('#wlPwRetryBtn').addEventListener('click', async () => {
+      const retryBtn = billPwBox.querySelector('#wlPwRetryBtn');
+      if (retryBtn && retryBtn.disabled) return;
+      if (retryBtn) retryBtn.disabled = true;
       const passwords = {};
       const paths = [];
       state.pendingPwFiles.forEach((f, i) => {
@@ -236,7 +240,11 @@
           if (f.name) passwords[f.name] = pw;
         }
       });
-      await submitImportPayload({ upload_token: state.uploadToken, paths, passwords });
+      try {
+        await submitImportPayload({ upload_token: state.uploadToken, paths, passwords });
+      } finally {
+        if (retryBtn) retryBtn.disabled = false;
+      }
     });
   };
 
@@ -550,7 +558,7 @@
         payload.base_spend = Math.max(1, Number(document.getElementById('wlBaseSpend').value || 60000));
       }
       try {
-        payload.assets = readHoldings(true);
+        payload.assets = state.skippedHoldings ? [] : readHoldings(true);
       } catch (err) {
         state.step = 3;
         renderStep();
@@ -605,6 +613,7 @@
 
   skipStepBtn.addEventListener('click', () => {
     if (state.step === 2) cancelPendingUpload();
+    if (state.step === 3) state.skippedHoldings = true;
     const steps = getSteps();
     const pos = steps.indexOf(state.step);
     const isLast = pos === steps.length - 1;
@@ -620,6 +629,7 @@
   nextBtn.addEventListener('click', () => {
     if (state.step === 2) cancelPendingUpload();
     if (state.step === 3) {
+      state.skippedHoldings = false;
       try {
         readHoldings(true);
       } catch (err) {

@@ -58,6 +58,8 @@ if "%STANDALONE%"=="1" (
     copy /y "%ROOT%\data.example.json" "%ROOT%\dist\Prisvest\data.example.json" >nul
     copy /y "%ROOT%\models\config.example.json" "%ROOT%\dist\Prisvest\models\config.example.json" >nul
     copy /y "%ROOT%\记账\rules.example.json" "%ROOT%\dist\Prisvest\记账\rules.example.json" >nul
+    copy /y "%ROOT%\README.md" "%ROOT%\dist\Prisvest\README.md" >nul
+    copy /y "%ROOT%\LICENSE" "%ROOT%\dist\Prisvest\LICENSE" >nul
     echo Done. Output: %ROOT%\dist\Prisvest\Prisvest.exe
     pause
     exit /b 0

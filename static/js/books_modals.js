@@ -163,6 +163,11 @@ function showReport(rep) {
   if (rep.ok === false) {
     $('#importSummary').textContent = '导入失败：' + (rep.err || '未知错误');
     $('#importDetail').innerHTML = '';
+    const undoBtn = $('#importUndoBtn');
+    if (undoBtn) {
+      undoBtn.hidden = true;
+      undoBtn.dataset.batchId = '';
+    }
     modal.hidden = false;
     return;
   }

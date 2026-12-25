@@ -879,13 +879,19 @@ def _parse_bank_pdf_bytes(raw_bytes, password=None, return_plain=False):
     was_encrypted = bool(reader.is_encrypted)
     if was_encrypted:
         if not password:
-            raise PasswordRequiredError("银行账单 PDF 已加密，请输入打开密码", wrong_password=False)
-        try:
-            res = reader.decrypt(password)
-        except Exception as e:
-            raise ValueError(f"无法解密 PDF（可能缺少解密依赖）: {e}") from e
-        if not res:
-            raise PasswordRequiredError("PDF 密码错误，请重新输入", wrong_password=True)
+            try:
+                unlocked_empty = bool(reader.decrypt(""))
+            except Exception:
+                unlocked_empty = False
+            if not unlocked_empty:
+                raise PasswordRequiredError("银行账单 PDF 已加密，请输入打开密码", wrong_password=False)
+        else:
+            try:
+                res = reader.decrypt(password)
+            except Exception as e:
+                raise ValueError(f"无法解密 PDF（可能缺少解密依赖）: {e}") from e
+            if not res:
+                raise PasswordRequiredError("PDF 密码错误，请重新输入", wrong_password=True)
     text = "\n".join((p.extract_text() or "") for p in reader.pages)
     rows = _bank_from_text(text)
     if return_plain:

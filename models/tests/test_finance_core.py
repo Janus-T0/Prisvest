@@ -2523,6 +2523,137 @@ class FinanceCoreTest(unittest.TestCase):
              mock.patch.object(app_mod.ctypes, "windll", fake_windll, create=True):
             self.assertEqual(app_mod.Api._get_min_size(fake_form, 12345), (1275, 850))
 
+    def test_calibrate_blank_profile_persists_assets_and_prevents_phantom_dca(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            blank = sd._build_blank_data("2026-12-25", {"targets": {"equity_ratio": 0.6}, "fi": {"annual_income": 120000, "base_spend": 60000}})
+            data_p.write_text(json.dumps(blank, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({"targets": {"equity_ratio": 0.6}, "monthly": {"base_equity": 0, "bond": 0}, "fi": {"annual_income": 120000, "base_spend": 60000}}, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                sd.calibrate({"mode": "balances", "cash": 5000, "debt": 0})
+                d1 = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertEqual(len(d1["assets"]), 1)
+                self.assertEqual(d1["assets"][0]["value"], 5000.0)
+
+                data_p.write_text(json.dumps(blank, ensure_ascii=False), encoding="utf-8")
+                sd.calibrate({"mode": "emergency", "cash": 3000})
+                d2 = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertEqual(len(d2["assets"]), 1)
+                self.assertEqual(d2["assets"][0]["value"], 3000.0)
+
+                data_p.write_text(json.dumps(blank, ensure_ascii=False), encoding="utf-8")
+                with mock.patch("serve_dashboard.fetch_fund_lsjz", return_value=[("2026-12-23", 1.9), ("2026-12-24", 2.0)]), \
+                     mock.patch("serve_dashboard.fetch_fund_info", return_value={"name": "测试沪深300", "key": "equity", "category": "equity", "index": "sh000300", "fee_rate": 0.001}):
+                    sd.calibrate({"mode": "add_fund", "fund_code": "000311", "name": "测试沪深300", "key": "equity", "shares": 100, "cost": 200, "dca_amount": 500})
+                d3 = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertEqual(len(d3["assets"]), 1)
+                self.assertTrue(bool(d3["assets"][0].get("last_dca_month")))
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_setup_init_fund_code_validation_and_recompute_hero_empty(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            data_p.write_text(json.dumps({"hero": {"debt": 0}, "assets": [{"name": "基金A", "key": "a", "category": "equity", "fund_code": "000311", "value": 1000}], "signal": {"equity_pct": 100.0, "target_pct": 60, "note": "old"}, "history": []}, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({"targets": {"equity_ratio": 0.6}}, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                with self.assertRaises(ValueError):
+                    sd.setup_init({"assets": [{"name": "非法代码基金", "category": "equity", "fund_code": "000311&x=1", "value": 1000}]})
+                d = {"hero": {"debt": 0}, "assets": [], "signal": {"equity_pct": 80.0, "target_pct": 60, "note": "stale"}}
+                sd._recompute_hero(d, {"targets": {"equity_ratio": 0.6}})
+                self.assertIsNone(d["signal"]["equity_pct"])
+                self.assertEqual(d["signal"]["note"], "")
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_save_preferences_allows_age_over_60_when_not_fire(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            data_p.write_text(json.dumps({"hero": {"debt": 0}, "assets": [], "projection": {"start_age": 65, "end_age": 90}, "signal": {"target_pct": 60}}, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({"targets": {"equity_ratio": 0.6}, "post_fi": {"switch_age": 60, "end_age": 85}, "preferences": {"goal_mode": "none", "enable_invest": True}}, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                out = sd.save_preferences({"enable_invest": False})
+                self.assertTrue(out["ok"])
+                self.assertFalse(out["preferences"]["enable_invest"])
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_safeio_backup_isolation_and_fi_zero_income_and_quote_guards(self):
+        import tempfile
+        from unittest import mock
+        import safeio
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "backups"
+            bdir.mkdir()
+            old_f = Path(td) / "bond_10y.json"
+            old_f.write_text("{}", encoding="utf-8")
+            for day in range(1, 14):
+                (bdir / f"bond_10y_202612{day:02d}.json").write_text("{}", encoding="utf-8")
+            for day in range(1, 5):
+                (bdir / f"bond_10y_latest_202612{day:02d}.json").write_text("{}", encoding="utf-8")
+            safeio._backup_existing(old_f, backup_dir=bdir, keep=14)
+            # 13 old + today(1) = 14 exact backups; bond_10y_latest_* must not evict bond_10y_20261201.json
+            self.assertTrue((bdir / "bond_10y_20261201.json").exists())
+
+            nb = Path(td) / "no_bak.json"
+            with mock.patch.object(safeio, "_backup_existing") as m_bak:
+                safeio.atomic_write_json(nb, {"a": 1}, backup=False)
+                self.assertEqual(m_bak.call_count, 0)
+
+        d = {"hero": {"fi_base": 0}, "projection": {"start_age": 76}, "assets": []}
+        c = {"fi": {"annual_income": 0, "base_spend": 60000}, "post_fi": {}}
+        safeio.recompute_fi_derived(d, c)
+        self.assertEqual(d["milestones"][0]["target"], 0)
+        self.assertGreaterEqual(d["projection"]["annual_save"], 0)
+        self.assertGreaterEqual(c["post_fi"]["start_age"], 76)
+
+        with self.assertRaises(ValueError):
+            safeio.fetch_fund_lsjz("000311&x=1")
+
+        # Single malformed quote line (empty chg) must not drop valid symbols
+        raw = 'v_sh000300="1~沪深300~000300~4000.00~' + "~" * 28 + '0.50";\nv_usIXIC="1~纳斯达克~IXIC~18000.00~' + "~" * 28 + '";\n'
+        with mock.patch.object(safeio, "_http_read_capped", return_value=raw.encode("gbk")):
+            q = safeio.fetch_tencent_quotes(["sh000300", "usIXIC"])
+        self.assertIn("sh000300", q)
+        self.assertEqual(q["usIXIC"][0], 18000.0)
+        self.assertEqual(q["usIXIC"][1], 0.0)
+
+        # Single OTC fund timeout must not abort entire batch
+        def _fake_read(req, timeout=8, max_bytes=2097152):
+            if "050025" in req.full_url:
+                raise TimeoutError("timed out")
+            return b'{"Datas":{"SGZT":"\\u5f00\\u653e","MAXSG":"100"}}'
+        with mock.patch.object(safeio, "_http_read_capped", side_effect=_fake_read):
+            rows = safeio.fetch_sp500_otc_limits([("050025", "博时"), ("161125", "易方达")])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["code"], "161125")
+
 
 if __name__ == "__main__":
     unittest.main()
