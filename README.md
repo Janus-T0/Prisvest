@@ -9,6 +9,19 @@
 > - `params.enable_l4`（A 股宽基估值止盈）仅用于命令行脚本 `models/valuation.py`，默认关闭：实证仅适用于高波动均值回归的 A 股宽基，不适合美股宽基（如标普500）。
 > - 有高息负债或 1–3 年内有大额刚性支出者，优先还债与留足现金。
 
+## 界面预览
+
+| 投资总览与持仓行情 | 记账收支、预算与固定支出 |
+| :---: | :---: |
+| ![投资总览](docs/screenshots/invest.png) | ![记账看板](docs/screenshots/books.png) |
+
+<details>
+<summary>首次冷启动欢迎页与分步引导</summary>
+
+![欢迎页](docs/screenshots/welcome.png)
+
+</details>
+
 ## 功能
 
 - **桌面体验与首次引导**：
