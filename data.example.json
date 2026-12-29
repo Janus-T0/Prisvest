@@ -16,7 +16,7 @@
     "daily_pnl_date": "2026-12-01",
     "daily_pnl_pending": [],
     "total_cost": 94100,
-    "xirr": 0.062,
+    "xirr": 6.2,
     "spend_fi": 60000,
     "medical_annual": 0,
     "inflation": 0.025
@@ -182,21 +182,21 @@
       "month": "2026-10",
       "fi_base": 93000,
       "net_worth": 112000,
-      "equity_pct": 73.8,
+      "equity_pct": 48.8,
       "cost": 87100
     },
     {
       "month": "2026-11",
       "fi_base": 96500,
       "net_worth": 116000,
-      "equity_pct": 74.4,
+      "equity_pct": 49.4,
       "cost": 90600
     },
     {
       "month": "2026-12",
       "fi_base": 100000,
       "net_worth": 120000,
-      "equity_pct": 75.0,
+      "equity_pct": 50.0,
       "cost": 94100
     }
   ],
@@ -305,7 +305,7 @@
     "block_months": 24,
     "weights": "90/10",
     "bond_rate": 0.02,
-    "spend_fi": 66000,
+    "spend_fi": 60000,
     "full": {
       "age_p25": 39,
       "age_p50": 42,

@@ -8,12 +8,22 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from safeio import file_lock
+from safeio import file_lock, is_valid_asset_code, normalize_asset_code
 
 
-def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, fetch_fund_info=None, is_initialized=None, ledger=None, get_default_core_alert=None):
+def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, fetch_fund_info=None, is_initialized=None, ledger=None, get_default_core_alert=None, get_fx_state=None):
     if path == "/api/ping":
         handler._json({"ok": True})
+        return True
+
+    if path == "/api/fx":
+        if not callable(get_fx_state):
+            handler._json({"ok": False, "err": "fx api unavailable"}, 503)
+            return True
+        try:
+            handler._json(get_fx_state())
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:200]}, 500)
         return True
 
     if path == "/api/welcome/status":
@@ -39,9 +49,9 @@ def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, 
 
     if path == "/api/fund_info":
         q = parse_qs(parsed.query)
-        code = (q.get("code") or [""])[0].strip()
-        if not re.fullmatch(r"\d{6}", code):
-            handler._json({"ok": False, "err": "基金代码必须为 6 位数字"}, 400)
+        code = normalize_asset_code((q.get("code") or [""])[0])
+        if not is_valid_asset_code(code):
+            handler._json({"ok": False, "err": "代码格式无效（需为 6 位基金代码或股票/ETF 代码，如 VOO、2800.HK）"}, 400)
             return True
         if not callable(fetch_fund_info):
             handler._json({"ok": False, "err": "基金查询服务不可用"}, 503)
@@ -104,7 +114,30 @@ def handle_post(
     save_preferences=None,
     welcome_complete=None,
     dismiss_reconcile=None,
+    refresh_fx=None,
+    save_fx_overrides=None,
 ):
+    if path == "/api/fx/refresh":
+        if not callable(refresh_fx):
+            handler._json({"ok": False, "err": "fx api unavailable"}, 503)
+            return True
+        try:
+            handler._json(refresh_fx())
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 502)
+        return True
+    if path == "/api/fx/save":
+        if not callable(save_fx_overrides):
+            handler._json({"ok": False, "err": "fx api unavailable"}, 503)
+            return True
+        try:
+            req = json.loads(body.decode("utf-8")) if body else {}
+            handler._json(save_fx_overrides(req))
+        except ValueError as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
     if path == "/api/reconcile/dismiss":
         if not callable(dismiss_reconcile):
             handler._json({"ok": False, "err": "reconcile dismiss api unavailable"}, 503)
@@ -194,6 +227,8 @@ def handle_post(
     if path == "/api/setup":
         try:
             req = json.loads(body.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("请求体必须为 JSON 对象")
             handler._json(setup_init(req))
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)
@@ -204,6 +239,8 @@ def handle_post(
     if path == "/api/radars":
         try:
             req = json.loads(body.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("请求体必须为 JSON 对象")
             handler._json(save_radars(req))
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)
@@ -217,6 +254,8 @@ def handle_post(
             return True
         try:
             req = json.loads(body.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("请求体必须为 JSON 对象")
             handler._json(save_preferences(req))
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)
@@ -227,6 +266,8 @@ def handle_post(
     if path == "/api/calibrate":
         try:
             req = json.loads(body.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("请求体必须为 JSON 对象")
             handler._json(calibrate(req))
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)
@@ -237,6 +278,8 @@ def handle_post(
     if path == "/api/checklist":
         try:
             req = json.loads(body.decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("请求体必须为 JSON 对象")
             idx = int(req.get("index"))
             done = bool(req.get("done"))
             with data_lock:

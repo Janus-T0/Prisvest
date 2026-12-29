@@ -49,7 +49,13 @@ def check_invariants():
     for a in assets:
         if a.get("fund_code"):
             if a.get("shares") is not None and a.get("nav") is not None:
-                exp_val = round(float(a.get("shares") or 0) * float(a.get("nav") or 0) + float(a.get("pending") or 0), 2)
+                base_cur = safeio.normalize_preferences(cfg)["currency"]
+                cur = safeio.normalize_currency(a.get("currency") or safeio.infer_ticker_currency(a.get("fund_code")))
+                if cur != base_cur:
+                    orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else safeio.convert_amount(float(a.get("pending") or 0), base_cur, cur, cfg)
+                    exp_val = round(safeio.convert_amount(float(a.get("shares") or 0) * float(a.get("nav") or 0) + orig_pend, cur, base_cur, cfg), 2)
+                else:
+                    exp_val = round(float(a.get("shares") or 0) * float(a.get("nav") or 0) + float(a.get("pending") or 0), 2)
                 if abs(exp_val - float(a.get("value") or 0)) > 0.02:
                     issues.append(f"[ASSET_VAL] {a['name']}: value={a.get('value')} != {exp_val}")
             if a.get("cost") is not None:
@@ -259,15 +265,26 @@ def check_invariants():
             blank_data["rules"]["preferences"] = safeio.normalize_preferences(blank_cfg)
             issues.extend(_check_rendered_ui(blank_data, label="dashboard_blank"))
 
+    bundle_rels = [
+        "dashboard.template.html",
+        "books.template.html",
+        "welcome.template.html",
+    ]
+    for sub, pat in (("static/js", "*.js"), ("static/css", "*.css")):
+        sd = ROOT / sub
+        if sd.exists():
+            bundle_rels.extend(sorted(f"{sub}/{p.name}" for p in sd.glob(pat)))
     for app_dir in (
         ROOT / "app" / "Prisvest" / "_internal",
         ROOT / "app" / "FinanceBoard" / "_internal",
         ROOT / "dist" / "Prisvest" / "_internal",
     ):
         if app_dir.exists():
-            for rel in ("dashboard.template.html", "books.template.html", "welcome.template.html"):
+            for rel in bundle_rels:
                 a, b = ROOT / rel, app_dir / rel
-                if a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
+                if a.exists() and not b.exists():
+                    issues.append(f"[BUNDLE_MISSING] {rel} missing in {app_dir.relative_to(ROOT)}/{rel}")
+                elif a.exists() and b.exists() and a.read_bytes() != b.read_bytes():
                     issues.append(f"[BUNDLE_DRIFT] {rel} != {app_dir.relative_to(ROOT)}/{rel}")
 
     return issues
@@ -384,12 +401,12 @@ function makeDom(extraBtns) {
     if (ca && ca.income_total >= ca.expense_total) {
       const sn = getEl("sankeyNote").textContent;
       if (sn.includes("月均超支")) errs.push(`dashboard #sankeyNote falsely says 月均超支: ${sn}`);
-      if ((ca.inv_net_total || 0) > 0 && !getEl("sankey").innerHTML.includes("投资净买入")) {
-        errs.push("dashboard #sankey missing 投资净买入");
+      if ((ca.inv_net_total || 0) > 0 && !/投资净买入|Net Invested/i.test(getEl("sankey").innerHTML)) {
+        errs.push("dashboard #sankey missing 投资净买入 / Net Invested");
       }
     }
-    if ((data.hero && data.hero.debt || 0) > 0 && !getEl("allocLegend").innerHTML.includes("扣负债净覆盖")) {
-      errs.push("dashboard #allocLegend missing 扣负债净覆盖 when debt > 0");
+    if ((data.hero && data.hero.debt || 0) > 0 && !/扣负债净覆盖|Net coverage/i.test(getEl("allocLegend").innerHTML)) {
+      errs.push("dashboard #allocLegend missing 扣负债净覆盖 / Net coverage when debt > 0");
     }
     btnB.dispatchEvent("click");
     if (/\b(?:NaN|undefined|Infinity)\b/.test(getEl("sankey").innerHTML)) {
@@ -533,6 +550,24 @@ function makeDom(extraBtns) {
       if (!resTxt.includes("无法识别格式")) errs.push(`welcome #wlBillResult missing file error: ${resTxt}`);
       const pwHtml = getEl("wlBillPwBox").innerHTML || "";
       if (!pwHtml.includes("密码错误")) errs.push(`welcome #wlBillPwBox missing wrong_password error: ${pwHtml}`);
+      // Explicit <option value> guard so English translations never corrupt ledger filters/bulk updates
+      const bkHtml = fs.readFileSync(process.env.HC_BOOKS, "utf-8");
+      const platSel = (bkHtml.match(/<select[^>]+id=["']platFilter["'][^>]*>[\s\S]*?<\/select>/i) || [""])[0];
+      if (/<option>/.test(platSel)) errs.push("books.template.html #platFilter contains <option> without value attribute");
+      const bkTableJs = fs.readFileSync(path.join(rootDir, "static", "js", "books_table.js"), "utf-8");
+      if (/bc\.innerHTML\s*=[\s\S]{0,120}<option>/.test(bkTableJs)) errs.push("books_table.js #bulkCat contains <option> without value attribute");
+      // i18n critical regression checks
+      const i18nSrc = fs.readFileSync(path.join(rootDir, "static", "js", "i18n.js"), "utf-8");
+      const iSb = {
+        console,
+        navigator: { language: "en-US" },
+        localStorage: { getItem: () => "en", setItem: () => {} },
+        document: { readyState: "complete", documentElement: { getAttribute: () => "en", setAttribute: () => {} }, body: null, addEventListener: () => {} },
+      };
+      iSb.window = iSb;
+      vm.runInNewContext(i18nSrc, iSb);
+      if (iSb.tr("1.5万") !== "15K") errs.push(`i18n tr("1.5万") = ${iSb.tr("1.5万")}, expected 15K`);
+      if (iSb.tr("+ 备注") !== "+ Note") errs.push(`i18n tr("+ 备注") = ${iSb.tr("+ 备注")}, expected + Note`);
     } catch (e) {
       errs.push("welcome render exception: " + e.message);
     }

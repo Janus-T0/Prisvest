@@ -4,8 +4,9 @@ let calMode='trade';
 const getFunds = () => (DATA.assets || []).filter(a => a.fund_code);
 const _fundInfoCache = {};
 async function lookupFundInfo(code){
-  const c = String(code || '').trim();
-  if(!/^\d{6}$/.test(c)) return null;
+  const c = typeof normalizeAssetCode === 'function' ? normalizeAssetCode(code) : String(code || '').trim().toUpperCase();
+  const valid = typeof isValidAssetCode === 'function' ? isValidAssetCode(c) : /^\d{6}$/.test(c);
+  if(!valid) return null;
   if(_fundInfoCache[c]) return _fundInfoCache[c];
   try{
     const res = await fetch('/api/fund_info?code=' + encodeURIComponent(c));
@@ -28,7 +29,7 @@ function renderCalForm(preFund){
     const debtVal = h.debt || 0;
     const moSpend = (DATA.cashflow && DATA.cashflow.spend) ? DATA.cashflow.spend / 12 : 0;
     calForm.innerHTML=`
-      <label>应急金（元）<input id="cfEmCash" type="number" step="0.01" min="0" value="${cashVal}"></label>
+      <label>应急金（${_cu()}）<input id="cfEmCash" type="number" step="0.01" min="0" value="${cashVal}"></label>
       <div id="cfEmPreview" style="font-size:12px;color:var(--ink2);margin-top:4px"></div>`;
     const emCashEl = document.getElementById('cfEmCash');
     const prevEl = document.getElementById('cfEmPreview');
@@ -36,7 +37,7 @@ function renderCalForm(preFund){
       if(!prevEl) return;
       if(moSpend > 0){
         const net = Math.max(0, (parseFloat(emCashEl.value) || 0) - debtVal);
-        prevEl.textContent = `按当前月均消费 ¥${fmt(moSpend)}，约覆盖 ${(net / moSpend).toFixed(1)} 个月`;
+        prevEl.textContent = `按当前月均消费 ${_f0(moSpend)}，约覆盖 ${(net / moSpend).toFixed(1)} 个月`;
       } else {
         prevEl.textContent = '';
       }
@@ -45,7 +46,7 @@ function renderCalForm(preFund){
     updPrev();
   }else if(calMode==='debt'){
     calForm.innerHTML=`
-      <label>负债（元）<input id="cfDebtOnly" type="number" step="0.01" min="0" value="${h.debt||0}"></label>`;
+      <label>负债（${_cu()}）<input id="cfDebtOnly" type="number" step="0.01" min="0" value="${h.debt||0}"></label>`;
   }else if(calMode==='trade'){
     if(!FUNDS.length){
       calForm.innerHTML='<p class="hint">暂无持仓基金，请先在持仓列表点击「+ 新增基金」或「投资设置」添加持仓。</p>';
@@ -56,8 +57,8 @@ function renderCalForm(preFund){
     const nowLocal=new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,16).replace('T',' ');
     calForm.innerHTML=`
       <label>基金<select id="cfFund">${opts}</select></label>
-      <label>方向<select id="cfAction"><option value="buy">申购（按 15:00 算 T+1 确认）</option><option value="sell">赎回（按最新净值扣减份额）</option></select></label>
-      <label>金额（元）<input id="cfAmt" type="number" step="0.01" placeholder="例如 1000"></label>
+      <label>方向<select id="cfAction"><option value="buy">买入 / 申购（按下一交易日净值/收盘价确认）</option><option value="sell">卖出 / 赎回（按最新净值/收盘价扣减份额）</option></select></label>
+      <label>金额（${_cu()}）<input id="cfAmt" type="number" step="0.01" placeholder="例如 1000"></label>
       <label>下单时间（可选）<input id="cfTime" type="text" value="${nowLocal}"></label>`;
     if(preFund) document.getElementById('cfFund').value=preFund;
   }else if(calMode==='reconcile'){
@@ -71,7 +72,7 @@ function renderCalForm(preFund){
     calForm.innerHTML=`
       <label>基金<select id="cfFund">${opts}</select></label>
       <label>实际份额<input id="cfShares" type="number" step="0.0001" value="${selFund?selFund.shares||0:0}"></label>
-      <label>持仓成本<input id="cfCost" type="number" step="0.01" placeholder="可选"></label>`;
+      <label>持仓成本（${_cu()}）<input id="cfCost" type="number" step="0.01" placeholder="可选"></label>`;
     document.getElementById('cfFund').addEventListener('change', e=>{
       const o=e.target.selectedOptions[0];
       document.getElementById('cfShares').value=o.dataset.sh||'0';
@@ -79,11 +80,10 @@ function renderCalForm(preFund){
   }else if(calMode==='add_fund'){
     calForm.innerHTML=`
       <div class="cal-grid2">
-        <label><span class="lbl-row">基金代码<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="输入 6 位场外基金代码后自动查询名称与默认类别。">?</span></span><input id="cfNewCode" type="text" maxlength="6" placeholder="例如 050025"></label>
+        <label><span class="lbl-row">代码 / Ticker<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="支持 6 位国内基金代码或美/港股/ETF 代码（如 050025、VOO、2800.HK），输入后自动识别名称、类别与币种。">?</span></span><input id="cfNewCode" type="text" maxlength="16" placeholder="例如 050025 / VOO / 2800.HK"></label>
         <label>基金名称<input id="cfNewName" type="text" placeholder="自动识别，可修改"></label>
         <label>资产类别<select id="cfNewKey">
-          <option value="equity">国内权益</option>
-          <option value="overseas">海外权益（QDII）</option>
+          <option value="equity">权益</option>
           <option value="bond">债券</option>
           <option value="gold">黄金</option>
           <option value="other">其他</option>
@@ -102,42 +102,58 @@ function renderCalForm(preFund){
       </div>
       <div class="cal-sec-lbl">持仓与定投（可选）</div>
       <div class="cal-grid2">
-        <label><span class="lbl-row">已确认份额<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="已确认到账的基金份额；新买尚未确认请填 0。">?</span></span><input id="cfNewShares" type="number" step="0.0001" value="0"></label>
-        <label><span class="lbl-row">持仓成本 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="累计投入该基金的真实本金（含在途申购金额），用于计算持有收益与收益率。">?</span></span><input id="cfNewCost" type="number" step="0.01" value="0"></label>
-        <label><span class="lbl-row">在途申购 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="已扣款但尚未确认份额的申购金额；到确认日刷新行情后会自动按确认净值折算份额并清零在途。">?</span></span><input id="cfNewPending" type="number" step="0.01" value="0"></label>
-        <label><span class="lbl-row">月定投金额 (元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="填 0 表示不加入每月自动定投计划。">?</span></span><input id="cfNewDca" type="number" step="10" value="0"></label>
-        <label><span class="lbl-row">申购费率 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="输入 6 位代码自动带出主流平台 1 折费率，可按实际购买渠道手改；用于定投及在途确认折算份额。">?</span></span><input id="cfNewFee" type="number" step="0.01" value="0.12"></label>
+        <label><span class="lbl-row">资产币种</span><select id="cfNewCur">${typeof currencyShortOptionsHtml === 'function' ? currencyShortOptionsHtml(_cc()) : '<option value="CNY">CNY</option>'}</select></label>
+        <label><span class="lbl-row">已确认份额<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="已确认到账的基金份额；新买尚未确认请填 0。">?</span></span><input id="cfNewShares" type="number" step="0.0001" placeholder="0"></label>
+        <label><span class="lbl-row">持仓成本<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="累计投入该基金的真实本金（含在途申购金额，按所选币种填写），用于计算持有收益与收益率。">?</span></span><input id="cfNewCost" type="number" step="0.01" placeholder="0"></label>
+        <label><span class="lbl-row">在途申购<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="已扣款但尚未确认份额的申购金额；到确认日刷新行情后会自动按确认净值折算份额并清零在途。">?</span></span><input id="cfNewPending" type="number" step="0.01" placeholder="0"></label>
+        <label><span class="lbl-row">月定投金额<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="填 0 表示不加入每月自动定投计划。">?</span></span><input id="cfNewDca" type="number" step="10" placeholder="0"></label>
+        <label><span class="lbl-row">申购费率 (%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="输入 6 位代码自动带出主流平台 1 折费率，可按实际购买渠道手改；用于定投及在途确认折算份额。">?</span></span><input id="cfNewFee" type="number" step="0.01" placeholder="0.10"></label>
       </div>`;
-    const defIdx = {equity:'sh000300', overseas:'usINX', bond:'H11001'};
+    const defIdx = {equity:'sh000300', bond:'H11001'};
     const keyEl = document.getElementById('cfNewKey');
     const idxEl = document.getElementById('cfNewIdx');
     const codeEl = document.getElementById('cfNewCode');
     const nameEl = document.getElementById('cfNewName');
-    keyEl.addEventListener('change', e=>{
-      idxEl.value = defIdx[e.target.value] || 'none';
-    });
+    const basePh = nameEl.placeholder;
+    let _lastCode = '';
     let _autoName = '';
-    let _autoFee = '0.12';
+    let _autoFee = '';
+    let _autoIdx = '';
     let _reqSeq = 0;
+    let _curManual = false;
+    keyEl.addEventListener('change', e=>{
+      const c = (codeEl.value || '').trim();
+      if (_autoIdx && (!c || !/^\d{6}$/.test(c))) return;
+      idxEl.value = (!c || /^\d{6}$/.test(c)) ? (defIdx[e.target.value] || 'none') : 'none';
+    });
+    let _lookupTimer = 0;
     const feeEl = document.getElementById('cfNewFee');
-    codeEl.addEventListener('input', async () => {
-      const c = codeEl.value.trim();
-      if(!/^\d{6}$/.test(c)) return;
+    const curEl = document.getElementById('cfNewCur');
+    if (curEl) curEl.addEventListener('change', () => { _curManual = true; });
+    const normCode = v => (typeof normalizeAssetCode === 'function' ? normalizeAssetCode(v) : String(v || '').trim().toUpperCase());
+    const validCode = v => (typeof isValidAssetCode === 'function' ? isValidAssetCode(v) : /^\d{6}$/.test(v));
+    const runLookup = async () => {
+      const c = normCode(codeEl.value);
+      const valid = validCode(c);
+      if(!valid || c === _lastCode) return;
+      _lastCode = c;
       const seq = ++_reqSeq;
-      const oldPh = nameEl.placeholder;
-      if(!nameEl.value.trim()) nameEl.placeholder = '正在查询基金名称…';
+      if(!nameEl.value.trim()) nameEl.placeholder = typeof tr === 'function' ? tr('正在查询名称…') : '正在查询名称…';
       const info = await lookupFundInfo(c);
       if(seq !== _reqSeq) return;
-      nameEl.placeholder = oldPh;
+      nameEl.placeholder = basePh;
       if(!info) return;
       if(!nameEl.value.trim() || nameEl.value.trim() === _autoName){
         nameEl.value = info.name;
         _autoName = info.name;
       }
-      if(info.key && [...keyEl.options].some(o => o.value === info.key)){
-        keyEl.value = info.key;
+      if(info.category && [...keyEl.options].some(o => o.value === info.category)){
+        keyEl.value = info.category;
       }
       idxEl.value = (info.index && [...idxEl.options].some(o => o.value === info.index)) ? info.index : 'none';
+      if(curEl && !_curManual && info.currency){
+        curEl.value = info.currency;
+      }
       if(feeEl && info.fee_rate_pct != null){
         const curFee = feeEl.value.trim();
         if(!curFee || curFee === _autoFee){
@@ -145,11 +161,31 @@ function renderCalForm(preFund){
           _autoFee = String(info.fee_rate_pct);
         }
       }
+    };
+    codeEl.addEventListener('input', () => {
+      clearTimeout(_lookupTimer);
+      const c = normCode(codeEl.value);
+      if (c !== _lastCode) {
+        _reqSeq++;
+        nameEl.placeholder = basePh;
+        if (_autoName && nameEl.value.trim() === _autoName) {
+          nameEl.value = '';
+          _autoName = '';
+        }
+        if (feeEl && _autoFee && feeEl.value.trim() === _autoFee) {
+          feeEl.value = '';
+          _autoFee = '';
+        }
+        _lastCode = '';
+      }
+      if (/^\d{6}$/.test(c)) runLookup();
+      else if (validCode(c)) _lookupTimer = setTimeout(runLookup, 450);
     });
+    codeEl.addEventListener('blur', runLookup);
   }else{
     const defRat = Math.round(((RULES.fi && RULES.fi.ratchet_ratio != null) ? RULES.fi.ratchet_ratio : 0.75) * 100);
     calForm.innerHTML=`
-      <label>额外收入 / 奖金（元）<input id="cfBonus" type="number" step="10" value="5000"></label>
+      <label>额外收入 / 奖金（<span class="cur-unit">${_cu()}</span>）<input id="cfBonus" type="number" step="10" value="5000"></label>
       <label>追加投资比例 <b id="cfRatLbl">${defRat}%</b><input id="cfRat" type="range" min="0" max="100" step="5" value="${defRat}"></label>
       <div class="bonus-box" id="cfBonusRes"></div>`;
     const updBonus = () => {
@@ -190,9 +226,9 @@ function renderCalForm(preFund){
         });
       }
       document.getElementById('cfBonusRes').innerHTML =
-        `<div class="bonus-row"><span>建议追加投资总额（${rPct}%）</span><strong>¥${fmt(inv)}</strong></div>` +
-        rows.map(([lbl, amt]) => `<div class="bonus-row"><span>${esc(lbl)}</span><strong>¥${fmt(amt)}</strong></div>`).join('') +
-        `<div class="bonus-row"><span>个人留存 / 消费奖励</span><span style="color:var(--ink2)">¥${fmt(keep)}</span></div>`;
+        `<div class="bonus-row"><span>建议追加投资总额（${rPct}%）</span><strong>${_f0(inv)}</strong></div>` +
+        rows.map(([lbl, amt]) => `<div class="bonus-row"><span>${esc(lbl)}</span><strong>${_f0(amt)}</strong></div>`).join('') +
+        `<div class="bonus-row"><span>个人留存 / 消费奖励</span><span style="color:var(--ink2)">${_f0(keep)}</span></div>`;
       window._bonusPrefill = prefillAmt;
       window._bonusFundCode = prefillCode;
     };
@@ -284,7 +320,9 @@ calSaveBtn.addEventListener('click', async ()=>{
     payload.cost=document.getElementById('cfNewCost').value;
     payload.pending=document.getElementById('cfNewPending').value;
     payload.dca_amount=document.getElementById('cfNewDca').value;
-    payload.fee_rate=(parseFloat(document.getElementById('cfNewFee').value)||0)/100;
+    payload.currency=(document.getElementById('cfNewCur') && document.getElementById('cfNewCur').value) || _cc();
+    const rawFeeEl = document.getElementById('cfNewFee');
+    if (rawFeeEl && rawFeeEl.value.trim() !== '') payload.fee_rate=(parseFloat(rawFeeEl.value)||0)/100;
   }else{
     payload.fund_code=document.getElementById('cfFund').value;
     payload.shares=document.getElementById('cfShares').value;
@@ -332,7 +370,7 @@ calSaveBtn.addEventListener('click', async ()=>{
   const allocSumEl = document.getElementById('pfAllocSum');
   const totalEl = document.getElementById('suTotal');
   const suCashEl = document.getElementById('suCash');
-  const fmtYen = v => '¥' + Math.round(v).toLocaleString('zh-CN');
+  const fmtYen = v => (typeof fmtMoney0 === 'function' ? fmtMoney0(v) : ('¥' + Math.round(v).toLocaleString('zh-CN')));
 
   const guessCat = a => {
     if (a.category) return a.category;
@@ -347,15 +385,33 @@ calSaveBtn.addEventListener('click', async ()=>{
     const hit = (a.fund_code && items.find(i => i.fund_code === a.fund_code))
       || (a.key && items.find(i => i.key === a.key))
       || (a.name && items.find(i => i.name === a.name));
-    return hit ? (hit.amount ?? 0) : 0;
+    if (!hit) return 0;
+    const isFx = !!(a.currency && a.currency !== _cc());
+    if (isFx && hit.orig_amount != null) return hit.orig_amount;
+    return hit.amount ?? 0;
   };
   const updateTotals = () => {
     if (!rowsBox) return;
     const rows = [...rowsBox.children];
-    const sumVal = rows.reduce((s, r) => s + (parseFloat(r.querySelector('.su-val').value) || 0), 0);
-    const sumDca = rows.reduce((s, r) => s + (parseFloat(r.querySelector('.su-dca').value) || 0), 0);
+    const baseC = _cc();
+    const loc = (typeof isEn === 'function' && isEn()) ? 'en-US' : 'zh-CN';
+    const fmtGroup = (byCur) => {
+      const entries = [...byCur.entries()].filter(([, v]) => Math.abs(v) > 0.004);
+      if (!entries.length) return fmtYen(0);
+      if (entries.length === 1 && entries[0][0] === baseC) return fmtYen(entries[0][1]);
+      return entries.map(([c, v]) => c === baseC ? fmtYen(v) : `${c} ${Math.round(v).toLocaleString(loc)}`).join(' + ');
+    };
+    const valByCur = new Map();
+    const dcaByCur = new Map();
+    rows.forEach(r => {
+      const c = String((r.querySelector('.su-cur') || {}).value || baseC).toUpperCase();
+      const v = parseFloat(r.querySelector('.su-val').value) || 0;
+      const d = parseFloat(r.querySelector('.su-dca').value) || 0;
+      if (v > 0) valByCur.set(c, (valByCur.get(c) || 0) + v);
+      if (d > 0) dcaByCur.set(c, (dcaByCur.get(c) || 0) + d);
+    });
     const cashV = suCashEl ? (parseFloat(suCashEl.value) || 0) : 0;
-    if (totalEl) totalEl.innerHTML = `共 <b>${rows.length}</b> 项持仓 · 投资 <b>${fmtYen(sumVal)}</b> · 应急金 <b>${fmtYen(cashV)}</b> · 月定投 <b>${fmtYen(sumDca)}</b>`;
+    if (totalEl) totalEl.innerHTML = `共 <b>${rows.length}</b> 项持仓 · 投资 <b>${esc(fmtGroup(valByCur))}</b> · 应急金 <b>${fmtYen(cashV)}</b> · 月定投 <b>${esc(fmtGroup(dcaByCur))}</b>`;
     rows.forEach(r => {
       const del = r.querySelector('.su-del');
       if (del) del.disabled = rows.length <= 1;
@@ -368,9 +424,13 @@ calSaveBtn.addEventListener('click', async ()=>{
     row.dataset.key = a.key || '';
     const rawCat = guessCat(a);
     const cat = rawCat === 'cash' ? 'other' : rawCat;
+    const rowCur = a.currency || (typeof curCode === 'function' ? curCode() : 'CNY');
+    const curOpts = typeof currencyShortOptionsHtml === 'function' ? currencyShortOptionsHtml(rowCur) : '<option value="CNY">CNY</option>';
+    const dispVal = (a.currency && a.currency !== _cc() && a.orig_value != null) ? a.orig_value : (a.value ?? 0);
+    const dispCost = (a.currency && a.currency !== _cc() && a.orig_cost != null) ? a.orig_cost : a.cost;
     row.innerHTML = `
       <button type="button" class="su-del" title="删除该项" aria-label="删除">×</button>
-      <input type="text" class="su-code" maxlength="6" placeholder="6位代码" value="${esc(a.fund_code || '')}">
+      <input type="text" class="su-code" maxlength="16" placeholder="代码/Ticker" value="${esc(a.fund_code || '')}">
       <input type="text" class="su-name" placeholder="输代码自动匹配，可改" value="${esc(a.name || '')}">
       <select class="su-cat">
         <option value="equity"${cat === 'equity' ? ' selected' : ''}>权益</option>
@@ -378,8 +438,9 @@ calSaveBtn.addEventListener('click', async ()=>{
         <option value="gold"${cat === 'gold' ? ' selected' : ''}>黄金</option>
         <option value="other"${cat === 'other' ? ' selected' : ''}>其他</option>
       </select>
-      <input type="number" class="su-val" min="0" step="0.01" value="${a.value ?? 0}">
-      <input type="number" class="su-cost" min="0" step="0.01" placeholder="同当前" value="${a.cost != null ? a.cost : ''}">
+      <select class="su-cur" aria-label="币种">${curOpts}</select>
+      <input type="number" class="su-val" min="0" step="0.01" value="${dispVal}">
+      <input type="number" class="su-cost" min="0" step="0.01" placeholder="同当前" value="${dispCost != null ? dispCost : ''}">
       <input type="number" class="su-dca" min="0" step="50" value="${a.monthly_dca ?? 0}">
       <input type="number" class="su-fee" min="0" max="9.99" step="0.01" placeholder="0.10" value="${(a.fee_rate == null || a.fee_rate === '' || isNaN(Number(a.fee_rate))) ? '' : String(+(Number(a.fee_rate) * 100).toFixed(4))}">
     `;
@@ -392,22 +453,38 @@ calSaveBtn.addEventListener('click', async ()=>{
     const suCode = row.querySelector('.su-code');
     const suName = row.querySelector('.su-name');
     const suCat = row.querySelector('.su-cat');
+    const suCur = row.querySelector('.su-cur');
     const suFee = row.querySelector('.su-fee');
+    const normSu = v => (typeof normalizeAssetCode === 'function' ? normalizeAssetCode(v) : String(v || '').trim().toUpperCase());
+    const validSu = v => (typeof isValidAssetCode === 'function' ? isValidAssetCode(v) : /^\d{6}$/.test(v));
+    const basePh = suName.placeholder;
+    let _suLastCode = normSu(a.fund_code || '');
+    let _suAutoName = _suLastCode ? String(a.name || '').trim() : '';
     let _suSeq = 0;
     let _suAutoFee = suFee ? suFee.value.trim() : '';
-    suCode.addEventListener('input', async () => {
-      const c = suCode.value.trim();
-      if (!/^\d{6}$/.test(c)) return;
+    let _suCurManual = false;
+    let _suTimer = 0;
+    if (suCur) suCur.addEventListener('change', () => { _suCurManual = true; });
+    const runSuLookup = async () => {
+      const c = normSu(suCode.value);
+      const valid = validSu(c);
+      if (!valid || c === _suLastCode) return;
+      _suLastCode = c;
       const seq = ++_suSeq;
-      const prevPh = suName.placeholder;
-      suName.placeholder = '查询中…';
+      if (!suName.value.trim()) suName.placeholder = typeof tr === 'function' ? tr('查询中…') : '查询中…';
       const info = await lookupFundInfo(c);
       if (seq !== _suSeq) return;
-      suName.placeholder = prevPh;
+      suName.placeholder = basePh;
       if (!info) return;
-      suName.value = info.name;
+      if ((!suName.value.trim() || suName.value.trim() === _suAutoName) && info.name) {
+        suName.value = info.name;
+        _suAutoName = info.name;
+      }
       if (info.category && info.category !== 'cash' && [...suCat.options].some(o => o.value === info.category)) {
         suCat.value = info.category;
+      }
+      if (suCur && !_suCurManual && info.currency) {
+        suCur.value = info.currency;
       }
       if (suFee && info.fee_rate_pct != null) {
         const curF = suFee.value.trim();
@@ -416,7 +493,27 @@ calSaveBtn.addEventListener('click', async ()=>{
           _suAutoFee = String(info.fee_rate_pct);
         }
       }
+    };
+    suCode.addEventListener('input', () => {
+      clearTimeout(_suTimer);
+      const c = normSu(suCode.value);
+      if (c !== _suLastCode) {
+        _suSeq++;
+        suName.placeholder = basePh;
+        if (_suAutoName && suName.value.trim() === _suAutoName) {
+          suName.value = '';
+          _suAutoName = '';
+        }
+        if (suFee && _suAutoFee && suFee.value.trim() === _suAutoFee) {
+          suFee.value = '';
+          _suAutoFee = '';
+        }
+        _suLastCode = '';
+      }
+      if (/^\d{6}$/.test(c)) runSuLookup();
+      else if (validSu(c)) _suTimer = setTimeout(runSuLookup, 450);
     });
+    suCode.addEventListener('blur', runSuLookup);
     row.querySelector('.su-val').addEventListener('input', updateTotals);
     row.querySelector('.su-dca').addEventListener('input', updateTotals);
     rowsBox.appendChild(row);
@@ -426,11 +523,13 @@ calSaveBtn.addEventListener('click', async ()=>{
     const assets = rowsBox ? [...rowsBox.children].map((row, i) => {
       const costRaw = (row.querySelector('.su-cost') || {}).value;
       const feeRaw = (row.querySelector('.su-fee') || {}).value;
+      const suCurEl = row.querySelector('.su-cur');
       const item = {
         key: row.dataset.key || `asset_${i + 1}`,
         name: row.querySelector('.su-name').value.trim(),
         category: row.querySelector('.su-cat').value,
-        fund_code: row.querySelector('.su-code').value.trim(),
+        currency: (suCurEl && suCurEl.value) || _cc(),
+        fund_code: typeof normalizeAssetCode === 'function' ? normalizeAssetCode(row.querySelector('.su-code').value) : row.querySelector('.su-code').value.trim().toUpperCase(),
         value: +row.querySelector('.su-val').value || 0,
         monthly_dca: +row.querySelector('.su-dca').value || 0,
       };
@@ -440,7 +539,7 @@ calSaveBtn.addEventListener('click', async ()=>{
         if (Number.isFinite(fp) && fp >= 0 && fp < 10) item.fee_rate = +(fp / 100).toFixed(6);
       }
       return item;
-    }).filter(a => a.name || /^\d{6}$/.test(a.fund_code)) : [];
+    }).filter(a => a.name || (typeof isValidAssetCode === 'function' ? isValidAssetCode(a.fund_code) : /^\d{6}$/.test(a.fund_code))) : [];
     const cashRaw = suCashEl ? suCashEl.value.trim() : '';
     return { cash: cashRaw === '' ? 0 : +cashRaw, assets };
   };
@@ -459,7 +558,7 @@ calSaveBtn.addEventListener('click', async ()=>{
   const PANE_META = {
     holdings: { title: '持仓与定投', sub: '本地保存持仓、应急金与月度定投计划；行情仅拉取公开净值' },
     modules: { title: '目标与模块', sub: '选择财务目标模式，按需开启或隐藏首页功能卡片' },
-    alloc: { title: '配置与雷达', sub: '设置 5 类目标资产配比、定投预警与海外 QDII 限购/溢价雷达' },
+    alloc: { title: '配置与雷达', sub: '设置 5 类目标资产配比、定投预警与 QDII 限购/溢价雷达' },
     fire: { title: '自由测算', sub: '估算每年结余、财务自由目标与预计达标年龄' },
     memo: { title: '投资纪律', sub: '记录个人配置、定投与再平衡原则，展示在首页纪律卡片中' },
   };
@@ -526,7 +625,7 @@ calSaveBtn.addEventListener('click', async ()=>{
         }
       }
     }
-    const fmtWan = v => v >= 10000 ? `${(v / 10000).toFixed(v >= 100000 ? 0 : 1)} 万` : `¥${Math.round(v).toLocaleString('zh-CN')}`;
+    const fmtWan = v => (typeof isEn === 'function' && isEn()) ? (_cs() + _fc(v)) : (v >= 10000 ? `${_cs()}${(v / 10000).toFixed(v >= 100000 ? 0 : 1)} 万` : _f0(v));
     prevEl.innerHTML =
       `<div class="pf-pv-item"><span>预计年结余</span><b>${fmtYen(annualSave)}</b><small>${useActual ? `近 ${ca.months} 月实记收支` : '收入 − 支出'}</small></div>` +
       `<div class="pf-pv-item"><span>财务自由目标</span><b>${fmtWan(target)}</b><small>${mult} 倍年支出${med > 0 ? '（含医疗）' : ''}</small></div>` +
@@ -581,11 +680,13 @@ calSaveBtn.addEventListener('click', async ()=>{
   });
   const memoTpl = document.getElementById('pfMemoTpl');
   if (memoTpl) memoTpl.addEventListener('click', () => {
-    document.getElementById('pfMemo').value =
-      '【配置目标】权益 60% / 债券 20% / 黄金 10% / 现金 10%\n' +
-      '【定投节奏】发薪后固定日执行，不预测短期涨跌\n' +
-      '【再平衡】单类别偏离目标超过 ±5pp 时优先用新增资金回补\n' +
-      '【退出规则】达到个人财务目标或资金用途临近时逐步降波动';
+    const _t = s => typeof _uiTr === 'function' ? _uiTr(s) : (typeof tr === 'function' ? tr(s) : s);
+    document.getElementById('pfMemo').value = [
+      '【配置目标】权益 60% / 债券 20% / 黄金 10% / 现金 10%',
+      '【定投节奏】发薪后固定日执行，不预测短期涨跌',
+      '【再平衡】单类别偏离目标超过 ±5pp 时优先用新增资金回补',
+      '【退出规则】达到个人财务目标或资金用途临近时逐步降波动',
+    ].map(_t).join('\n');
   });
   const memoClr = document.getElementById('pfMemoClear');
   if (memoClr) memoClr.addEventListener('click', () => { document.getElementById('pfMemo').value = ''; });
@@ -841,5 +942,5 @@ calSaveBtn.addEventListener('click', async ()=>{
 })();
 
 /* ---- In-app update check & backup modals (shared via common.js) ---- */
-initUpdateModal((DATA.app_info && DATA.app_info.version) || '1.0.0');
+initUpdateModal((DATA.app_info && DATA.app_info.version) || '1.1.0');
 initBackupModal(() => location.reload());

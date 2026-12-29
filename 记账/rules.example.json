@@ -70,7 +70,27 @@
       "火锅",
       "早点",
       "餐饮",
-      "黑色经典"
+      "黑色经典",
+      "starbucks",
+      "mcdonald",
+      "kfc",
+      "burger king",
+      "subway",
+      "domino",
+      "pizza hut",
+      "uber eats",
+      "doordash",
+      "deliveroo",
+      "grabfood",
+      "foodpanda",
+      "chipotle",
+      "wendy",
+      "dunkin",
+      "tim hortons",
+      "cafe",
+      "coffee",
+      "bakery",
+      "restaurant"
     ],
     "水电燃气": [
       "水费",
@@ -78,7 +98,14 @@
       "燃气",
       "煤气",
       "供暖",
-      "缴费"
+      "缴费",
+      "electric",
+      "water bill",
+      "utility",
+      "utilities",
+      "gas bill",
+      "con edison",
+      "pg&e"
     ],
     "住房": [
       "房租",
@@ -86,7 +113,14 @@
       "物业",
       "公寓",
       "中介",
-      "房贷"
+      "房贷",
+      "apartment rent",
+      "monthly rent",
+      "rent payment",
+      "mortgage",
+      "hoa fee",
+      "property management",
+      "apartment"
     ],
     "通讯": [
       "话费",
@@ -94,7 +128,18 @@
       "中国联通",
       "中国电信",
       "流量",
-      "宽带"
+      "宽带",
+      "at&t",
+      "verizon",
+      "t-mobile",
+      "vodafone",
+      "singtel",
+      "starhub",
+      "comcast",
+      "xfinity",
+      "spectrum",
+      "mobile plan",
+      "internet"
     ],
     "交通": [
       "滴滴",
@@ -111,7 +156,23 @@
       "打车",
       "车费",
       "ETC",
-      "充电桩"
+      "充电桩",
+      "uber",
+      "lyft",
+      "grab",
+      "bolt",
+      "shell",
+      "chevron",
+      "exxon",
+      "transit",
+      "metro",
+      "mtr",
+      "octopus",
+      "ez-link",
+      "suica",
+      "parking",
+      "toll",
+      "gas station"
     ],
     "购物": [
       "拼多多",
@@ -137,7 +198,22 @@
       "商场",
       "88VIP",
       "抖音支付",
-      "格物致品"
+      "格物致品",
+      "amazon",
+      "ebay",
+      "walmart",
+      "target",
+      "best buy",
+      "apple store",
+      "ikea",
+      "uniqlo",
+      "zara",
+      "h&m",
+      "nike",
+      "adidas",
+      "shopee",
+      "lazada",
+      "rakuten"
     ],
     "日用": [
       "日用百货",
@@ -150,7 +226,25 @@
       "纸巾",
       "清洁",
       "家居",
-      "生活用品"
+      "生活用品",
+      "costco",
+      "whole foods",
+      "trader joe",
+      "kroger",
+      "safeway",
+      "tesco",
+      "sainsbury",
+      "aldi",
+      "lidl",
+      "carrefour",
+      "7-eleven",
+      "familymart",
+      "lawson",
+      "don quijote",
+      "supermarket",
+      "grocery",
+      "cvs",
+      "walgreens"
     ],
     "娱乐": [
       "音乐",
@@ -166,7 +260,21 @@
       "腾讯视频",
       "爱奇艺",
       "哔哩哔哩",
-      "Steam"
+      "Steam",
+      "netflix",
+      "spotify",
+      "disney+",
+      "disney plus",
+      "youtube",
+      "hulu",
+      "hbo",
+      "playstation",
+      "nintendo",
+      "xbox",
+      "cinema",
+      "amc",
+      "ticketmaster",
+      "twitch"
     ],
     "医疗": [
       "医疗",
@@ -177,7 +285,13 @@
       "医院",
       "诊所",
       "体检",
-      "挂号"
+      "挂号",
+      "pharmacy",
+      "clinic",
+      "hospital",
+      "dental",
+      "doctor",
+      "medical"
     ],
     "学习": [
       "课程",
@@ -186,7 +300,14 @@
       "书店",
       "教育",
       "学费",
-      "考试"
+      "考试",
+      "udemy",
+      "coursera",
+      "kindle",
+      "audible",
+      "tuition",
+      "bookstore",
+      "oreilly"
     ],
     "旅行": [
       "酒店",
@@ -198,7 +319,23 @@
       "汉庭",
       "如家",
       "亚朵",
-      "华住会"
+      "华住会",
+      "airbnb",
+      "booking.com",
+      "expedia",
+      "agoda",
+      "trip.com",
+      "marriott",
+      "hilton",
+      "hyatt",
+      "airlines",
+      "airways",
+      "delta air",
+      "united air",
+      "cathay pacific",
+      "all nippon",
+      "japan airlines",
+      "hotel"
     ],
     "订阅服务": [
       "DeepSeek",
@@ -207,7 +344,25 @@
       "云服务",
       "网盘",
       "迅雷",
-      "办公"
+      "办公",
+      "openai",
+      "chatgpt",
+      "claude",
+      "anthropic",
+      "github",
+      "icloud",
+      "google one",
+      "microsoft 365",
+      "adobe",
+      "notion",
+      "figma",
+      "dropbox",
+      "aws",
+      "cloudflare",
+      "vercel",
+      "apple.com/bill",
+      "patreon",
+      "substack"
     ],
     "人情往来": [
       "转账",
@@ -243,13 +398,21 @@
     "薪金报酬",
     "工资",
     "代发",
-    "奖金"
+    "奖金",
+    "payroll",
+    "salary",
+    "direct deposit",
+    "dividend",
+    "interest"
   ],
   "salary_keywords": [
     "薪金报酬",
     "工资",
     "代发",
-    "示例公司"
+    "示例公司",
+    "payroll",
+    "salary",
+    "direct deposit"
   ],
   "self_wallet_keywords": [],
   "internal_keywords": [
@@ -269,7 +432,10 @@
   ],
   "refund_keywords": [
     "退款",
-    "消费退货"
+    "消费退货",
+    "refund",
+    "chargeback",
+    "reversal"
   ],
   "bank_transfer_small_max": 0,
   "reimb_merchants": [

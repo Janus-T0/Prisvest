@@ -77,6 +77,7 @@ jobs:
           Copy-Item "models\config.example.json" "dist\Prisvest\models\config.example.json"
           Copy-Item "记账\rules.example.json" "dist\Prisvest\记账\rules.example.json"
           Copy-Item "README.md" "dist\Prisvest\README.md"
+          Copy-Item "README.zh-CN.md" "dist\Prisvest\README.zh-CN.md"
           Copy-Item "LICENSE" "dist\Prisvest\LICENSE"
 
       - name: Smoke test bundled executable
@@ -116,12 +117,46 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: python
+        run: |
+          import os, pathlib, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          cl = pathlib.Path("CHANGELOG.md")
+          out_path = os.environ["GITHUB_OUTPUT"]
+          body = ""
+          if cl.exists():
+              text = cl.read_text(encoding="utf-8")
+              m = re.search(rf"^##\s+\[{re.escape(tag)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", text, re.S | re.M)
+              if m:
+                  body = m.group(1).strip()
+          with open(out_path, "a", encoding="utf-8") as f:
+              if body:
+                  pathlib.Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
+                  f.write("has_notes=true\n")
+              else:
+                  f.write("has_notes=false\n")
+
       - name: Download build artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: Prisvest-win64
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (CHANGELOG)
+        if: steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
+        with:
+          files: |
+            Prisvest-win64.zip
+            Prisvest-win64.zip.sha256
+          body_path: release_notes.md
+          generate_release_notes: false
+
+      - name: Publish GitHub Release (auto-generated fallback)
+        if: steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:
           files: |

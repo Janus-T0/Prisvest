@@ -45,7 +45,7 @@ if ($('#selAll')) $('#selAll').addEventListener('change', e => {
     state.tableRows.forEach(t => {
       if (t.dup_of) return;
       const m = (t.date || '').slice(0, 7);
-      state.selected.set(`${m}|${t.id}`, {month: m, id: t.id, amount: Number(t.amount || 0)});
+      state.selected.set(`${m}|${t.id}`, {month: m, id: t.id, amount: t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0)});
     });
   }
   document.querySelectorAll('#txnBody .row-chk').forEach(c => { c.checked = checked; });
@@ -131,7 +131,7 @@ document.addEventListener('click', async e => {
       if (!t || t.dup_of) return;
       const m = (t.date || '').slice(0, 7);
       const key = `${m}|${t.id}`;
-      if (chk) state.selected.set(key, {month: m, id: t.id, amount: Number(t.amount || 0)});
+      if (chk) state.selected.set(key, {month: m, id: t.id, amount: t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0)});
       else state.selected.delete(key);
     };
     if (e.shiftKey && state.lastChkIdx >= 0 && state.tableRows) {

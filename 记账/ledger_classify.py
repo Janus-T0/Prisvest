@@ -10,9 +10,22 @@ from importers import BANK_NAMES
 # ---------------- 自动分类 ----------------
 
 def _match_keywords(text, keywords, rules):
+    t_low = text.lower()
     for cat, kws in keywords.items():
         for kw in kws:
-            if kw and kw.lower() in text.lower():
+            if not kw:
+                continue
+            kw_s = str(kw)
+            if kw_s.isascii():
+                kw_low = kw_s.lower()
+                lead = r"(?<![A-Za-z0-9])" if kw_low[0].isalnum() else ""
+                if not kw_low[-1].isalnum() or len(kw_low) >= 5:
+                    trail = ""
+                else:
+                    trail = r"(?![A-Za-z0-9])"
+                if re.search(rf"{lead}{re.escape(kw_low)}{trail}", t_low):
+                    return cat
+            elif kw_s.lower() in t_low:
                 return cat
     return None
 
@@ -61,7 +74,8 @@ def classify(txn, rules):
         return "内部划转"
     if typ == "income":
         salary = rules.get("salary_keywords", [])
-        if any(k in text for k in salary):
+        text_low = text.lower()
+        if any(k and k.lower() in text_low for k in salary):
             return "工资"
         return "其他收入"
     if typ == "refund":
@@ -85,6 +99,9 @@ def classify(txn, rules):
 
 
 def _apply_cat_to_txn(t, cat, rules):
+    allowed = set(rules.get("spend_categories") or []) | set(rules.get("income_categories") or []) | {"投资", "还款", "退款", "内部划转"}
+    if cat not in allowed:
+        raise ValueError(f"分类不在允许范围内: {cat}")
     t["cat"] = cat
     t["manual"] = True
     if cat == "投资":
@@ -171,6 +188,8 @@ def _score_bank_candidates(bank_txn, candidates, consumed):
             continue
         if not _type_compatible(bank_txn["type"], c["type"], raw_cat, c.get("status") or ""):
             continue
+        if (c.get("currency") or "CNY").upper() != (bank_txn.get("currency") or "CNY").upper():
+            continue
         if abs(c["amount"] - bank_txn["amount"]) > 0.005:
             continue
         if not _pay_is_card(c.get("pay")):
@@ -226,6 +245,8 @@ def _match_bank_batch(bank_txns, candidates, consumed):
             groups[tie_ids]["banks"].append(b)
 
     for tie_ids, grp in groups.items():
+        if any(cid in consumed for cid in tie_ids):
+            continue
         grp_banks = grp["banks"]
         if len(grp_banks) != len(tie_ids):
             continue

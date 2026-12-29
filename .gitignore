@@ -25,6 +25,8 @@ __pycache__/
 *.db
 *.sqlite*
 Prisvest_账单_*.csv
+Prisvest_Ledger_*.csv
+Prisvest-win64.zip*
 .venv/
 venv/
 dist/

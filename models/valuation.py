@@ -258,7 +258,7 @@ def main():
         print(f"  盈利杀护栏  3年平滑PE {cg['cape']:.2f}（分位 {cg['cape_pct']}%）{tag}")
 
     eq_pct = compute_equity_pct(DATA.get("assets") or [], CFG)
-    use_5class = isinstance(tg.get("allocation"), dict)
+    use_5class = bool(isinstance(tg.get("allocation"), dict) and tg.get("allocation"))
     if use_5class:
         total = sum(float(x.get("value") or 0) for x in (DATA.get("assets") or []))
         ratio = (eq_pct / 100.0) if eq_pct is not None else 0.0
@@ -306,7 +306,7 @@ def main():
     if pe_d is not None and bond_m is not None:
         erp_series, pe_al, bd_al, n = build_erp_series(pe_d, bond_m)
         if erp_series is not None:
-            pe_ref = pe_now if (pe_now is not None and pe_now > 0) else (float(pe_al.iloc[-1]) if len(pe_al) and float(pe_al.iloc[-1]) > 0 else None)
+            pe_ref = float(pe_al.iloc[-1]) if (len(pe_al) and float(pe_al.iloc[-1]) > 0) else (pe_now if (pe_now is not None and pe_now > 0) else None)
             if pe_ref is None:
                 print("  ✗ PE 数值无效，跳过 ERP 计算")
             else:

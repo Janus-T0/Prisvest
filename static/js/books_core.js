@@ -22,14 +22,15 @@ function openKbdModal() {
 /* ---------- 工具 ---------- */
 const isBankPlat = p => p === '银行卡' || p === '建设银行';
 
-const money = n => { const v = Math.round(Number(n) * 100) / 100; return (v < 0 ? '-' : '') + '¥' + Math.abs(v).toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2}); };
-const money0 = n => { const v = Math.round(Number(n)); return (v < 0 ? '-' : '') + '¥' + Math.abs(v).toLocaleString('zh-CN'); };
-const compact = n => {
+const _booksMoney = n => (typeof fmtMoney2 === 'function' ? fmtMoney2(n) : ((Math.round(Number(n) * 100) / 100 < 0 ? '-' : '') + '¥' + Math.abs(Math.round(Number(n) * 100) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })));
+const money = n => _booksMoney(n);
+const money0 = n => (typeof fmtMoney0 === 'function' ? fmtMoney0(n) : ((Math.round(Number(n)) < 0 ? '-' : '') + '¥' + Math.abs(Math.round(Number(n))).toLocaleString('zh-CN')));
+const compact = n => (typeof fmtMoneyCompact === 'function' ? fmtMoneyCompact(n) : (() => {
   const v = Math.abs(n);
   if (v >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + '万';
   if (v >= 1000) return Math.round(n).toLocaleString('zh-CN');
   return String(Math.round(n * 100) / 100);
-};
+})());
 const monthLabel = m => m ? `${m.slice(0,4)}年${Number(m.slice(5))}月` : '';
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const isRangeMode = () => Boolean(state.data && state.data.is_range);
@@ -186,13 +187,18 @@ function renderSidebarBadges(sb) {
 
 function renderAll() {
   const d = state.data;
+  if (d.currency && document.documentElement && document.documentElement.setAttribute) {
+    document.documentElement.setAttribute('data-currency', d.currency);
+  }
+  if (typeof applyCurrencyUnits === 'function') applyCurrencyUnits();
+  const unitTxt = typeof curUnit === 'function' ? curUnit() : '元';
   renderSidebarBadges(d.sidebar_badges);
   const empty = d.is_empty || !d.months.length;
   $('#meta').textContent = empty
-    ? '暂无已导入账单 · 金额单位：元'
+    ? `暂无已导入账单 · 金额单位：${unitTxt}`
     : (isRangeMode()
-      ? `数据区间 ${rangeText()}（${d.range_months} 个月） · ${d.months.length} 个月已导入 · 金额单位：元`
-      : `数据月份 ${monthLabel(d.month)} · ${d.months.length} 个月已导入 · 金额单位：元`);
+      ? `数据区间 ${rangeText()}（${d.range_months} 个月） · ${d.months.length} 个月已导入 · 金额单位：${unitTxt}`
+      : `数据月份 ${monthLabel(d.month)} · ${d.months.length} 个月已导入 · 金额单位：${unitTxt}`);
   fillMonthSelect(d.months, d.month);
 
   $('#emptyState').hidden = !empty;
@@ -374,13 +380,16 @@ function renderInvestment(d) {
   const rows = (inv.items || []).map(t => {
     const sign = t.kind === 'buy' ? '−' : (t.kind === 'sell' || t.kind === 'income' ? '+' : '');
     const cls = t.kind === 'buy' ? 'amt-out' : (t.kind === 'internal' ? '' : 'amt-in');
+    const bVal = t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0);
+    const isFx = t.currency && t.currency !== curCode();
+    const origSub = isFx ? `<small class="orig-cur-sub">${esc(t.currency)} ${fmtMoney2(t.amount, t.currency)}</small>` : '';
     return `<tr>
       <td class="date">${esc(fmtDate(t.date))}</td>
       <td><span class="chip">${kinds[t.kind] || '其他'}</span></td>
-      <td class="merchant" title="${esc(t.merchant)}"><span class="m-txt">${esc(t.merchant)}</span></td>
-      <td class="desc" title="${esc(t.desc)}">${esc(t.desc)}</td>
+      <td class="merchant" data-no-i18n title="${esc(t.merchant)}"><span class="m-txt">${esc(t.merchant)}</span></td>
+      <td class="desc" data-no-i18n title="${esc(t.desc)}">${esc(t.desc)}</td>
       <td class="plat">${esc(t.platform)}</td>
-      <td class="num ${cls}">${sign}${money(t.amount)}</td>
+      <td class="num ${cls}">${sign}${money(bVal)}${origSub}</td>
     </tr>`;
   }).join('');
   $('#invList').innerHTML = `<table><thead><tr><th style="width:64px">日期</th><th style="width:88px">类型</th><th>产品 / 商家</th><th>说明</th><th style="width:80px">平台</th><th class="num" style="width:96px">金额</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -390,7 +399,7 @@ function renderTransferNotice(d) {
   const box = $('#transferNotice');
   const un = d.unconfirmed || [];
   if (!un.length) { box.hidden = true; return; }
-  const total = un.reduce((s, t) => s + t.amount, 0);
+  const total = un.reduce((s, t) => s + (t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0)), 0);
   box.hidden = false;
   box.innerHTML = `<span class="n-txt">有 <b>${un.length} 笔</b>银行转出（合计 ${money(total)}）未计入支出，可能是房租、转给个人或充值。</span> <button id="showTransfers">查看并分类</button>`;
   $('#showTransfers').addEventListener('click', showTransfers);
@@ -401,7 +410,7 @@ function renderReimbNotice(d) {
   if (!box) return;
   const un = d.unreviewed_reimb || [];
   if (!un.length) { box.hidden = true; return; }
-  const total = un.reduce((s, t) => s + t.amount, 0);
+  const total = un.reduce((s, t) => s + (t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0)), 0);
   box.hidden = false;
   box.innerHTML = `<span class="n-txt">有 <b>${un.length} 笔</b>银行卡「其他款项」（合计 ${money(total)}）待确认入账类型（如奖金或报销）。</span> <button id="showReimbs">去确认</button>`;
   $('#showReimbs').addEventListener('click', () => {
@@ -476,16 +485,17 @@ function animKpi(el) {
   if (!el || typeof performance === 'undefined' || typeof requestAnimationFrame !== 'function') return;
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const txt = (el.textContent || '').trim();
-  const m = txt.match(/^([+\-−]?)\s*¥([\d,]+)$/);
+  const m = txt.match(/^([+\-−]?)\s*((?:HK|NT|S|A|C)?[$¥€£])([\d,]+)$/);
   if (!m) return;
-  const target = parseInt(m[2].replace(/,/g, ''), 10);
+  const target = parseInt(m[3].replace(/,/g, ''), 10);
   if (!target || isNaN(target)) return;
   if (el._raf) cancelAnimationFrame(el._raf);
-  const sign = m[1] || '', start = Math.round(target * 0.84), t0 = performance.now(), dur = 420;
+  const sign = m[1] || '', sym = m[2], loc = (typeof isEn === 'function' && isEn()) ? 'en-US' : 'zh-CN';
+  const start = Math.round(target * 0.84), t0 = performance.now(), dur = 420;
   const step = now => {
     const p = Math.min(1, (now - t0) / dur);
     const ease = p >= 1 ? 1 : 1 - Math.pow(2, -10 * p);
-    el.textContent = `${sign}¥${Math.round(start + (target - start) * ease).toLocaleString('zh-CN')}`;
+    el.textContent = `${sign}${sym}${Math.round(start + (target - start) * ease).toLocaleString(loc)}`;
     if (p < 1) el._raf = requestAnimationFrame(step);
     else { el.textContent = txt; el._raf = 0; }
   };

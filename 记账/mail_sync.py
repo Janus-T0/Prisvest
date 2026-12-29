@@ -99,6 +99,34 @@ PROVIDER_PRESETS = {
             "新建一个名为 Prisvest 的应用专用密码，将 16 位密码填入上方。",
         ],
     },
+    "outlook": {
+        "id": "outlook",
+        "name": "Outlook / Hotmail",
+        "email_suffix": "@outlook.com",
+        "imap_host": "outlook.office365.com",
+        "imap_port": 993,
+        "use_ssl": True,
+        "send_imap_id": False,
+        "guide": [
+            "登录 Microsoft 账号安全设置，确认已开启双重验证。",
+            "在「高级安全选项」中创建「应用密码（App password）」（若个人账号强制 OAuth2 禁用应用密码，请改用手动导入账单）。",
+            "将生成的应用密码填入上方（IMAP 服务器：outlook.office365.com，端口 993）。",
+        ],
+    },
+    "icloud": {
+        "id": "icloud",
+        "name": "iCloud Mail",
+        "email_suffix": "@icloud.com",
+        "imap_host": "imap.mail.me.com",
+        "imap_port": 993,
+        "use_ssl": True,
+        "send_imap_id": False,
+        "guide": [
+            "登录 Apple ID 管理页面（account.apple.com），确认已开启「双重认证」。",
+            "在「登录与安全性 → App 专用密码」中生成一个名为 Prisvest 的密码。",
+            "填入完整的 @icloud.com 邮箱及该 App 专用密码（IMAP 服务器：imap.mail.me.com，端口 993）。",
+        ],
+    },
     "custom": {
         "id": "custom",
         "name": "自定义 IMAP",
@@ -119,15 +147,24 @@ _SUBJECT_KEYWORDS = (
     "微信支付", "支付宝", "交易流水", "交易明细", "对账单", "电子账单",
     "信用卡账单", "月结单", "账单明细", "账户明细", "流水明细", "收支明细",
     "账单", "statement", "bill",
+    "e-statement", "account statement", "credit card statement",
+    "bank statement", "monthly statement", "transaction history", "invoice",
 )
 
 _SENDER_KEYWORDS = (
     "wechatpay", "tenpay", "alipay", "cmbchina", "icbc", "ccb",
     "boc", "abchina", "bankcomm", "spdb", "cib", "citicbank",
     "pingan", "cebbank", "cmbc", "cgbchina", "hxb", "psbc",
+    "chase", "bankofamerica", "citibank", "citi.com", "hsbc", "dbs.com",
+    "amex", "americanexpress", "capitalone", "wellsfargo", "barclays",
+    "wise.com", "revolut", "monzo", "paypal", "stripe",
+    "standardchartered", "ocbc", "uob",
 )
 
-_NOISE_KEYWORDS = ("验证码", "登录提醒", "安全提醒", "密码重置", "动态密码")
+_NOISE_KEYWORDS = (
+    "验证码", "登录提醒", "安全提醒", "密码重置", "动态密码",
+    "verification code", "security alert", "sign-in", "password reset", "one-time", "otp",
+)
 
 _STATE_LOCK = threading.RLock()
 _SYNC_LOCK = threading.Lock()
@@ -1546,7 +1583,7 @@ def unlock_pending(item_id, password, remember_password=False):
         if not abs_path.exists():
             raise MailSyncError("not_found", "暂存附件文件已不存在，请重新拉取或忽略此项")
 
-        orig_name = item.get("filename") or abs_path.name
+        orig_name = importers._safe_archive_name(item.get("filename") or abs_path.name, fallback=abs_path.name)
         with tempfile.TemporaryDirectory(prefix="prisvest_unlock_") as tmpdir:
             work_file = Path(tmpdir) / orig_name
             shutil.copy2(abs_path, work_file)

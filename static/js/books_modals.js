@@ -376,6 +376,20 @@ $('#manualBtn').addEventListener('click', () => {
   $('#mAmt').value = '';
   $('#mMerch').value = '';
   $('#mNote').value = '';
+  const mCur = $('#mCurrency');
+  if (mCur && typeof currencyOptionsHtml === 'function') {
+    const defC = typeof curCode === 'function' ? curCode() : 'CNY';
+    mCur.innerHTML = currencyOptionsHtml(defC);
+    const uEl = $('#mAmtUnit');
+    if (uEl && typeof curUnit === 'function') uEl.textContent = curUnit(defC);
+    if (!mCur._unitBound) {
+      mCur._unitBound = true;
+      mCur.addEventListener('change', () => {
+        const u = $('#mAmtUnit');
+        if (u && typeof curUnit === 'function') u.textContent = curUnit(mCur.value || 'CNY');
+      });
+    }
+  }
   $('#manualModal').hidden = false;
 });
 if ($('#mCloseX')) $('#mCloseX').addEventListener('click', () => { $('#manualModal').hidden = true; });
@@ -390,6 +404,7 @@ _mSaveBtn.addEventListener('click', async () => {
     amount: $('#mAmt').value,
     merchant: $('#mMerch').value,
     note: $('#mNote').value,
+    currency: ($('#mCurrency') && $('#mCurrency').value) || (typeof curCode === 'function' ? curCode() : 'CNY'),
   };
   _mSaving = true;
   _mSaveBtn.disabled = true;
@@ -424,7 +439,8 @@ function updateBudgetSummary() {
     if (has) { cnt += 1; total += v; }
   });
   if (sumEl) {
-    sumEl.textContent = cnt > 0 ? `已设 ${cnt} 项 · 合计 ¥${Math.round(total).toLocaleString('zh-CN')}/月` : '暂未设置分类上限';
+    const sym = typeof curSym === 'function' ? curSym() : '¥';
+    sumEl.textContent = cnt > 0 ? `已设 ${cnt} 项 · 合计 ${sym}${Math.round(total).toLocaleString('zh-CN')}/月` : '暂未设置分类上限';
   }
 }
 function renderBudgetGrid(preserveDrafts) {
@@ -435,12 +451,13 @@ function renderBudgetGrid(preserveDrafts) {
     grid.querySelectorAll('input[data-bcat]').forEach(inp => { drafts[inp.dataset.bcat] = inp.value; });
   }
   const cur = (state.data && state.data.budgets) || {};
+  const sym = typeof curSym === 'function' ? curSym() : '¥';
   grid.innerHTML = getSpendCats().map(c => {
     const val = (preserveDrafts && Object.prototype.hasOwnProperty.call(drafts, c))
       ? drafts[c]
       : (cur[c] > 0 ? cur[c] : '');
     const has = parseFloat(val) > 0;
-    return `<label class="budget-item${has ? ' has-val' : ''}"><span class="budget-cat">${esc(c)}</span><span class="budget-inp-wrap"><span class="budget-yen">¥</span><input type="number" min="0" step="50" data-bcat="${esc(c)}" value="${esc(String(val))}" placeholder="不限"></span></label>`;
+    return `<label class="budget-item${has ? ' has-val' : ''}"><span class="budget-cat">${esc(c)}</span><span class="budget-inp-wrap"><span class="budget-yen">${esc(sym)}</span><input type="number" min="0" step="50" data-bcat="${esc(c)}" value="${esc(String(val))}" placeholder="不限"></span></label>`;
   }).join('');
   updateBudgetSummary();
 }
@@ -476,7 +493,7 @@ if (_budgetSaveBtn) _budgetSaveBtn.addEventListener('click', async () => {
 });
 
 /* ---- In-app update check & backup modals (shared via common.js) ---- */
-initUpdateModal(window.__PRISVEST_VERSION__ || '1.0.0');
+initUpdateModal(window.__PRISVEST_VERSION__ || '1.1.0');
 initBackupModal(async () => { apiCache.clear(); await load(); });
 
 /* ---------- 统一记账设置弹窗控制器 ---------- */
@@ -524,13 +541,13 @@ initBackupModal(async () => { apiCache.clear(); await load(); });
   let swCache = [];
 
   const CAT_PRESETS = [
-    { name: '汽车养车', kw: '加油,中石油,中石化,充电桩,特来电,停车,高速,ETC,保养,洗车,车险' },
-    { name: '宠物', kw: '宠物,猫粮,狗粮,猫砂,动物医院,兽医,驱虫' },
-    { name: '运动健身', kw: '健身,游泳,羽毛球,瑜伽,运动馆,私教,球馆' },
-    { name: '服饰美容', kw: '服装,鞋,理发,美发,剪发,美容,护肤,彩妆,优衣库' },
-    { name: '数码家电', kw: '数码,手机,电脑,键盘,耳机,家电,苹果,小米,京东自营' },
-    { name: '亲子家庭', kw: '母婴,奶粉,尿不湿,玩具,学费,托育,早教,辅导' },
-    { name: '商业保险', kw: '保险,保费,重疾,百万医疗,意外险,车险' },
+    { name: '汽车养车', kw: '加油,中石油,中石化,充电桩,特来电,停车,高速,ETC,保养,洗车,车险,shell,chevron,exxon,bp,gas,fuel,parking,toll,autozone,car wash,jiffy lube' },
+    { name: '宠物', kw: '宠物,猫粮,狗粮,猫砂,动物医院,兽医,驱虫,petco,petsmart,chewy,vet,veterinary,pet' },
+    { name: '运动健身', kw: '健身,游泳,羽毛球,瑜伽,运动馆,私教,球馆,gym,fitness,planet fitness,equinox,ymca,yoga,peloton' },
+    { name: '服饰美容', kw: '服装,鞋,理发,美发,剪发,美容,护肤,彩妆,优衣库,uniqlo,zara,h&m,nike,adidas,sephora,ulta,salon,barber' },
+    { name: '数码家电', kw: '数码,手机,电脑,键盘,耳机,家电,苹果,小米,京东自营,apple store,best buy,newegg,micro center,b&h' },
+    { name: '亲子家庭', kw: '母婴,奶粉,尿不湿,玩具,学费,托育,早教,辅导,daycare,tuition,preschool,carters,toys' },
+    { name: '商业保险', kw: '保险,保费,重疾,百万医疗,意外险,车险,insurance,geico,state farm,allstate,progressive,aetna,cigna' },
   ];
 
   const BK_PANE_META = {

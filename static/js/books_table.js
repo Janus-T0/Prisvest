@@ -3,7 +3,7 @@ function renderCategoryFilter(d) {
   const sel = $('#catFilter');
   const cur = sel.value;
   const cats = [...new Set([].concat(d.categories_allowed || [], d.categories.map(x => x.name)))];
-  sel.innerHTML = '<option value="">全部分类</option>' + cats.map(c => `<option ${c === cur ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  sel.innerHTML = '<option value="">全部分类</option>' + cats.map(c => `<option value="${esc(c)}"${c === cur ? ' selected' : ''}>${esc(c)}</option>`).join('');
 }
 
 function visibleTxns() {
@@ -26,10 +26,11 @@ function visibleTxns() {
     }
     return true;
   });
+  const bAmt = t => (t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0));
   const sort = $('#sortSel').value;
   const byTime = (a, b) => (b.time || '').localeCompare(a.time || '');
-  if (sort === 'amount_desc') rows.sort((a, b) => (b.amount - a.amount) || byTime(a, b));
-  else if (sort === 'amount_asc') rows.sort((a, b) => (a.amount - b.amount) || byTime(a, b));
+  if (sort === 'amount_desc') rows.sort((a, b) => (bAmt(b) - bAmt(a)) || byTime(a, b));
+  else if (sort === 'amount_asc') rows.sort((a, b) => (bAmt(a) - bAmt(b)) || byTime(a, b));
   else rows.sort(byTime);
   return rows;
 }
@@ -69,7 +70,12 @@ function txnRowHtml(t, idx) {
   const statusText = t.status || (isBankPlat(t.platform) ? '银行流水' : '');
   const mKey = (t.date || '').slice(0, 7);
   const selKey = `${mKey}|${t.id}`;
-  const chk = t.dup_of ? '' : `<input type="checkbox" class="row-chk" data-idx="${idx}" data-key="${esc(selKey)}" data-month="${esc(mKey)}" data-id="${esc(t.id)}" data-amt="${Number(t.amount || 0)}" ${state.selected.has(selKey) ? 'checked' : ''} aria-label="选择">`;
+  const baseVal = t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0);
+  const bc = typeof curCode === 'function' ? curCode() : 'CNY';
+  const origSub = (t.currency && t.currency !== bc && typeof fmtMoney2 === 'function')
+    ? `<small class="orig-cur-sub">${esc(fmtMoney2(t.amount, t.currency))}</small>`
+    : '';
+  const chk = t.dup_of ? '' : `<input type="checkbox" class="row-chk" data-idx="${idx}" data-key="${esc(selKey)}" data-month="${esc(mKey)}" data-id="${esc(t.id)}" data-amt="${baseVal}" ${state.selected.has(selKey) ? 'checked' : ''} aria-label="选择">`;
   const delBtn = (!t.dup_of && t.platform === '手动记账')
     ? `<button type="button" class="del-man" data-del-month="${esc(mKey)}" data-del-id="${esc(t.id)}" title="删除此条手动记录">×</button>`
     : '';
@@ -84,7 +90,7 @@ function txnRowHtml(t, idx) {
     <td><div class="desc-line"><span class="desc-txt" title="${esc(t.desc)}">${esc(t.desc)}</span>${noteTagHtml(t)}</div></td>
     <td class="plat">${esc(t.platform)}</td>
     <td class="plat" title="${esc(t.pay)}">${esc(t.pay)}</td>
-    <td class="num priv ${cls}">${amount}${money(t.amount)}</td>
+    <td class="num priv ${cls}">${amount}${money(baseVal)}${origSub}</td>
     <td>${badgeHtml(t) || (statusText ? '<span class="chip">' + esc(statusText) + '</span>' : '')}${unlinkBtn}${delBtn}</td>
   </tr>`;
 }
@@ -112,7 +118,7 @@ function syncBulkCatOptions() {
   const bc = $('#bulkCat');
   if (!bc || !state.data || !Array.isArray(state.data.categories_allowed)) return;
   const prev = bc.value;
-  bc.innerHTML = state.data.categories_allowed.map(c => `<option>${esc(c)}</option>`).join('');
+  bc.innerHTML = state.data.categories_allowed.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
   if (prev && state.data.categories_allowed.includes(prev)) bc.value = prev;
 }
 
@@ -136,15 +142,28 @@ function exportFilteredCsv() {
     if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(?:\.\d+)?$/.test(s)) s = "'" + s;
     return '"' + s.replace(/"/g, '""') + '"';
   };
-  const lines = ['日期,时间,类型,分类,商家,商品/说明,平台,支付方式,金额,状态,备注'];
+  const bc = typeof curCode === 'function' ? curCode() : 'CNY';
+  const en = typeof isEn === 'function' && isEn();
+  const hasForeign = rows.some(t => t.currency && t.currency !== bc);
+  const lines = [hasForeign
+    ? (en
+      ? `Date,Time,Type,Category,Merchant,Description,Platform,Account,Amount,Currency,Converted (${bc}),Status,Note`
+      : `日期,时间,类型,分类,商家,商品/说明,平台,支付方式,原币金额,币种,折算金额(${bc}),状态,备注`)
+    : (en
+      ? 'Date,Time,Type,Category,Merchant,Description,Platform,Account,Amount,Status,Note'
+      : '日期,时间,类型,分类,商家,商品/说明,平台,支付方式,金额,状态,备注')];
   for (const t of rows) {
-    lines.push([t.date, t.time, t.type, t.cat, t.merchant, t.desc, t.platform, t.pay, t.amount, t.status, t.note].map(q).join(','));
+    const cols = hasForeign
+      ? [t.date, t.time, t.type, t.cat, t.merchant, t.desc, t.platform, t.pay, t.amount, t.currency || 'CNY', t.base_amount != null ? t.base_amount : t.amount, t.status, t.note]
+      : [t.date, t.time, t.type, t.cat, t.merchant, t.desc, t.platform, t.pay, t.amount, t.status, t.note];
+    lines.push(cols.map(q).join(','));
   }
   const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {type: 'text/csv;charset=utf-8;'});
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `Prisvest_账单_${isRangeMode() ? (state.rangeStart + '_' + state.rangeEnd) : (state.month || 'all')}.csv`;
+  const periodSlug = isRangeMode() ? (state.rangeStart + '_' + state.rangeEnd) : (state.month || 'all');
+  a.download = `${en ? 'Prisvest_Ledger' : 'Prisvest_账单'}_${periodSlug}.csv`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -182,17 +201,18 @@ function renderTable() {
   let dupCount = 0, shownTotal = 0, shownInc = 0, shownReimb = 0, shownOffset = 0, crCount = 0, crNet = 0;
   for (const t of rows) {
     if (t.dup_of) { dupCount++; continue; }
-    if (t.type === 'expense') shownTotal += t.amount;
-    else if (t.type === 'refund') shownTotal -= t.amount;
+    const bAmtVal = t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0);
+    if (t.type === 'expense') shownTotal += bAmtVal;
+    else if (t.type === 'refund') shownTotal -= bAmtVal;
     else if (t.type === 'income') {
-      if (t.cat === '差旅报销') shownReimb += t.amount;
-      else if (t.cat === '代付回款') shownOffset += t.amount;
-      else shownInc += t.amount;
+      if (t.cat === '差旅报销') shownReimb += bAmtVal;
+      else if (t.cat === '代付回款') shownOffset += bAmtVal;
+      else shownInc += bAmtVal;
     }
     if (catSel && t.cat === catSel) {
       crCount++;
-      if (t.type === 'expense') crNet += t.amount;
-      else if (t.type === 'refund') crNet -= t.amount;
+      if (t.type === 'expense') crNet += bAmtVal;
+      else if (t.type === 'refund') crNet -= bAmtVal;
     }
   }
   const allowInReimb = (!$('#search').value.trim() && !catSel && !$('#platFilter').value && !state.dayFilter && state.data.totals && state.data.totals.reimb_allowance) || 0;
@@ -214,11 +234,14 @@ function renderTable() {
 function drawerRowHtml(t) {
   const amount = amountSign(t);
   const cls = t.type === 'income' ? 'amt-in' : (t.type === 'refund' ? 'amt-refund' : 'amt-out');
+  const baseVal = t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0);
+  const isFx = t.currency && t.currency !== curCode();
+  const origSub = isFx ? `<small class="orig-cur-sub">${esc(t.currency)} ${fmtMoney2(t.amount, t.currency)}</small>` : '';
   return `<tr class="${t.dup_of ? 'rowdup' : ''}">
     <td class="date">${esc(fmtDate(t.date))}</td>
     <td>${catCellHtml(t)}</td>
     <td><div class="merchant">${esc(t.merchant)}</div><div class="desc-line"><span class="desc-txt" title="${esc(t.desc)}">${esc(t.desc)}</span>${noteTagHtml(t)}</div></td>
-    <td class="num ${cls}" style="text-align:right">${amount}${money(t.amount)}</td>
+    <td class="num ${cls}" style="text-align:right">${amount}${money(baseVal)}${origSub}</td>
     <td>${badgeHtml(t) || (t.platform ? `<span class="chip">${esc(t.platform)}</span>` : '')}</td>
   </tr>`;
 }
@@ -260,15 +283,16 @@ function openDrawer(opts) {
     if (opts.onlyUnreviewedReimb && !(d.unreviewed_reimb || []).some(u => u.id === t.id)) return false;
     return true;
   }).sort((a, b) => (b.time || '').localeCompare(a.time || ''));
+  const bAmt = t => (t.base_amount != null ? Number(t.base_amount) : Number(t.amount || 0));
   const counted = rows.filter(t => !t.dup_of);
-  const net = counted.filter(t => t.type === 'expense').reduce((s, t) => s + t.amount, 0)
-    - counted.filter(t => t.type === 'refund').reduce((s, t) => s + t.amount, 0);
-  const inc = counted.filter(t => t.type === 'income' && t.cat !== '差旅报销' && t.cat !== '代付回款').reduce((s, t) => s + t.amount, 0);
-  const reimbAmt = counted.filter(t => t.type === 'income' && t.cat === '差旅报销').reduce((s, t) => s + t.amount, 0);
-  const offsetAmt = counted.filter(t => t.type === 'income' && t.cat === '代付回款').reduce((s, t) => s + t.amount, 0);
+  const net = counted.filter(t => t.type === 'expense').reduce((s, t) => s + bAmt(t), 0)
+    - counted.filter(t => t.type === 'refund').reduce((s, t) => s + bAmt(t), 0);
+  const inc = counted.filter(t => t.type === 'income' && t.cat !== '差旅报销' && t.cat !== '代付回款').reduce((s, t) => s + bAmt(t), 0);
+  const reimbAmt = counted.filter(t => t.type === 'income' && t.cat === '差旅报销').reduce((s, t) => s + bAmt(t), 0);
+  const offsetAmt = counted.filter(t => t.type === 'income' && t.cat === '代付回款').reduce((s, t) => s + bAmt(t), 0);
   $('#drawerTitle').textContent = `${rangeText()} · ${opts.title || '明细'}`;
   if (opts.type === 'transfer') {
-    const sumAmt = counted.reduce((s, t) => s + t.amount, 0);
+    const sumAmt = counted.reduce((s, t) => s + bAmt(t), 0);
     $('#drawerInfo').textContent = `${rows.length} 笔${rows.length !== counted.length ? `（含已核对 ${rows.length - counted.length}）` : ''} · 合计 ${money(sumAmt)}`;
   } else {
     $('#drawerInfo').textContent = `${rows.length} 笔${rows.length !== counted.length ? `（含已核对 ${rows.length - counted.length}）` : ''} · 净支出 ${money(net)}${inc > 0 ? ` · 收入 ${money(inc)}` : ''}${reimbAmt > 0 ? ` · 差旅报销 ${money(reimbAmt)}` : ''}${offsetAmt > 0 ? ` · 代付回款 ${money(offsetAmt)}` : ''}`;
@@ -276,7 +300,7 @@ function openDrawer(opts) {
   state.drawerRows = rows;
   state.drawerRendered = 0;
   $('#drawerBody').innerHTML = rows.length
-    ? `<table><thead><tr><th style="width:56px">日期</th><th style="width:100px">分类</th><th>商家 / 说明</th><th class="num" style="width:88px;text-align:right">金额</th><th style="width:76px">状态</th></tr></thead><tbody id="drawerTbody"></tbody></table>`
+    ? `<table><thead><tr><th style="width:56px">日期</th><th style="width:100px">分类</th><th>商家 / 说明</th><th class="num" style="width:108px;text-align:right">金额</th><th style="width:94px">状态</th></tr></thead><tbody id="drawerTbody"></tbody></table>`
     : '<p class="note" style="margin-top:18px">没有匹配的流水。</p>';
   if (rows.length) appendDrawerChunk();
   $('#drawerMask').classList.add('open');

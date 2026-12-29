@@ -12,9 +12,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -279,6 +280,256 @@ def _fi_age_for(target, fi_base, annual_save, repay, rate, start_age, end_age):
     return None
 
 
+CURRENCIES = {
+    "CNY": {"code": "CNY", "symbol": "¥", "name": "人民币", "unit": "元", "decimals": 2},
+    "USD": {"code": "USD", "symbol": "$", "name": "美元", "unit": "USD", "decimals": 2},
+    "HKD": {"code": "HKD", "symbol": "HK$", "name": "港币", "unit": "HKD", "decimals": 2},
+    "EUR": {"code": "EUR", "symbol": "€", "name": "欧元", "unit": "EUR", "decimals": 2},
+    "GBP": {"code": "GBP", "symbol": "£", "name": "英镑", "unit": "GBP", "decimals": 2},
+    "JPY": {"code": "JPY", "symbol": "¥", "name": "日元", "unit": "JPY", "decimals": 0},
+    "SGD": {"code": "SGD", "symbol": "S$", "name": "新加坡元", "unit": "SGD", "decimals": 2},
+    "AUD": {"code": "AUD", "symbol": "A$", "name": "澳元", "unit": "AUD", "decimals": 2},
+    "CAD": {"code": "CAD", "symbol": "C$", "name": "加元", "unit": "CAD", "decimals": 2},
+    "TWD": {"code": "TWD", "symbol": "NT$", "name": "新台币", "unit": "TWD", "decimals": 0},
+}
+
+# 兜底参考汇率（1 单位外币 = 若干人民币，供离线/首次启动使用）
+DEFAULT_FX_TO_CNY = {
+    "CNY": 1.0,
+    "USD": 6.70,
+    "HKD": 0.855,
+    "EUR": 7.15,
+    "GBP": 8.55,
+    "JPY": 0.0412,
+    "SGD": 5.15,
+    "AUD": 4.35,
+    "CAD": 4.65,
+    "TWD": 0.202,
+}
+
+_CURRENCY_ALIASES = {
+    "RMB": "CNY", "人民币": "CNY", "CNH": "CNY",
+    "美元": "USD", "美金": "USD", "US$": "USD",
+    "港币": "HKD", "港元": "HKD", "HK$": "HKD",
+    "欧元": "EUR", "€": "EUR",
+    "英镑": "GBP", "£": "GBP",
+    "日元": "JPY", "日圆": "JPY",
+    "新加坡元": "SGD", "新币": "SGD", "坡币": "SGD", "S$": "SGD",
+    "澳元": "AUD", "澳大利亚元": "AUD", "A$": "AUD",
+    "加元": "CAD", "加拿大元": "CAD", "C$": "CAD",
+    "新台币": "TWD", "台币": "TWD", "NT$": "TWD",
+}
+
+
+def strict_currency(code):
+    """严格校验币种代码（仅接受内置 10 种 ISO 代码，拒绝子串别名），非法返回空串。"""
+    if isinstance(code, bool):
+        return ""
+    up = str(code or "").strip().upper()
+    return up if up in CURRENCIES else ""
+
+
+def strict_language(raw):
+    """严格校验语言代码白名单，非法返回空串。"""
+    if isinstance(raw, bool):
+        return ""
+    s = str(raw or "").strip().lower()
+    if s in ("en", "en-us", "en-gb", "en-au", "en-ca", "en-sg", "english"):
+        return "en"
+    if s in ("zh", "zh-cn", "zh-hans", "zh-hans-cn", "zh-tw", "zh-hk", "zh-hant", "zh-sg"):
+        return "zh-CN"
+    return ""
+
+
+def normalize_currency(code, default="CNY"):
+    """归一化币种代码为内置 10 种 ISO 代码之一。"""
+    raw = str(code or "").strip()
+    if not raw:
+        return default
+    up = raw.upper()
+    if up in CURRENCIES:
+        return up
+    if raw in _CURRENCY_ALIASES:
+        return _CURRENCY_ALIASES[raw]
+    if up in _CURRENCY_ALIASES:
+        return _CURRENCY_ALIASES[up]
+    for k, v in _CURRENCY_ALIASES.items():
+        if k in raw or k in up:
+            return v
+    return default
+
+
+def currency_meta(code):
+    return dict(CURRENCIES[normalize_currency(code)])
+
+
+def currency_symbol(code):
+    return CURRENCIES[normalize_currency(code)]["symbol"]
+
+
+def currency_unit(code):
+    return CURRENCIES[normalize_currency(code)]["unit"]
+
+
+def normalize_fx_config(cfg):
+    """返回规范化后的汇率结构 {updated, source, rates_to_cny, overrides}。"""
+    raw = ((cfg or {}).get("fx") or {}) if isinstance(cfg, dict) else {}
+    rates = dict(DEFAULT_FX_TO_CNY)
+    raw_rates = raw.get("rates_to_cny") if isinstance(raw.get("rates_to_cny"), dict) else {}
+    for k, v in raw_rates.items():
+        ck = normalize_currency(k, default="")
+        if not ck or ck == "CNY":
+            continue
+        try:
+            fv = float(v)
+            if math.isfinite(fv) and 1e-6 < fv < 1e6:
+                rates[ck] = round(fv, 6)
+        except (TypeError, ValueError):
+            pass
+    rates["CNY"] = 1.0
+    overrides = {}
+    raw_ov = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else {}
+    for k, v in raw_ov.items():
+        ck = normalize_currency(k, default="")
+        if not ck or ck == "CNY":
+            continue
+        try:
+            fv = float(v)
+            if math.isfinite(fv) and 1e-6 < fv < 1e6:
+                overrides[ck] = round(fv, 6)
+        except (TypeError, ValueError):
+            pass
+    overrides_to_base = {}
+    raw_ovb = raw.get("overrides_to_base") if isinstance(raw.get("overrides_to_base"), dict) else {}
+    for bk, bmap in raw_ovb.items():
+        bck = normalize_currency(bk, default="")
+        if not bck or not isinstance(bmap, dict):
+            continue
+        cleaned = {}
+        for k, v in bmap.items():
+            ck = normalize_currency(k, default="")
+            if not ck or ck == bck:
+                continue
+            try:
+                fv = float(v)
+                if math.isfinite(fv) and 1e-6 < fv < 1e6:
+                    cleaned[ck] = round(fv, 6)
+            except (TypeError, ValueError):
+                pass
+        if cleaned:
+            overrides_to_base[bck] = cleaned
+    return {
+        "updated": str(raw.get("updated") or ""),
+        "fetched_on": str(raw.get("fetched_on") or ""),
+        "source": str(raw.get("source") or "default"),
+        "rates_to_cny": rates,
+        "overrides": overrides,
+        "overrides_to_base": overrides_to_base,
+    }
+
+
+def effective_fx_to_cny(cfg=None):
+    """合并自动汇率与手动覆盖，返回 {code: rate_to_cny}。"""
+    fx = normalize_fx_config(cfg)
+    eff = dict(fx["rates_to_cny"])
+    eff.update(fx["overrides"])
+    eff["CNY"] = 1.0
+    return eff
+
+
+def fx_rate(from_cur, to_cur, cfg=None):
+    """计算 1 单位 from_cur 折合多少 to_cur。"""
+    fc = normalize_currency(from_cur)
+    tc = normalize_currency(to_cur)
+    if fc == tc:
+        return 1.0
+    fx = normalize_fx_config(cfg)
+    ov_base = fx.get("overrides_to_base") or {}
+    if tc in ov_base and fc in ov_base[tc]:
+        return float(ov_base[tc][fc])
+    if fc in ov_base and tc in ov_base[fc]:
+        return 1.0 / float(ov_base[fc][tc])
+    eff = dict(fx["rates_to_cny"])
+    eff.update(fx["overrides"])
+    eff["CNY"] = 1.0
+    return float(eff[fc]) / float(eff[tc])
+
+
+def convert_amount(amount, from_cur, to_cur, cfg=None):
+    """将金额由 from_cur 折算为 to_cur；同币种零误差直返。"""
+    val = float(amount or 0.0)
+    fc = normalize_currency(from_cur)
+    tc = normalize_currency(to_cur)
+    if fc == tc or val == 0.0:
+        return val
+    return val * fx_rate(fc, tc, cfg)
+
+
+def fx_rates_to_base(base_cur, cfg=None):
+    """返回各币种对当前主币种的汇率表（1 单位 X = ? base_cur）。"""
+    bc = normalize_currency(base_cur)
+    return {c: (1.0 if c == bc else round(fx_rate(c, bc, cfg), 6)) for c in CURRENCIES}
+
+
+def fetch_fx_rates(timeout=6):
+    """抓取 10 种内置币种公开汇率（优先 jsDelivr currency-api，回退 open.er-api），返回 {rates_to_cny, updated, source}。"""
+    sources = (
+        ("jsdelivr", "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json"),
+        ("er-api", "https://open.er-api.com/v6/latest/USD"),
+    )
+    last_err = None
+    for src_name, url in sources:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            j = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
+            if src_name == "jsdelivr":
+                usd_map = j.get("usd") or {}
+                get_r = lambda c: usd_map.get(c.lower())
+                upd = str(j.get("date") or date.today().isoformat())[:10]
+            else:
+                usd_map = j.get("rates") or {}
+                get_r = lambda c: usd_map.get(c)
+                upd = date.today().isoformat()
+            usd_to_cny = float(get_r("CNY") or 0)
+            if not (math.isfinite(usd_to_cny) and 1.0 < usd_to_cny < 20.0):
+                raise ValueError("CNY 汇率异常")
+            rates = {"CNY": 1.0, "USD": round(usd_to_cny, 6)}
+            for code in CURRENCIES:
+                if code in ("CNY", "USD"):
+                    continue
+                v = get_r(code)
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(fv) and fv > 0):
+                    continue
+                r_cny = round(usd_to_cny / fv, 6)
+                if 1e-6 < r_cny < 1e6:
+                    rates[code] = r_cny
+            if len(rates) >= len(CURRENCIES):
+                return {"rates_to_cny": rates, "updated": upd, "fetched_on": date.today().isoformat(), "source": src_name}
+            if len(rates) >= 5 and src_name == sources[-1][0]:
+                return {"rates_to_cny": rates, "updated": upd, "fetched_on": date.today().isoformat(), "source": src_name}
+            raise ValueError(f"汇率缺项 ({len(rates)}/{len(CURRENCIES)})")
+        except Exception as e:
+            last_err = e
+            continue
+    raise ValueError(f"汇率抓取失败：{last_err}")
+
+
+def normalize_language(raw, default="en"):
+    """归一化界面语言代码为 'zh-CN' 或 'en'。"""
+    s = str(raw or "").strip().lower()
+    if s.startswith("en"):
+        return "en"
+    if s.startswith("zh"):
+        return "zh-CN"
+    return default
+
+
 DEFAULT_PREFERENCES = {
     "goal_mode": "none",  # "none" | "custom" | "fire"
     "custom_goal_name": "储蓄目标",
@@ -297,10 +548,12 @@ DEFAULT_PREFERENCES = {
     "strategy_memo": "",
     "nav_order": ["invest", "books"],
     "enable_invest": True,
+    "currency": "CNY",
+    "language": "en",
 }
 
 
-def normalize_preferences(cfg):
+def normalize_preferences(cfg, default_lang=None):
     """安全补齐 preferences 字段，向后兼容旧 config.json。"""
     raw = ((cfg or {}).get("preferences") or {}) if isinstance(cfg, dict) else {}
     mode = str(raw.get("goal_mode") or DEFAULT_PREFERENCES["goal_mode"]).strip().lower()
@@ -324,6 +577,9 @@ def normalize_preferences(cfg):
     else:
         nav_order = list(DEFAULT_PREFERENCES["nav_order"])
     enable_invest = bool(raw["enable_invest"]) if "enable_invest" in raw else True
+    currency = normalize_currency(raw.get("currency"), default=DEFAULT_PREFERENCES["currency"])
+    lang_fallback = default_lang if default_lang in ("zh-CN", "en") else DEFAULT_PREFERENCES["language"]
+    language = normalize_language(raw.get("language"), default=lang_fallback)
     return {
         "goal_mode": mode,
         "custom_goal_name": name,
@@ -332,7 +588,185 @@ def normalize_preferences(cfg):
         "strategy_memo": memo,
         "nav_order": nav_order,
         "enable_invest": enable_invest,
+        "currency": currency,
+        "language": language,
     }
+
+
+def revalue_data_for_fx(data, cfg, old_base=None):
+    """按当前主币种与汇率统一重算外币资产、在途订单、定投、负债与历史/预算参数。"""
+    base_cur = normalize_preferences(cfg)["currency"]
+    old_b = normalize_currency(old_base) if old_base else None
+    changed_base = bool(old_b and old_b != base_cur)
+
+    ratio = fx_rate(old_b, base_cur, cfg) if changed_base else 1.0
+    if changed_base:
+        prefs = cfg.setdefault("preferences", {})
+        if prefs.get("custom_goal_amount") is not None:
+            prefs["custom_goal_amount"] = round(float(prefs["custom_goal_amount"]) * ratio, 2)
+        fi = cfg.get("fi") or {}
+        for k in ("annual_income", "base_spend", "medical_annual", "repay_first_year"):
+            if fi.get(k) is not None:
+                fi[k] = round(float(fi[k]) * ratio, 2)
+        params = cfg.get("params") or {}
+        if params.get("core_spend_alert_monthly") is not None:
+            params["core_spend_alert_monthly"] = round(float(params["core_spend_alert_monthly"]) * ratio, 2)
+        monthly = cfg.get("monthly") or {}
+        if monthly.get("normal_bond") is not None:
+            monthly["normal_bond"] = round(float(monthly["normal_bond"]) * ratio, 2)
+        for h_row in data.get("history") or []:
+            if isinstance(h_row, dict):
+                for hk in ("net_worth", "fi_base", "cost"):
+                    if h_row.get(hk) is not None:
+                        h_row[hk] = round(float(h_row[hk]) * ratio, 2)
+        for exp_row in data.get("expenses") or []:
+            if isinstance(exp_row, dict) and exp_row.get("value") is not None:
+                exp_row["value"] = round(float(exp_row["value"]) * ratio, 2)
+        hero = data.setdefault("hero", {})
+        if hero.get("daily_pnl") is not None:
+            hero["daily_pnl"] = round(float(hero["daily_pnl"]) * ratio, 2)
+        debt_v = float(hero.get("debt") or 0)
+        if debt_v > 0 and hero.get("orig_debt") is None:
+            hero["debt_currency"] = old_b
+            hero["orig_debt"] = round(debt_v, 2)
+        # Invalidate Monte Carlo snapshot across currency change so stale scale is never shown
+        data.pop("fi_mc", None)
+
+    for a in data.get("assets") or []:
+        if not a.get("currency"):
+            if a.get("fund_code"):
+                a["currency"] = infer_ticker_currency(a.get("fund_code"))
+            elif changed_base:
+                a["currency"] = old_b
+        if changed_base and a.get("yesterday_pnl") is not None:
+            a["yesterday_pnl"] = round(float(a["yesterday_pnl"]) * ratio, 2)
+        cur = normalize_currency(a.get("currency") or (infer_ticker_currency(a.get("fund_code")) if a.get("fund_code") else base_cur))
+        orders = a.get("pending_orders") or []
+        if cur != base_cur:
+            a["currency"] = cur
+            if orders:
+                pend_orig_sum = 0.0
+                pend_base_sum = 0.0
+                for o in orders:
+                    if not isinstance(o, dict):
+                        continue
+                    if o.get("orig_amount") is None:
+                        src_cur = old_b if changed_base else base_cur
+                        o["orig_amount"] = round(convert_amount(float(o.get("amount") or 0), src_cur, cur, cfg), 2)
+                    o_orig = round(float(o["orig_amount"]), 2)
+                    o_base = round(convert_amount(o_orig, cur, base_cur, cfg), 2)
+                    o["orig_amount"] = o_orig
+                    o["amount"] = o_base
+                    pend_orig_sum += o_orig
+                    pend_base_sum += o_base
+                a["orig_pending"] = round(pend_orig_sum, 2)
+                a["pending"] = round(pend_base_sum, 2)
+            elif a.get("orig_pending") is not None:
+                a["pending"] = round(convert_amount(float(a["orig_pending"]), cur, base_cur, cfg), 2)
+            elif float(a.get("pending") or 0) > 0:
+                src_cur = old_b if changed_base else base_cur
+                a["orig_pending"] = round(convert_amount(float(a["pending"]), src_cur, cur, cfg), 2)
+                a["pending"] = round(convert_amount(float(a["orig_pending"]), cur, base_cur, cfg), 2)
+
+            orig_pend = float(a.get("orig_pending") or 0)
+            if a.get("fund_code") and a.get("shares") is not None and a.get("nav") is not None:
+                a["orig_value"] = round(float(a["shares"]) * float(a["nav"]) + orig_pend, 2)
+            elif a.get("orig_value") is None:
+                src_cur = old_b if changed_base else base_cur
+                a["orig_value"] = round(convert_amount(float(a.get("value") or 0), src_cur, cur, cfg), 2)
+            a["value"] = round(convert_amount(float(a["orig_value"]), cur, base_cur, cfg), 2)
+            a["est_value"] = a["value"]
+            if a.get("cost") is not None or a.get("orig_cost") is not None:
+                if a.get("orig_cost") is None:
+                    src_cur = old_b if changed_base else base_cur
+                    a["orig_cost"] = round(convert_amount(float(a.get("cost") or 0), src_cur, cur, cfg), 2)
+                a["cost"] = round(convert_amount(float(a["orig_cost"]), cur, base_cur, cfg), 2)
+                a["hold_pnl"] = None if asset_category(a) == "cash" else round(float(a["value"]) - float(a["cost"]), 2)
+        else:
+            if orders:
+                pend_sum = 0.0
+                for o in orders:
+                    if not isinstance(o, dict):
+                        continue
+                    if o.get("orig_amount") is not None:
+                        o["amount"] = round(float(o.pop("orig_amount")), 2)
+                    elif changed_base:
+                        o["amount"] = round(float(o.get("amount") or 0) * ratio, 2)
+                    pend_sum += float(o.get("amount") or 0)
+                a["pending"] = round(pend_sum, 2)
+                a.pop("orig_pending", None)
+            elif a.get("orig_pending") is not None:
+                a["pending"] = round(float(a.pop("orig_pending")), 2)
+            elif changed_base and float(a.get("pending") or 0) > 0:
+                a["pending"] = round(float(a["pending"]) * ratio, 2)
+
+            if a.get("orig_value") is not None:
+                a["value"] = round(float(a.pop("orig_value")), 2)
+                a["est_value"] = a["value"]
+            elif changed_base:
+                a["value"] = round(float(a.get("value") or 0) * ratio, 2)
+                a["est_value"] = a["value"]
+            if a.get("orig_cost") is not None:
+                a["cost"] = round(float(a.pop("orig_cost")), 2)
+            elif changed_base and a.get("cost") is not None:
+                a["cost"] = round(float(a["cost"]) * ratio, 2)
+            if cur == "CNY" and "currency" in a:
+                a.pop("currency", None)
+            if a.get("cost") is not None:
+                a["hold_pnl"] = None if asset_category(a) == "cash" else round(float(a["value"]) - float(a["cost"]), 2)
+
+    # Revalue DCA items deterministically and derive cfg.monthly sums to avoid [DCA_SUM] drift
+    dca_items = (data.get("dca") or {}).get("items") or []
+    asset_by_code = {normalize_asset_code(a.get("fund_code")): a for a in (data.get("assets") or []) if a.get("fund_code")}
+    asset_by_key = {a.get("key"): a for a in (data.get("assets") or []) if a.get("key")}
+    has_dca_eq_bd = False
+    eq_sum = 0.0
+    bd_sum = 0.0
+    for it in dca_items:
+        if not isinstance(it, dict) or it.get("amount") is None:
+            continue
+        matched = (asset_by_code.get(normalize_asset_code(it.get("fund_code"))) if it.get("fund_code") else None) or asset_by_key.get(it.get("key"))
+        it_cur = normalize_currency(it.get("currency") or (matched.get("currency") if matched else None) or (old_b if changed_base else base_cur))
+        if it_cur != base_cur:
+            if it.get("orig_amount") is None:
+                src_cur = old_b if changed_base else base_cur
+                it["orig_amount"] = round(convert_amount(float(it["amount"]), src_cur, it_cur, cfg), 2)
+            it["currency"] = it_cur
+            it["amount"] = round(convert_amount(float(it["orig_amount"]), it_cur, base_cur, cfg), 2)
+        else:
+            if it.get("orig_amount") is not None:
+                it["amount"] = round(float(it.pop("orig_amount")), 2)
+            elif changed_base:
+                it["amount"] = round(float(it["amount"]) * ratio, 2)
+            if it_cur == "CNY":
+                it.pop("currency", None)
+        cat = asset_category(matched) if matched else (
+            "bond" if it.get("key") == "bond" else ("equity" if it.get("key") in ("hs300", "dividend", "overseas", "equity") else "")
+        )
+        if cat == "equity":
+            eq_sum += float(it["amount"])
+            has_dca_eq_bd = True
+        elif cat == "bond":
+            bd_sum += float(it["amount"])
+            has_dca_eq_bd = True
+    monthly = cfg.get("monthly")
+    if isinstance(monthly, dict):
+        if has_dca_eq_bd:
+            monthly["base_equity"] = round(eq_sum, 2)
+            monthly["bond"] = round(bd_sum, 2)
+        elif changed_base:
+            for k in ("base_equity", "bond"):
+                if monthly.get(k) is not None:
+                    monthly[k] = round(float(monthly[k]) * ratio, 2)
+
+    hero = data.setdefault("hero", {})
+    debt_cur = hero.get("debt_currency")
+    if debt_cur and hero.get("orig_debt") is not None:
+        if normalize_currency(debt_cur) == base_cur:
+            hero["debt"] = round(float(hero.pop("orig_debt")), 2)
+            hero.pop("debt_currency", None)
+        else:
+            hero["debt"] = round(convert_amount(float(hero["orig_debt"]), debt_cur, base_cur, cfg), 2)
 
 
 def recompute_fi_derived(data, cfg):
@@ -509,11 +943,314 @@ def estimate_asset_value(a, quotes):
     return a.get("value")
 
 
+_GLOBAL_TICKER_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9][A-Z0-9.\-]{0,14}$")
+_TICKER_SUFFIX_CUR = {
+    ".SS": "CNY", ".SZ": "CNY", ".BJ": "CNY",
+    ".HK": "HKD",
+    ".L": "GBP",
+    ".T": "JPY",
+    ".SI": "SGD",
+    ".AX": "AUD",
+    ".TO": "CAD", ".V": "CAD",
+    ".TW": "TWD", ".TWO": "TWD",
+    ".DE": "EUR", ".PA": "EUR", ".AS": "EUR", ".MI": "EUR", ".MC": "EUR", ".F": "EUR",
+}
+
+
+def is_cn_fund_code(code):
+    return bool(re.fullmatch(r"\d{6}", str(code or "").strip()))
+
+
+def normalize_asset_code(code):
+    s = str(code or "").strip()
+    if is_cn_fund_code(s):
+        return s
+    return s.upper()
+
+
+def is_valid_asset_code(code):
+    c = normalize_asset_code(code)
+    if is_cn_fund_code(c):
+        return True
+    if not _GLOBAL_TICKER_RE.fullmatch(c):
+        return False
+    if ".." in c or c.startswith((".", "-")) or c.endswith((".", "-")):
+        return False
+    return True
+
+
+def infer_ticker_currency(code):
+    c = normalize_asset_code(code)
+    if not c or is_cn_fund_code(c):
+        return "CNY"
+    for suf, cur in _TICKER_SUFFIX_CUR.items():
+        if c.endswith(suf):
+            return cur
+    return "USD"
+
+
+def _ticker_to_tencent(code):
+    c = normalize_asset_code(code)
+    m = re.fullmatch(r"(\d{1,5})\.HK", c)
+    if m:
+        return f"hk{m.group(1).zfill(5)}"
+    m = re.fullmatch(r"(\d{6})\.SS", c)
+    if m:
+        return f"sh{m.group(1)}"
+    m = re.fullmatch(r"(\d{6})\.SZ", c)
+    if m:
+        return f"sz{m.group(1)}"
+    if re.fullmatch(r"[A-Z]{1,6}(?:-[A-Z])?", c):
+        return f"us{c.replace('-', '.')}"
+    return None
+
+
+def _infer_global_asset_category(code, name=""):
+    s = f"{code} {name}".upper()
+    if any(k in s for k in ("GOLD", "GLD", "IAU", "SGOL", "PHYS", "黄金")):
+        return "gold", "gold"
+    if any(k in s for k in ("BOND", "TREASURY", "AGG", "BND", "TLT", "IEF", "SHY", "SGOV", "VGIT", "国债", "债")):
+        return "bond", "bond"
+    if any(k in s for k in ("MONEY MARKET", "BIL", "SHV", "货币")):
+        return "cash", "cash"
+    return "equity", ("equity" if normalize_asset_code(code).endswith((".SS", ".SZ")) else "overseas")
+
+
+_GLOBAL_TICKER_INDEX = {
+    # S&P 500
+    "VOO": "usINX",
+    "SPY": "usINX",
+    "IVV": "usINX",
+    "SPLG": "usINX",
+    "VUSA.L": "usINX",
+    "VUAA.L": "usINX",
+    "CSPX.L": "usINX",
+    "SPYL.DE": "usINX",
+    "VFV.TO": "usINX",
+    "03140.HK": "usINX",
+    "3140.HK": "usINX",
+    "1655.T": "usINX",
+    # Nasdaq-100 / Nasdaq
+    "QQQ": "usIXIC",
+    "QQQM": "usIXIC",
+    "ONEQ": "usIXIC",
+    "CNDX.L": "usIXIC",
+    "EQQQ.L": "usIXIC",
+    "XQQ.TO": "usIXIC",
+    "03086.HK": "usIXIC",
+    "3086.HK": "usIXIC",
+    "1545.T": "usIXIC",
+    # Hang Seng Index
+    "2800.HK": "hkHSI",
+    "02800.HK": "hkHSI",
+    "2833.HK": "hkHSI",
+    "02833.HK": "hkHSI",
+    # CSI 300
+    "510300.SS": "sh000300",
+    "510330.SS": "sh000300",
+    "159919.SZ": "sh000300",
+    "3188.HK": "sh000300",
+    "03188.HK": "sh000300",
+    "ASHR": "sh000300",
+    # CSI Dividend
+    "515080.SS": "sh000922",
+    "515180.SS": "sh000922",
+    "159545.SZ": "sh000922",
+    # CSI 500
+    "510500.SS": "sh000905",
+    "510510.SS": "sh000905",
+    "159922.SZ": "sh000905",
+    # SSE 50
+    "510050.SS": "sh000016",
+    "510710.SS": "sh000016",
+}
+
+
+def infer_global_asset_index(code, name=""):
+    c = normalize_asset_code(code)
+    if c in _GLOBAL_TICKER_INDEX:
+        return _GLOBAL_TICKER_INDEX[c]
+    s = str(name or "").upper()
+    if any(k in s for k in ("S&P 500", "S&P500", "标普500", "标普")):
+        return "usINX"
+    if any(k in s for k in ("NASDAQ", "纳斯达克", "纳指")):
+        return "usIXIC"
+    if "TECH" not in s and "科技" not in s:
+        if any(k in s for k in ("HANG SENG INDEX", "TRACKER FUND", "恒生指数", "盈富")) or re.search(r"\bHSI\b", s):
+            return "hkHSI"
+    if any(k in s for k in ("CSI 300", "沪深300")):
+        return "sh000300"
+    if any(k in s for k in ("CSI 500", "中证500")):
+        return "sh000905"
+    if any(k in s for k in ("SSE 50", "上证50")):
+        return "sh000016"
+    return None
+
+
+def _fetch_yahoo_chart(code, range_s="1mo", timeout=8):
+    c = normalize_asset_code(code)
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(c, safe='.-')}?range={range_s}&interval=1d"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    obj = json.loads(_http_read_capped(req, timeout=timeout).decode("utf-8"))
+    results = (obj.get("chart") or {}).get("result") or []
+    if not results:
+        raise ValueError(f"未查到标的 {c} 行情")
+    res = results[0] or {}
+    meta = res.get("meta") or {}
+    raw_cur = str(meta.get("currency") or "").strip()
+    if raw_cur in ("GBp", "GBX", "GBx"):
+        scale = 0.01
+        cur = "GBP"
+    elif raw_cur:
+        cur = normalize_currency(raw_cur, default="")
+        if not cur:
+            raise ValueError(f"暂不支持标的 {c} 的计价币种：{raw_cur}")
+        scale = 1.0
+    else:
+        scale = 1.0
+        cur = infer_ticker_currency(c)
+    try:
+        gmt_off = int(meta.get("gmtoffset") or 0)
+    except (TypeError, ValueError):
+        gmt_off = 0
+    bar_tz = timezone(timedelta(seconds=gmt_off))
+    ts_list = res.get("timestamp") or []
+    quote_list = (res.get("indicators") or {}).get("quote") or []
+    closes = (quote_list[0] or {}).get("close") or [] if quote_list else []
+    by_date = {}
+    for ts, px in zip(ts_list, closes):
+        if ts is None or px is None:
+            continue
+        try:
+            fv = float(px)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fv) or fv <= 0:
+            continue
+        d_iso = datetime.fromtimestamp(float(ts), bar_tz).date().isoformat()
+        by_date[d_iso] = round(fv * scale, 4)
+    rows = sorted(by_date.items())
+    if not rows:
+        rmp = meta.get("regularMarketPrice")
+        try:
+            fv = float(rmp)
+        except (TypeError, ValueError):
+            fv = 0.0
+        if math.isfinite(fv) and fv > 0:
+            rows = [(date.today().isoformat(), round(fv * scale, 4))]
+    name = str(meta.get("shortName") or meta.get("longName") or c).strip() or c
+    return {
+        "code": c,
+        "name": name,
+        "currency": cur,
+        "instrument_type": str(meta.get("instrumentType") or ""),
+        "rows": rows,
+    }
+
+
+def _fetch_tencent_ticker(code, timeout=6):
+    c = normalize_asset_code(code)
+    qcode = _ticker_to_tencent(c)
+    if not qcode:
+        raise ValueError(f"标的 {c} 不支持腾讯行情回退")
+    url = f"https://qt.gtimg.cn/q={qcode}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    text = _http_read_capped(req, timeout=timeout).decode("gbk", errors="replace")
+    m = re.search(r'"([^"]+)"', text)
+    if not m:
+        raise ValueError(f"未查到标的 {c} 腾讯行情")
+    parts = m.group(1).split("~")
+    if len(parts) <= 30:
+        raise ValueError(f"标的 {c} 腾讯行情字段不足")
+    price = float(parts[3])
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"标的 {c} 价格无效")
+    try:
+        prev = float(parts[4])
+    except (TypeError, ValueError):
+        prev = price
+    if not math.isfinite(prev) or prev <= 0:
+        prev = price
+    raw_dt = str(parts[30] or "").strip()
+    d1 = None
+    if re.match(r"^\d{4}[-/]\d{2}[-/]\d{2}", raw_dt):
+        d1 = raw_dt[:10].replace("/", "-")
+    elif re.match(r"^\d{8}", raw_dt):
+        d1 = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}"
+    try:
+        dt1 = date.fromisoformat(d1) if d1 else date.today()
+    except ValueError:
+        dt1 = date.today()
+    d1 = dt1.isoformat()
+    dt0 = dt1 - timedelta(days=1)
+    while dt0.weekday() >= 5:
+        dt0 -= timedelta(days=1)
+    d0 = dt0.isoformat()
+    return {
+        "code": c,
+        "name": (parts[1] or c).strip() or c,
+        "currency": infer_ticker_currency(c),
+        "instrument_type": "ETF/STOCK",
+        "rows": [(d0, round(prev, 4)), (d1, round(price, 4))],
+    }
+
+
+def fetch_global_ticker_history(code, page_size=20, timeout=8):
+    c = normalize_asset_code(code)
+    if not is_valid_asset_code(c) or is_cn_fund_code(c):
+        raise ValueError(f"无效全球标的代码：{code}")
+    range_s = "1mo" if page_size <= 22 else ("6mo" if page_size <= 130 else "1y")
+    rows = []
+    err = None
+    try:
+        rows = _fetch_yahoo_chart(c, range_s=range_s, timeout=timeout)["rows"]
+    except Exception as e:
+        err = e
+    if not rows:
+        try:
+            rows = _fetch_tencent_ticker(c, timeout=min(timeout, 6))["rows"]
+        except Exception as e2:
+            raise (err or e2) from e2
+    return rows[-page_size:] if page_size else rows
+
+
+def fetch_global_ticker_info(code, timeout=6):
+    c = normalize_asset_code(code)
+    if not is_valid_asset_code(c) or is_cn_fund_code(c):
+        raise ValueError(f"无效全球标的代码：{code}")
+    info = None
+    err = None
+    try:
+        info = _fetch_yahoo_chart(c, range_s="5d", timeout=timeout)
+    except Exception as e:
+        err = e
+    if not info:
+        try:
+            info = _fetch_tencent_ticker(c, timeout=timeout)
+        except Exception as e2:
+            raise (err or e2) from e2
+    cat, key = _infer_global_asset_category(c, info["name"])
+    return {
+        "code": c,
+        "name": info["name"],
+        "fund_type": info["instrument_type"] or "ETF",
+        "type": info["instrument_type"] or "ETF",
+        "category": cat,
+        "key": key,
+        "index": infer_global_asset_index(c, info["name"]),
+        "currency": info["currency"],
+        "fee_rate": 0.0,
+        "fee_rate_pct": 0.0,
+    }
+
+
 def fetch_fund_lsjz(code, page_size=20, timeout=8):
-    """纯标准库抓取东财基金净值列表，返回按日期升序 [(fsrq_iso, nav_float), ...]。"""
-    code_s = str(code or "").strip()
-    if not re.fullmatch(r"\d{6}", code_s):
-        raise ValueError("基金代码必须为 6 位数字")
+    """抓取得分/净值或全球股票 ETF 历史收盘价，返回按日期升序 [(iso_date, price_float), ...]。"""
+    code_s = normalize_asset_code(code)
+    if not is_cn_fund_code(code_s):
+        if is_valid_asset_code(code_s):
+            return fetch_global_ticker_history(code_s, page_size=page_size, timeout=timeout)
+        raise ValueError("代码格式无效（需为 6 位基金代码或股票/ETF 代码，如 VOO、2800.HK）")
     url = f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code_s}&pageIndex=1&pageSize={page_size}"
     req = urllib.request.Request(
         url, headers={"Referer": "http://fundf10.eastmoney.com/", "User-Agent": "Mozilla/5.0"}
@@ -527,7 +1264,7 @@ def fetch_fund_lsjz(code, page_size=20, timeout=8):
                 fv = float(v)
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(fv):
+            if math.isfinite(fv) and fv > 0:
                 rows.append((str(d)[:10], fv))
     rows.sort(key=lambda x: x[0])
     return rows
@@ -550,7 +1287,7 @@ def fetch_tencent_quotes(codes, timeout=10):
         if len(p) > 32 and p[3]:
             try:
                 close_v = float(p[3])
-                if not math.isfinite(close_v):
+                if not math.isfinite(close_v) or close_v <= 0:
                     continue
                 chg_raw = str(p[32]).strip()
                 chg_v = float(chg_raw) if chg_raw else 0.0
@@ -620,10 +1357,12 @@ def infer_fund_meta(name, ftype=""):
 
 
 def fetch_fund_info(code, timeout=6):
-    """纯标准库查询东财基金基本信息，返回简称、类型及推断的资产类别与基准指数。"""
-    code_s = str(code or "").strip()
-    if not re.fullmatch(r"\d{6}", code_s):
-        raise ValueError("基金代码必须为 6 位数字")
+    """查询公募基金或全球股票/ETF 基本信息，返回名称、类型、币种及推断的资产类别与基准指数。"""
+    code_s = normalize_asset_code(code)
+    if not is_cn_fund_code(code_s):
+        if is_valid_asset_code(code_s):
+            return fetch_global_ticker_info(code_s, timeout=timeout)
+        raise ValueError("代码格式无效（需为 6 位基金代码或股票/ETF 代码，如 VOO、2800.HK）")
     url = (
         "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation"
         f"?product=EFund&deviceid=1&plat=Iphone&version=6.5.5&FCODE={code_s}"
@@ -651,12 +1390,13 @@ def fetch_fund_info(code, timeout=6):
         except (TypeError, ValueError):
             continue
     return {
-        "code": str(code),
+        "code": str(code_s),
         "name": name,
         "type": ftype,
         "category": meta["category"],
         "key": meta["key"],
         "index": meta["index"],
+        "currency": "CNY",
         "fee_rate": fee_rate,
         "fee_rate_pct": fee_rate_pct,
     }

@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 
 LEDGER_DIR = Path(__file__).resolve().parent.parent
-if str(LEDGER_DIR) not in sys.path:
-    sys.path.insert(0, str(LEDGER_DIR))
+MODELS_DIR = LEDGER_DIR.parent / "models"
+for _p in (LEDGER_DIR, MODELS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import ledger  # noqa: E402
 
@@ -20,6 +22,24 @@ def txn(typ, amount, cat, **extra):
 
 
 class LedgerCoreTest(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        self._old_base = ledger.BASE
+        self._old_fx_cache = dict(ledger._FX_CFG_CACHE)
+        self._iso_td = tempfile.TemporaryDirectory()
+        iso_base = Path(self._iso_td.name) / "记账"
+        iso_base.mkdir(parents=True, exist_ok=True)
+        src_rules_ex = self._old_base / "rules.example.json"
+        if src_rules_ex.exists():
+            shutil.copy2(src_rules_ex, iso_base / "rules.example.json")
+        ledger.BASE = iso_base
+        ledger._FX_CFG_CACHE = {"key": None, "value": ("CNY", {})}
+
+    def tearDown(self):
+        ledger.BASE = self._old_base
+        ledger._FX_CFG_CACHE = {"key": None, "value": ("CNY", {})}
+        self._iso_td.cleanup()
+
     def test_match_bank_direction(self):
         exp = {"id": "e1", "type": "expense", "date": "2026-11-02",
                "amount": 100, "pay": "建设银行(0000)"}
@@ -1987,6 +2007,175 @@ class LedgerCoreTest(unittest.TestCase):
                 ledger._MONTH_CACHE.clear()
                 ledger._RULES_CACHE = {"key": None, "value": None}
                 ledger._TREND_CACHE = {"key": None, "value": None}
+
+    def test_multi_currency_manual_txn_summary_and_dedup_isolation(self):
+        import csv
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old_data, old_rules, old_base = ledger.DATA, ledger.RULES_PATH, ledger.BASE
+            ledger.BASE = d / "记账"
+            ledger.BASE.mkdir()
+            ledger.DATA = ledger.BASE / "data"
+            ledger.RULES_PATH = ledger.BASE / "rules.json"
+            ledger.DATA.mkdir()
+            (d / "models").mkdir()
+            cfg_p = d / "models" / "config.json"
+            cfg_p.write_text(json.dumps({
+                "preferences": {"currency": "CNY"},
+                "fx": {"rates_to_cny": {"USD": 7.0, "HKD": 0.9}},
+            }), encoding="utf-8")
+            ledger._MONTH_CACHE.clear()
+            ledger._RULES_CACHE = {"key": None, "value": None}
+            ledger._TREND_CACHE = {"key": None, "value": None}
+            ledger._FX_CFG_CACHE = {"key": None, "value": None}
+            rules = json.loads((old_base / "rules.example.json").read_text(encoding="utf-8"))
+            ledger.RULES_PATH.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+            try:
+                # 1) Manual USD txn stored natively and converted in summary/_public
+                res = ledger.add_manual_txn("2026-12-10", "expense", "餐饮", 10.0, "NYC Lunch", currency="USD")
+                raw_t = ledger.load_month("2026-12")["transactions"][0]
+                self.assertEqual(raw_t.get("currency"), "USD")
+                self.assertAlmostEqual(raw_t["amount"], 10.0, places=2)
+                s_cny = ledger.summary("2026-12")
+                self.assertEqual(s_cny["currency"], "CNY")
+                self.assertAlmostEqual(s_cny["totals"]["expense"], 70.0, places=2)
+                pub_t = next(x for x in s_cny["transactions"] if x["id"] == res["id"])
+                self.assertEqual(pub_t["currency"], "USD")
+                self.assertAlmostEqual(pub_t["base_amount"], 70.0, places=2)
+
+                # 2) Switch base currency to USD -> 10 USD stays 10.00
+                cfg_p.write_text(json.dumps({
+                    "preferences": {"currency": "USD"},
+                    "fx": {"rates_to_cny": {"USD": 7.0, "HKD": 0.9}},
+                }), encoding="utf-8")
+                ledger._FX_CFG_CACHE = {"key": None, "value": None}
+                s_usd = ledger.summary("2026-12")
+                self.assertEqual(s_usd["currency"], "USD")
+                self.assertAlmostEqual(s_usd["totals"]["expense"], 10.0, places=2)
+
+                # 3) Cross-currency bank dedup isolation: ¥100 platform row vs $100 bank row must NOT match
+                ali_p = d / "ali.csv"
+                with open(ali_p, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"])
+                    w.writerow(["2026-12-15 12:00:00", "餐饮美食", "某商店", "午餐", "支出", "100.00", "招商银行储蓄卡(0001)", "交易成功", "A99", ""])
+                bk_p = d / "bk.csv"
+                with open(bk_p, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["交易日期", "币种", "交易金额", "摘要", "对方户名"])
+                    w.writerow(["2026-12-15", "USD", "-100.00", "消费", "US Shop"])
+                rep = ledger.import_files([str(ali_p), str(bk_p)])
+                self.assertEqual(rep["matched"], 0)
+            finally:
+                ledger.BASE, ledger.DATA, ledger.RULES_PATH = old_base, old_data, old_rules
+                ledger._MONTH_CACHE.clear()
+                ledger._RULES_CACHE = {"key": None, "value": None}
+                ledger._TREND_CACHE = {"key": None, "value": None}
+                ledger._FX_CFG_CACHE = {"key": None, "value": None}
+
+    def test_english_merchant_and_salary_keywords(self):
+        rules = json.loads((Path(__file__).resolve().parent.parent / "rules.example.json").read_text(encoding="utf-8"))
+        cases = [
+            ("expense", "STARBUCKS #123", "", "餐饮"),
+            ("expense", "UBER EATS", "", "餐饮"),
+            ("expense", "UBER TRIP", "", "交通"),
+            ("expense", "AMAZON MARKETPLACE", "", "购物"),
+            ("expense", "COSTCO WHOLESALE", "", "日用"),
+            ("expense", "NETFLIX.COM", "", "娱乐"),
+            ("expense", "OPENAI CHATGPT", "", "订阅服务"),
+            ("expense", "AIRBNB", "", "旅行"),
+            ("income", "ACME PAYROLL", "Direct Deposit", "工资"),
+        ]
+        for typ, merchant, desc, expected in cases:
+            txn = {"type": typ, "platform": "银行卡", "merchant": merchant, "desc": desc, "raw_cat": ""}
+            self.assertEqual(ledger.classify(txn, rules), expected, msg=f"{typ} {merchant}")
+
+    def test_ascii_keyword_word_boundary_and_apply_cat_validation(self):
+        rules = {
+            "spend_categories": ["餐饮", "交通", "订阅服务", "其他"],
+            "income_categories": ["工资", "其他收入"],
+            "keywords": {
+                "订阅服务": ["API", "AWS"],
+                "交通": ["gas"],
+                "餐饮": ["pet"],
+            },
+            "alipay_category_map": {},
+        }
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "CAPITAL ONE", "desc": "", "raw_cat": ""}, rules), "其他")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "PAWS CLINIC", "desc": "", "raw_cat": ""}, rules), "其他")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "LAS VEGAS SHOP", "desc": "", "raw_cat": ""}, rules), "其他")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "CARPET WORLD", "desc": "", "raw_cat": ""}, rules), "其他")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "OPENAI API", "desc": "", "raw_cat": ""}, rules), "订阅服务")
+
+        with self.assertRaises(ValueError):
+            ledger._apply_cat_to_txn({"type": "expense", "cat": "其他"}, "Dining", rules)
+
+    def test_v11_reaudit_keywords_refund_window_threshold_and_v1_mail_restore(self):
+        # 1) Punctuation & long stem keywords match real billing descriptors while short words remain bounded
+        rules = {
+            "spend_categories": ["餐饮", "购物", "娱乐", "交通", "其他"],
+            "income_categories": ["工资", "其他收入"],
+            "keywords": {
+                "娱乐": ["disney+", "steam"],
+                "餐饮": ["mcdonald", "trader joe"],
+                "交通": ["gas"],
+            },
+            "alipay_category_map": {},
+        }
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "DISNEY+HOTSTAR", "desc": "", "raw_cat": ""}, rules), "娱乐")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "STEAMGAMES.COM", "desc": "", "raw_cat": ""}, rules), "娱乐")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "MCDONALDS F1234", "desc": "", "raw_cat": ""}, rules), "餐饮")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "TRADER JOES #123", "desc": "", "raw_cat": ""}, rules), "餐饮")
+        self.assertEqual(ledger.classify({"type": "expense", "platform": "银行卡", "merchant": "LAS VEGAS SHOP", "desc": "", "raw_cat": ""}, rules), "其他")
+
+        # 2) Cross-month partial refund does NOT inherit future or >45-day non-core purchase
+        with tempfile.TemporaryDirectory() as td:
+            old_data = ledger.DATA
+            ledger.DATA = Path(td)
+            ledger._MONTH_CACHE.clear()
+            try:
+                (Path(td) / "2026-01.json").write_text(json.dumps({
+                    "month": "2026-01", "imports": [],
+                    "transactions": [
+                        txn("expense", 500, "购物", date="2026-01-05", merchant="小店"),
+                        txn("refund", 200, "购物", date="2026-01-10", merchant="京东"),
+                    ],
+                }, ensure_ascii=False), encoding="utf-8")
+                (Path(td) / "2026-09.json").write_text(json.dumps({
+                    "month": "2026-09", "imports": [],
+                    "transactions": [txn("expense", 3000, "购物", date="2026-09-10", merchant="京东")],
+                }, ensure_ascii=False), encoding="utf-8")
+                cf = ledger.rolling_cashflow(12)
+                self.assertAlmostEqual(cf["non_core_expense_total"], 3000.0, places=2)
+                self.assertAlmostEqual(cf["core_expense_total"], 300.0, places=2)
+            finally:
+                ledger.DATA = old_data
+                ledger._MONTH_CACHE.clear()
+
+        # 3) _core_spend_threshold fallback scales when config has foreign base currency and no explicit threshold
+        cfg_p = ledger.BASE.parent / "models" / "config.json"
+        cfg_p.parent.mkdir(parents=True, exist_ok=True)
+        cfg_p.write_text(json.dumps({"preferences": {"currency": "JPY"}, "fx": {"rates_to_cny": {"JPY": 0.05}}}), encoding="utf-8")
+        ledger._FX_CFG_CACHE = {"key": None, "value": ("CNY", {})}
+        self.assertAlmostEqual(ledger._core_spend_threshold(), 100000.0, places=2)
+
+        # 4) Backup restore preserves v1 single-account mail_sync secret_dpapi
+        import io as _io
+        import zipfile as _zf
+        import routes_books as rb
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mail_cfg = root / "mail_config.json"
+            mail_cfg.write_text(json.dumps({"email": "me@example.com", "secret_dpapi": "ENCRYPTED_V1"}), encoding="utf-8")
+            buf = _io.BytesIO()
+            with _zf.ZipFile(buf, "w") as z:
+                z.writestr("manifest.json", json.dumps({"app": "Prisvest", "version": 1, "created_at": "2026-12-29T00:00:00"}))
+                z.writestr("记账/mail_sync_config.sanitized.json", json.dumps({"version": 2, "accounts": [{"email": "me@example.com"}]}))
+                z.writestr("data.json", json.dumps({"meta": {"initialized": True}, "hero": {"debt": 0}, "assets": []}))
+            out = rb.restore_sanitized_backup_zip(buf.getvalue(), root, mail_cfg_path=mail_cfg)
+            self.assertEqual(out["mail_shells_restored"], 0)
+            after = json.loads(mail_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(after.get("secret_dpapi"), "ENCRYPTED_V1")
 
 
 if __name__ == "__main__":

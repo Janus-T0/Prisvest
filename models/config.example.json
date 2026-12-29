@@ -29,7 +29,9 @@
       "strategy_notes": false
     },
     "strategy_memo": "",
-    "nav_order": ["invest", "books"]
+    "nav_order": ["invest", "books"],
+    "enable_invest": true,
+    "currency": "CNY"
   },
   "monthly": {
     "base_equity": 2500,

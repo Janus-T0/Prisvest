@@ -18,7 +18,87 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-WEIGHT_RE = re.compile(r"[¥￥$,\s]|^(?:RMB|CNY)|(?:RMB|CNY)$", re.IGNORECASE)
+WEIGHT_RE = re.compile(
+    r"(?:HK\$|NT\$|US\$|SG\$|AU\$|CA\$|S\$|A\$|C\$|[¥￥$€£円,\s])|(?<![A-Za-z])(?:RMB|CNY|CNH|USD|HKD|EUR|GBP|JPY|SGD|AUD|CAD|TWD)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+_CUR_ALIAS_MAP = {
+    "CNY": "CNY", "RMB": "CNY", "CNH": "CNY", "人民币": "CNY",
+    "USD": "USD", "US$": "USD", "美元": "USD", "美金": "USD",
+    "HKD": "HKD", "HK$": "HKD", "港币": "HKD", "港元": "HKD",
+    "EUR": "EUR", "€": "EUR", "欧元": "EUR",
+    "GBP": "GBP", "£": "GBP", "英镑": "GBP",
+    "JPY": "JPY", "日元": "JPY", "日圆": "JPY", "円": "JPY",
+    "SGD": "SGD", "S$": "SGD", "SG$": "SGD", "新加坡元": "SGD", "新币": "SGD",
+    "AUD": "AUD", "A$": "AUD", "AU$": "AUD", "澳元": "AUD", "澳大利亚元": "AUD",
+    "CAD": "CAD", "C$": "CAD", "CA$": "CAD", "加元": "CAD", "加拿大元": "CAD",
+    "TWD": "TWD", "NT$": "TWD", "新台币": "TWD", "台币": "TWD",
+}
+
+_CUR_PREFIX_SYM_MAP = {
+    "HK$": "HKD", "NT$": "TWD", "US$": "USD",
+    "SG$": "SGD", "S$": "SGD",
+    "AU$": "AUD", "A$": "AUD",
+    "CA$": "CAD", "C$": "CAD",
+}
+_CUR_PREFIX_SYM_RE = re.compile(r"(?<![A-Za-z])(HK\$|NT\$|US\$|SG\$|AU\$|CA\$|S\$|A\$|C\$)", re.IGNORECASE)
+_CUR_ISO_RE = re.compile(r"(?<![A-Za-z])(CNY|RMB|CNH|USD|HKD|EUR|GBP|JPY|SGD|AUD|CAD|TWD)(?![A-Za-z])", re.IGNORECASE)
+_CUR_CJK_NAMES = (
+    ("新加坡元", "SGD"), ("澳大利亚元", "AUD"), ("加拿大元", "CAD"),
+    ("人民币", "CNY"), ("新台币", "TWD"),
+    ("美元", "USD"), ("美金", "USD"),
+    ("港币", "HKD"), ("港元", "HKD"),
+    ("欧元", "EUR"), ("英镑", "GBP"),
+    ("日元", "JPY"), ("日圆", "JPY"),
+    ("新币", "SGD"), ("澳元", "AUD"), ("加元", "CAD"), ("台币", "TWD"),
+    ("円", "JPY"),
+)
+_PREAMBLE_CUR_KEY_RE = re.compile(r"(?:币种|货币|currency|ccy)", re.IGNORECASE)
+
+
+def _detect_currency(raw, allow_yen_as_cny=True):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    up = s.upper()
+    if up in _CUR_ALIAS_MAP:
+        return _CUR_ALIAS_MAP[up]
+    if s in _CUR_ALIAS_MAP:
+        return _CUR_ALIAS_MAP[s]
+    m_pre = _CUR_PREFIX_SYM_RE.search(s)
+    if m_pre:
+        return _CUR_PREFIX_SYM_MAP[m_pre.group(1).upper()]
+    m_iso = _CUR_ISO_RE.search(s)
+    if m_iso:
+        return _CUR_ALIAS_MAP[m_iso.group(1).upper()]
+    for k, v in _CUR_CJK_NAMES:
+        if k in s:
+            return v
+    if "€" in s:
+        return "EUR"
+    if "£" in s:
+        return "GBP"
+    if "$" in s:
+        return "USD"
+    if allow_yen_as_cny and ("¥" in s or "￥" in s):
+        return "CNY"
+    return None
+
+
+def _parse_currency(raw, default="CNY"):
+    return _detect_currency(raw, allow_yen_as_cny=True) or default
+
+
+def _detect_preamble_currency(lines):
+    for line in lines:
+        s = str(line or "").strip()
+        if not s or not _PREAMBLE_CUR_KEY_RE.search(s):
+            continue
+        cur = _detect_currency(s, allow_yen_as_cny=True)
+        if cur:
+            return cur
+    return None
 
 PLATFORM_WECHAT = "微信支付"
 PLATFORM_ALIPAY = "支付宝"
@@ -78,13 +158,24 @@ def parse_amount(s):
     if s is None:
         return 0.0
     t = str(s).strip()
+    # Remove currency symbols/codes/spaces before checking accounting parentheses like $(12.50)
+    t = re.sub(
+        r"(?:HK\$|NT\$|US\$|SG\$|AU\$|CA\$|S\$|A\$|C\$|[¥￥$€£円\s])|(?<![A-Za-z])(?:RMB|CNY|CNH|USD|HKD|EUR|GBP|JPY|SGD|AUD|CAD|TWD)(?![A-Za-z])",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    ).strip()
     neg = False
     if len(t) >= 2 and t[0] == "(" and t[-1] == ")":
         neg = True
-        t = t[1:-1]
-    t = WEIGHT_RE.sub("", t).strip()
+        t = t[1:-1].strip()
     if t.lower() in ("", "/", "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
         return 0.0
+    # European decimal format: "1.234,56" or "12,50"
+    if re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})*,\d{1,2}", t) or re.fullmatch(r"[+-]?\d+,\d{1,2}", t):
+        t = t.replace(".", "").replace(",", ".")
+    else:
+        t = t.replace(",", "")
     try:
         v = float(t)
     except ValueError:
@@ -94,13 +185,48 @@ def parse_amount(s):
     return -abs(v) if neg else v
 
 
-def norm_time(s):
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$",
+    re.IGNORECASE,
+)
+_SLASH_DATE_RE = re.compile(r"^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b")
+
+
+def _infer_prefer_dmy(date_samples):
+    for raw in date_samples:
+        s = str(raw or "").strip().strip("\t").strip()
+        m = _SLASH_DATE_RE.match(s)
+        if not m:
+            continue
+        p1, p2 = int(m.group(1)), int(m.group(2))
+        if p1 > 12 and p2 <= 12:
+            return True
+        if p2 > 12 and p1 <= 12:
+            return False
+    return False
+
+
+def norm_time(s, prefer_dmy=False):
     s = str(s).strip().strip("\t").strip()
-    for fmt in (
+    m_iso = _ISO_TS_RE.match(s)
+    if m_iso:
+        s = f"{m_iso.group(1)} {m_iso.group(2)}"
+    base_fmts = (
         "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y.%m.%d %H:%M:%S",
         "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M", "%Y.%m.%d %H:%M",
         "%Y%m%d", "%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d",
-    ):
+    )
+    dmy_fmts = (
+        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+    )
+    mdy_fmts = (
+        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y", "%m-%d-%Y",
+    )
+    named_fmts = (
+        "%d %b %Y", "%b %d, %Y", "%b %d %Y", "%d-%b-%Y", "%d %B %Y", "%B %d, %Y",
+    )
+    fmts = base_fmts + ((dmy_fmts + mdy_fmts) if prefer_dmy else (mdy_fmts + dmy_fmts)) + named_fmts
+    for fmt in fmts:
         try:
             return datetime.strptime(s, fmt)
         except ValueError:
@@ -633,7 +759,8 @@ BANK_ROW_RE = re.compile(
     r"^\s*(\d+)\s+(\S+)\s+(\d{8})\s+(-?[\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*(.*)$"
 )
 CMB_ROW_RE = re.compile(
-    r"^\s*(\d{4}-\d{2}-\d{2})\s+(?:CNY|RMB)\s+([+-]?[\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+(\S+)\s*(.*)$"
+    r"^\s*(\d{4}-\d{2}-\d{2})\s+(CNY|RMB|USD|HKD|EUR|GBP|JPY|SGD|AUD|CAD|TWD)\s+([+-]?[\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s+(\S+)\s*(.*)$",
+    re.IGNORECASE,
 )
 GENERIC_BANK_ROW_RE = re.compile(
     r"^\s*(\d{4}[-/]\d{2}[-/]\d{2}|\d{8})\s+([+-][\d,]+\.\d{2})\s+([\d,]+\.\d{2})\s*(.*)$"
@@ -664,6 +791,8 @@ def _classify_bank_txn(summary, amount, counterparty):
     if any(k in cp for k in ("小荷包", "余额宝", "余利宝", "零钱通")) and not any(k in s for k in ("利息", "收益", "分红")):
         return "transfer"
     # 通用银行摘要兜底
+    s_low = s.lower()
+    cp_low = cp.lower()
     if any(k in s for k in ("工资", "代发", "薪资", "奖金", "利息", "结息", "分红")) and amount > 0:
         return "income"
     if any(k in s for k in ("退款", "退货", "冲正", "退费")):
@@ -674,6 +803,19 @@ def _classify_bank_txn(summary, amount, counterparty):
         return "transfer"
     if any(k in s for k in ("快捷支付", "网上支付", "银联支付", "财付通", "支付宝", "微信", "美团")):
         return "expense" if amount < 0 else "refund"
+    # English bank / credit-card statement fallbacks
+    if any(k in s_low for k in ("refund", "return", "chargeback", "reversal")):
+        return "refund"
+    if any(k in s_low for k in ("payment thank you", "autopay", "credit card payment", "card payment", "online payment", "mobile payment", "ach payment", "bill payment")) and amount > 0:
+        return "repayment"
+    if s_low.startswith("payment ") and amount > 0:
+        return "repayment"
+    if any(k in s_low for k in ("topup", "top-up", "top up", "to vault", "from vault", "savings transfer", "internal transfer", "bank transfer", "transfer")):
+        return "transfer"
+    if any(k in s_low or k in cp_low for k in ("vanguard", "fidelity", "schwab", "brokerage", "etf purchase", "etf sale")):
+        return "investment"
+    if any(k in s_low for k in ("payroll", "salary", "direct deposit", "dividend", "interest")) and amount > 0:
+        return "income"
     if amount < 0:
         return "expense"
     if amount > 0:
@@ -681,7 +823,7 @@ def _classify_bank_txn(summary, amount, counterparty):
     return "neutral"
 
 
-def _make_bank_txn(ymd, summary, amount, amount_s, balance_s, counterparty, place="", pay="银行卡", occ_map=None):
+def _make_bank_txn(ymd, summary, amount, amount_s, balance_s, counterparty, place="", pay="银行卡", occ_map=None, currency="CNY"):
     t = norm_time(ymd)
     if not t:
         return None
@@ -704,7 +846,7 @@ def _make_bank_txn(ymd, summary, amount, amount_s, balance_s, counterparty, plac
         note = "抖音月付"
     elif "月付" in counterparty:
         note = "美团月付"
-    return {
+    out_row = {
         "platform": PLATFORM_BANK,
         "time": t.strftime("%Y-%m-%d %H:%M:%S"),
         "date": t.strftime("%Y-%m-%d"),
@@ -719,28 +861,34 @@ def _make_bank_txn(ymd, summary, amount, amount_s, balance_s, counterparty, plac
         "note": note,
         "_signed": amount,
     }
+    cur = _parse_currency(currency)
+    if cur != "CNY":
+        out_row["currency"] = cur
+    return out_row
 
 
 def _bank_from_text(text):
     bank_hint = _detect_bank_name(text)
+    lines = text.splitlines()
+    pdf_cur = _detect_preamble_currency(lines[:30]) or "CNY"
     out_ccb, out_cmb, out_gen = [], [], []
     occ_ccb, occ_cmb, occ_gen = {}, {}, {}
-    for line in text.splitlines():
+    for line in lines:
         m = BANK_ROW_RE.match(line)
         if m:
             _, summary, ymd, amount_s, balance_s, tail = m.groups()
             tail = tail.strip()
             place, counterparty = tail.split(" ", 1) if " " in tail else (tail, "")
             pay = bank_hint if bank_hint != "银行卡" else "建设银行储蓄卡"
-            row = _make_bank_txn(ymd, summary, parse_amount(amount_s), amount_s, balance_s, counterparty, place, pay=pay, occ_map=occ_ccb)
+            row = _make_bank_txn(ymd, summary, parse_amount(amount_s), amount_s, balance_s, counterparty, place, pay=pay, occ_map=occ_ccb, currency=pdf_cur)
             if row:
                 out_ccb.append(row)
             continue
         m = CMB_ROW_RE.match(line)
         if m:
-            ymd_s, amount_s, balance_s, summary, counterparty = m.groups()
+            ymd_s, cur_s, amount_s, balance_s, summary, counterparty = m.groups()
             pay = bank_hint if bank_hint != "银行卡" else "招商银行储蓄卡"
-            row = _make_bank_txn(ymd_s.replace("-", ""), summary, parse_amount(amount_s), amount_s, balance_s, counterparty, pay=pay, occ_map=occ_cmb)
+            row = _make_bank_txn(ymd_s.replace("-", ""), summary, parse_amount(amount_s), amount_s, balance_s, counterparty, pay=pay, occ_map=occ_cmb, currency=cur_s)
             if row:
                 out_cmb.append(row)
             continue
@@ -749,7 +897,7 @@ def _bank_from_text(text):
             ymd_s, amount_s, balance_s, tail = m.groups()
             tail = tail.strip()
             summary, counterparty = tail.split(" ", 1) if " " in tail else (tail, "")
-            row = _make_bank_txn(re.sub(r"[-/]", "", ymd_s), summary, parse_amount(amount_s), amount_s, balance_s, counterparty, pay=bank_hint, occ_map=occ_gen)
+            row = _make_bank_txn(re.sub(r"[-/]", "", ymd_s), summary, parse_amount(amount_s), amount_s, balance_s, counterparty, pay=bank_hint, occ_map=occ_gen, currency=pdf_cur)
             if row:
                 out_gen.append(row)
     out = out_ccb or out_cmb or out_gen
@@ -758,24 +906,65 @@ def _bank_from_text(text):
     return out
 
 
-_BANK_DATE_KEYS = ("交易日期", "记账日期", "交易时间", "发生日期", "日期")
-_BANK_AMT_KEYS = ("发生额", "交易金额", "金额", "收支金额", "记账金额")
-_BANK_DIR_KEYS = ("借贷标志", "借/贷", "收/支", "收支标志", "收支", "交易方向")
-_BANK_IN_KEYS = ("收入", "收入金额", "贷方发生额", "存入", "转入金额", "贷方金额", "贷方")
-_BANK_OUT_KEYS = ("支出", "支出金额", "借方发生额", "支取", "转出金额", "借方金额", "借方")
-_BANK_SUM_KEYS = ("摘要", "交易摘要", "业务摘要", "交易类型", "交易说明", "用途", "附言", "备注")
-_BANK_CP_KEYS = ("对方户名", "交易对方", "对方账号名称", "对方名称", "对手信息", "对方单位", "商户名称", "对方")
-_BANK_BAL_KEYS = ("余额", "账户余额", "本次余额", "联机余额")
+_BANK_DATE_KEYS = (
+    "交易日期", "记账日期", "交易时间", "发生日期", "日期",
+    "transaction date", "trans date", "posting date", "post date", "value date", "date",
+)
+_BANK_AMT_KEYS = (
+    "发生额", "交易金额", "金额", "收支金额", "记账金额",
+    "transaction amount", "amount",
+)
+_BANK_DIR_KEYS = (
+    "借贷标志", "借/贷", "收/支", "收支标志", "收支", "交易方向",
+    "debit/credit", "credit/debit", "dr/cr", "d/c", "direction", "type",
+)
+_BANK_IN_KEYS = (
+    "收入", "收入金额", "贷方发生额", "存入", "转入金额", "贷方金额", "贷方",
+    "money in", "paid in", "credit amount", "deposits", "deposit", "credit",
+)
+_BANK_OUT_KEYS = (
+    "支出", "支出金额", "借方发生额", "支取", "转出金额", "借方金额", "借方",
+    "money out", "paid out", "debit amount", "withdrawals", "withdrawal", "debit",
+)
+_BANK_SUM_KEYS = (
+    "摘要", "交易摘要", "业务摘要", "交易类型", "交易说明", "用途", "附言", "备注",
+    "description", "details", "narrative", "particulars", "memo", "reference", "remarks", "note",
+)
+_BANK_CP_KEYS = (
+    "对方户名", "交易对方", "对方账号名称", "对方名称", "对手信息", "对方单位", "商户名称", "对方",
+    "merchant", "payee", "counterparty", "vendor", "name",
+)
+_BANK_BAL_KEYS = (
+    "余额", "账户余额", "本次余额", "联机余额",
+    "running balance", "account balance", "balance",
+)
+_BANK_CUR_KEYS = (
+    "币种", "货币", "交易币种", "记账币种",
+    "currency", "curr", "ccy",
+)
+_BANK_SPLIT_REJECT = ("card", "debit/credit", "credit/debit", "dr/cr", "借/贷")
+_GENERIC_BANK_SUMMARIES = (
+    "交易", "消费", "转账", "充值", "还款", "工资", "银联入账", "消费退货", "其他", "有卡自助消费",
+)
 
 
-def _find_col(header, candidates):
+def _find_col(header, candidates, reject=(), exclude=()):
+    hdr_low = [str(h or "").strip().lower() for h in header]
+    rej_low = tuple(r.lower() for r in reject)
+    excl = set(exclude)
     for key in candidates:
-        for i, h in enumerate(header):
-            if h == key:
+        kl = key.lower()
+        for i, hl in enumerate(hdr_low):
+            if i in excl or (rej_low and any(r in hl for r in rej_low)):
+                continue
+            if hl == kl:
                 return i
     for key in candidates:
-        for i, h in enumerate(header):
-            if key in h:
+        kl = key.lower()
+        for i, hl in enumerate(hdr_low):
+            if i in excl or (rej_low and any(r in hl for r in rej_low)):
+                continue
+            if kl in hl:
                 return i
     return None
 
@@ -787,8 +976,10 @@ def _bank_header_from_rows(rows):
             continue
         c_date = _find_col(header, _BANK_DATE_KEYS)
         c_amt = _find_col(header, _BANK_AMT_KEYS)
-        c_in = _find_col(header, _BANK_IN_KEYS)
-        c_out = _find_col(header, _BANK_OUT_KEYS)
+        c_in = _find_col(header, _BANK_IN_KEYS, reject=_BANK_SPLIT_REJECT)
+        c_out = _find_col(header, _BANK_OUT_KEYS, reject=_BANK_SPLIT_REJECT)
+        if c_in is not None and c_out is not None and c_in == c_out:
+            c_in = c_out = None
         if c_date is not None and (c_amt is not None or (c_in is not None and c_out is not None)):
             return i, header, c_date, c_amt, c_in, c_out
     return None
@@ -799,6 +990,8 @@ def _bank_from_rows_with_meta(rows, bank_hint="银行卡"):
     if not hit:
         raise ValueError("未识别到银行账单表头（需包含日期列与金额/收入/支出列）")
     hi, header, c_date, c_amt, c_in, c_out = hit
+    if c_in is not None and c_out is not None and c_in == c_out:
+        c_in = c_out = None
     if bank_hint == "银行卡" and hi > 0:
         head_text = "\n".join(" ".join(str(c) for c in r if c is not None) for r in rows[:hi])
         bank_hint = _detect_bank_name(head_text)
@@ -806,43 +999,78 @@ def _bank_from_rows_with_meta(rows, bank_hint="银行卡"):
     c_sum = _find_col(header, _BANK_SUM_KEYS)
     c_cp = _find_col(header, _BANK_CP_KEYS)
     c_bal = _find_col(header, _BANK_BAL_KEYS)
+    c_cur = _find_col(header, _BANK_CUR_KEYS)
     cell = lambda row, idx: (str(row[idx]).strip() if idx is not None and idx < len(row) and row[idx] is not None else "")
+    prefer_dmy = _infer_prefer_dmy(cell(r, c_date) for r in rows[hi + 1:])
+    header_cur = None
+    for ci in (c_amt, c_in, c_out):
+        if ci is not None and ci < len(header):
+            header_cur = _detect_currency(header[ci], allow_yen_as_cny=True)
+            if header_cur:
+                break
+    if not header_cur and hi > 0:
+        header_cur = _detect_preamble_currency(
+            [" ".join(str(c) for c in r if c is not None) for r in rows[:hi]]
+        )
     out = []
     occ_map = {}
     skipped_invalid = 0
     for row in rows[hi + 1:]:
         if not row or not any(str(c).strip() for c in row if c is not None):
             continue
-        dt = norm_time(cell(row, c_date))
+        dt = norm_time(cell(row, c_date), prefer_dmy=prefer_dmy)
         if not dt:
             skipped_invalid += 1
             continue
         if c_in is not None and c_out is not None:
-            in_val = abs(parse_amount(cell(row, c_in)))
-            out_val = abs(parse_amount(cell(row, c_out)))
+            raw_in = cell(row, c_in)
+            raw_out = cell(row, c_out)
+            in_val = abs(parse_amount(raw_in))
+            out_val = abs(parse_amount(raw_out))
             if in_val == 0 and out_val == 0:
                 skipped_invalid += 1
                 continue
-            amount = in_val if in_val > 0 and out_val == 0 else (-out_val if out_val > 0 else in_val)
+            if in_val > 0 and out_val == 0:
+                amount = in_val
+                amt_raw = raw_in
+            elif out_val > 0:
+                amount = -out_val
+                amt_raw = raw_out
+            else:
+                amount = in_val
+                amt_raw = raw_in
             amount_s = f"{amount:.2f}"
         else:
             raw_amt = cell(row, c_amt)
+            amt_raw = raw_amt
             val = parse_amount(raw_amt)
             if val == 0:
                 skipped_invalid += 1
                 continue
             d_flag = cell(row, c_dir).strip().upper()
-            if d_flag in ("借", "借方", "支", "支出", "转出", "扣款", "付", "付款", "D", "DR", "DEBIT") or any(k in d_flag for k in ("借方", "支出", "转出")):
+            if d_flag in ("借", "借方", "支", "支出", "转出", "扣款", "付", "付款", "D", "DR", "DEBIT", "DEBITED", "WITHDRAWAL", "OUT", "EXPENSE", "SALE", "PURCHASE", "CARD_PAYMENT", "FEE", "CHARGE") or any(k in d_flag for k in ("借方", "支出", "转出")):
                 amount = -abs(val)
-            elif d_flag in ("贷", "贷方", "收", "收入", "转入", "入账", "C", "CR", "CREDIT") or any(k in d_flag for k in ("贷方", "收入", "转入")):
+            elif d_flag == "PAYMENT":
+                amount = val if val < 0 else abs(val)
+            elif d_flag in ("贷", "贷方", "收", "收入", "转入", "入账", "C", "CR", "CREDIT", "CREDITED", "DEPOSIT", "IN", "INCOME", "REFUND", "RETURN", "REVERSAL", "TOPUP", "TOP-UP", "CARD_REFUND") or any(k in d_flag for k in ("贷方", "收入", "转入")):
                 amount = abs(val)
             else:
                 amount = val
             amount_s = f"{amount:.2f}"
         summary = cell(row, c_sum) or "交易"
+        if c_dir is not None:
+            d_raw = cell(row, c_dir).strip()
+            if d_raw.upper() in ("REFUND", "RETURN", "REVERSAL", "PAYMENT", "TOPUP", "TOP-UP", "CARD_PAYMENT", "TRANSFER", "CARD_REFUND") and d_raw.upper() not in summary.upper():
+                summary = f"{d_raw} {summary}".strip()
         counterparty = cell(row, c_cp)
+        if c_cp is None and summary not in _GENERIC_BANK_SUMMARIES:
+            counterparty = summary
         balance_s = cell(row, c_bal)
-        rec = _make_bank_txn(dt.strftime("%Y%m%d"), summary, amount, amount_s, balance_s, counterparty, pay=bank_hint, occ_map=occ_map)
+        col_cur = _detect_currency(cell(row, c_cur), allow_yen_as_cny=True) if c_cur is not None else None
+        amt_cur = _detect_currency(amt_raw, allow_yen_as_cny=False)
+        bal_cur = _detect_currency(balance_s, allow_yen_as_cny=False)
+        cur_code = col_cur or amt_cur or header_cur or bal_cur or "CNY"
+        rec = _make_bank_txn(dt.strftime("%Y%m%d"), summary, amount, amount_s, balance_s, counterparty, pay=bank_hint, occ_map=occ_map, currency=cur_code)
         if rec:
             out.append(rec)
     if not out:

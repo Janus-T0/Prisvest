@@ -326,11 +326,19 @@ html.privacy-mode .ui-tip.has-money{filter:blur(6px)}
 .kbd-row kbd{font-family:var(--font-mono);font-size:11.5px;color:var(--ink);background:var(--surface2);border:1px solid var(--border-strong);padding:1px 6px;border-radius:4px}
 .status-kv{font-size:12px;color:var(--ink2);line-height:1.7;margin:8px 0 4px}
 .status-kv b{color:var(--ink);font-family:var(--font-mono);font-weight:500}
-.upd-dot{display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--good);margin-left:auto;flex:none}
+.upd-dot{display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--bad);margin-left:auto;flex:none}
 .upd-dot[hidden]{display:none}
 .upd-meta{font-size:12.5px;color:var(--ink2);line-height:1.65;margin:6px 0 10px}
 .upd-meta b{color:var(--ink);font-family:var(--font-mono)}
-.upd-notes{margin:8px 0 0;padding:10px 12px;max-height:180px;overflow:auto;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;background:var(--surface2);border:1px solid var(--border);border-radius:var(--r-ctrl);color:var(--ink);font-family:var(--font-sans)}
+.upd-notes{margin:8px 0 0;padding:12px 14px;max-height:240px;overflow:auto;font-size:12.5px;line-height:1.6;word-break:break-word;background:var(--surface2);border:1px solid var(--border);border-radius:var(--r-ctrl);color:var(--ink);font-family:var(--font-sans)}
+.upd-notes h4{margin:10px 0 4px;font-size:12.5px;font-weight:650;color:var(--ink)}
+.upd-notes h4:first-child{margin-top:0}
+.upd-notes p{margin:4px 0;color:var(--ink2)}
+.upd-notes p.upd-empty{margin:0;color:var(--ink3)}
+.upd-notes ul{margin:4px 0 8px;padding-left:18px;color:var(--ink2)}
+.upd-notes li{margin:2px 0}
+.upd-notes strong{color:var(--ink);font-weight:600}
+.upd-notes code{font-family:var(--font-mono);font-size:11.5px;padding:1px 5px;border-radius:3px;background:var(--surface);border:1px solid var(--border);color:var(--ink)}
 
 /* ---- 全局应用设置弹窗 ---- */
 .as-list{display:flex;flex-direction:column;gap:10px;margin-top:4px}
@@ -358,3 +366,20 @@ html.privacy-mode .ui-tip.has-money{filter:blur(6px)}
 .as-fb-acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px}
 .as-fb-acts button,.as-fb-link{height:28px;padding:0 10px;font-size:12px;border-radius:var(--r-sm);display:inline-flex;align-items:center;justify-content:center;text-decoration:none;border:1px solid var(--border-strong);background:var(--surface);color:var(--ink);cursor:pointer;box-sizing:border-box}
 .as-fb-acts button:hover,.as-fb-link:hover{background:var(--surface-hover)}
+html[lang="en"] .as-fb-qq{display:none !important}
+.as-sel{height:32px;padding:0 10px;border:1px solid var(--border);border-radius:var(--r-ctrl);background:var(--surface);color:var(--ink);font-size:12.5px;flex:none;min-width:140px}
+.as-sel:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.as-fx-details{border:1px solid var(--border);border-radius:var(--r-ctrl);background:var(--surface2);padding:0}
+.as-fx-details summary{list-style:none;display:flex;align-items:center;justify-content:space-between;padding:10px 14px;cursor:pointer;font-size:13px;font-weight:600;color:var(--ink)}
+.as-fx-details summary::-webkit-details-marker{display:none}
+.as-fx-details summary small{font-size:11.5px;font-weight:400;color:var(--ink3)}
+.as-fx-body{padding:0 14px 12px;border-top:1px solid var(--border)}
+.as-fx-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 0 8px}
+.as-fx-bar button{height:28px;padding:0 10px;font-size:12px}
+.as-fx-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px}
+.as-fx-item{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ink2);font-family:var(--font-mono)}
+.as-fx-item input{width:100%;min-width:0;height:28px;padding:0 7px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--surface);color:var(--ink);font-size:12px;font-family:var(--font-num)}
+.as-fx-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+.as-fx-foot button{height:28px;padding:0 11px;font-size:12px}
+.orig-cur-tag{display:inline-block;margin-left:6px;font-size:10.5px;font-family:var(--font-num);color:var(--ink3);font-weight:400}
+.orig-cur-sub{display:block;font-size:10.5px;font-family:var(--font-num);color:var(--ink3);line-height:1.2;margin-top:2px}

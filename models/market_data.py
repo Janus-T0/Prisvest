@@ -8,6 +8,7 @@ import calendar
 import json
 import math
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -354,14 +355,37 @@ def div_yield_series(force=False):
 
 
 def fund_nav_series(code, force=False):
-    """基金历史单位净值，返回 date/nav/chg 三列，按日期升序。"""
-    key = f"fund_nav_{code}"
+    """基金历史单位净值或全球标的收盘价，返回 date/nav/chg 三列，按日期升序。"""
+    code = safeio.normalize_asset_code(code)
+    safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", code)
+    key = f"fund_nav_{safe_key}"
     data, ts = _load_cache(key)
     if data is not None and not force:
         last = data.index[-1].date().isoformat() if len(data) else ""
-        ttl = NAV_TTL_TODAY if last == date.today().isoformat() else NAV_TTL
+        ttl = NAV_TTL_TODAY if (safeio.is_cn_fund_code(code) and last == date.today().isoformat()) else NAV_TTL
         if _fresh(ts, ttl):
             return data
+
+    if not safeio.is_cn_fund_code(code):
+        try:
+            rows = safeio.fetch_global_ticker_history(code, page_size=250, timeout=10)
+        except Exception as e:
+            if data is not None:
+                mark_stale(f"global_{code}")
+                return data
+            raise e
+        if not rows:
+            if data is not None:
+                mark_stale(f"global_{code}")
+                return data
+            raise ValueError(f"标的 {code} 无可用行情数据")
+        df = pd.DataFrame(rows, columns=["date", "nav"])
+        df["date"] = pd.to_datetime(df["date"])
+        df["nav"] = pd.to_numeric(df["nav"], errors="coerce")
+        df = df.dropna(subset=["nav"]).set_index("date").sort_index()
+        df["chg"] = df["nav"].pct_change() * 100.0
+        _save_cache(key, df)
+        return df
 
     import akshare as ak
     with _MINI_RACER_LOCK:
@@ -380,12 +404,14 @@ def fund_nav_series(code, force=False):
 
 
 def _fund_nav_recent(code, force=False):
-    """优先走纯 JSON 轻量接口获取近 20 个交易日净值（线程安全，不触发 py_mini_racer）。"""
-    key = f"fund_nav_recent_{code}"
+    """优先走纯 JSON 轻量接口获取近 20 个交易日净值/收盘价（线程安全，不触发 py_mini_racer）。"""
+    code = safeio.normalize_asset_code(code)
+    safe_key = re.sub(r"[^A-Za-z0-9_.-]", "_", code)
+    key = f"fund_nav_recent_{safe_key}"
     data, ts = _load_cache(key)
     if data is not None and not force:
         last = data[-1][0] if data else ""
-        ttl = NAV_TTL_TODAY if last == date.today().isoformat() else NAV_TTL
+        ttl = NAV_TTL_TODAY if (safeio.is_cn_fund_code(code) and last == date.today().isoformat()) else NAV_TTL
         if _fresh(ts, ttl):
             return data
     try:

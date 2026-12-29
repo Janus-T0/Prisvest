@@ -1,7 +1,109 @@
-/* ---- 全站公共前端工具：转义、隐私模式、Toast、主题切换、无边框窗口与自定义 Tooltip ---- */
+/* ---- 全站公共前端工具：转义、多币种、隐私模式、Toast、主题切换、无边框窗口与自定义 Tooltip ---- */
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[c]));
+
+/* ---------- 多币种注册表与格式化 ---------- */
+const _uiTr = s => (typeof tr === 'function' ? tr(s) : s);
+const _uiEn = () => (typeof isEn === 'function' && isEn());
+const CURRENCIES = {
+  CNY: { code: 'CNY', symbol: '¥', name: '人民币', name_en: 'Chinese Yuan', unit: '元', decimals: 2 },
+  USD: { code: 'USD', symbol: '$', name: '美元', name_en: 'US Dollar', unit: 'USD', decimals: 2 },
+  HKD: { code: 'HKD', symbol: 'HK$', name: '港币', name_en: 'Hong Kong Dollar', unit: 'HKD', decimals: 2 },
+  EUR: { code: 'EUR', symbol: '€', name: '欧元', name_en: 'Euro', unit: 'EUR', decimals: 2 },
+  GBP: { code: 'GBP', symbol: '£', name: '英镑', name_en: 'British Pound', unit: 'GBP', decimals: 2 },
+  JPY: { code: 'JPY', symbol: '¥', name: '日元', name_en: 'Japanese Yen', unit: 'JPY', decimals: 0 },
+  SGD: { code: 'SGD', symbol: 'S$', name: '新加坡元', name_en: 'Singapore Dollar', unit: 'SGD', decimals: 2 },
+  AUD: { code: 'AUD', symbol: 'A$', name: '澳元', name_en: 'Australian Dollar', unit: 'AUD', decimals: 2 },
+  CAD: { code: 'CAD', symbol: 'C$', name: '加元', name_en: 'Canadian Dollar', unit: 'CAD', decimals: 2 },
+  TWD: { code: 'TWD', symbol: 'NT$', name: '新台币', name_en: 'New Taiwan Dollar', unit: 'TWD', decimals: 0 },
+};
+const CURRENCY_ORDER = ['CNY', 'USD', 'HKD', 'EUR', 'GBP', 'JPY', 'SGD', 'AUD', 'CAD', 'TWD'];
+const curCode = () => {
+  const attr = (document.documentElement && document.documentElement.getAttribute)
+    ? (document.documentElement.getAttribute('data-currency') || '')
+    : '';
+  const up = String(attr).toUpperCase();
+  return CURRENCIES[up] ? up : 'CNY';
+};
+const curMeta = code => CURRENCIES[String(code || curCode()).toUpperCase()] || CURRENCIES.CNY;
+const curSym = code => curMeta(code).symbol;
+const curUnit = code => {
+  const m = curMeta(code);
+  return (_uiEn() && m.code === 'CNY') ? 'CNY' : m.unit;
+};
+const fmtMoney0 = (n, code) => {
+  const m = curMeta(code);
+  const v = Math.round(Number(n) || 0);
+  return (v < 0 ? '-' : '') + m.symbol + Math.abs(v).toLocaleString(_uiEn() ? 'en-US' : 'zh-CN');
+};
+const fmtMoney2 = (n, code) => {
+  const m = curMeta(code);
+  const d = m.decimals;
+  const f = d === 0 ? 1 : 100;
+  const v = Math.round((Number(n) || 0) * f) / f;
+  return (v < 0 ? '-' : '') + m.symbol + Math.abs(v).toLocaleString(_uiEn() ? 'en-US' : 'zh-CN', { minimumFractionDigits: d, maximumFractionDigits: d });
+};
+const fmtMoneyCompact = (n, code) => {
+  const c = curMeta(code).code;
+  const v = Math.abs(Number(n) || 0);
+  const num = Number(n) || 0;
+  if (c === 'CNY' && !_uiEn()) {
+    if (v >= 10000) return (num / 10000).toFixed(1).replace(/\.0$/, '') + '万';
+    if (v >= 1000) return Math.round(num).toLocaleString('zh-CN');
+    return String(Math.round(num * 100) / 100);
+  }
+  if (v >= 1000000) return (num / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (v >= 1000) return (num / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+  return String(Math.round(num * 100) / 100);
+};
+const currencyOptionsHtml = sel => {
+  const s = curMeta(sel).code;
+  const en = _uiEn();
+  return CURRENCY_ORDER.map(c => {
+    const m = CURRENCIES[c];
+    return `<option value="${c}"${c === s ? ' selected' : ''}>${c} ${esc(en ? m.name_en : m.name)} (${esc(m.symbol)})</option>`;
+  }).join('');
+};
+const currencyShortOptionsHtml = sel => {
+  const s = curMeta(sel).code;
+  return CURRENCY_ORDER.map(c => `<option value="${c}"${c === s ? ' selected' : ''}>${c}</option>`).join('');
+};
+const applyCurrencyUnits = (root) => {
+  const scope = root || document;
+  const u = curUnit();
+  const s = curSym();
+  if (scope.querySelectorAll) {
+    scope.querySelectorAll('.cur-unit').forEach(el => { el.textContent = u; });
+    scope.querySelectorAll('.cur-sym').forEach(el => { el.textContent = s; });
+  }
+};
+const normalizeAssetCode = code => {
+  const s = String(code == null ? '' : code).trim();
+  return /^\d{6}$/.test(s) ? s : s.toUpperCase();
+};
+const isValidAssetCode = code => {
+  const c = normalizeAssetCode(code);
+  if (/^\d{6}$/.test(c)) return true;
+  if (!/^(?=.*[A-Z])[A-Z0-9][A-Z0-9.\-]{0,14}$/.test(c)) return false;
+  if (c.includes('..') || c.startsWith('.') || c.startsWith('-') || c.endsWith('.') || c.endsWith('-')) return false;
+  return true;
+};
+window.normalizeAssetCode = normalizeAssetCode;
+window.isValidAssetCode = isValidAssetCode;
+
+window.CURRENCIES = CURRENCIES;
+window.CURRENCY_ORDER = CURRENCY_ORDER;
+window.curCode = curCode;
+window.curMeta = curMeta;
+window.curSym = curSym;
+window.curUnit = curUnit;
+window.fmtMoney0 = fmtMoney0;
+window.fmtMoney2 = fmtMoney2;
+window.fmtMoneyCompact = fmtMoneyCompact;
+window.currencyOptionsHtml = currencyOptionsHtml;
+window.currencyShortOptionsHtml = currencyShortOptionsHtml;
+window.applyCurrencyUnits = applyCurrencyUnits;
 
 /* ---------- 隐私模式 ---------- */
 const PRIV_KEY = 'prisvest-privacy';
@@ -11,7 +113,7 @@ function setPrivacy(on) {
   const btn = document.getElementById('privacyBtn');
   if (!btn) return;
   const lbl = btn.querySelector('.btn-label');
-  if (lbl) lbl.textContent = on ? '显示' : '隐私';
+  if (lbl) lbl.textContent = _uiTr(on ? '显示' : '隐私');
   const ico = btn.querySelector('.ico-priv');
   if (ico) ico.innerHTML = on
     ? '<path d="M3 3l18 18"/><path d="M10.6 10.6A2 2 0 0 0 13.4 13.4"/><path d="M9.9 5.1A10.9 10.9 0 0 1 12 5c6 0 10 7 10 7a18.5 18.5 0 0 1-3.2 4.2M6.2 6.2A18.5 18.5 0 0 0 2 12s4 7 10 7a10.4 10.4 0 0 0 5.3-1.5"/>'
@@ -23,7 +125,7 @@ try { if (localStorage.getItem(PRIV_KEY) === '1') setPrivacy(true); } catch (e) 
 function toast(msg, ms = 2200) {
   const t = document.getElementById('toast');
   if (!t) return;
-  t.textContent = msg;
+  t.textContent = _uiTr(msg);
   t.classList.add('on');
   clearTimeout(t._h);
   t._h = setTimeout(() => t.classList.remove('on'), ms);
@@ -112,11 +214,11 @@ function uiConfirm(message, opts = {}) {
     const m = _ensureUiConfirm();
     if (_uiConfirmState) _uiConfirmState.resolve(false);
     _uiConfirmState = { resolve };
-    m.querySelector('#uiConfirmTitle').textContent = opts.title || '确认操作';
-    m.querySelector('#uiConfirmMsg').textContent = String(message || '');
-    m.querySelector('#uiConfirmCancel').textContent = opts.cancelText || '取消';
+    m.querySelector('#uiConfirmTitle').textContent = _uiTr(opts.title || '确认操作');
+    m.querySelector('#uiConfirmMsg').textContent = _uiTr(String(message || ''));
+    m.querySelector('#uiConfirmCancel').textContent = _uiTr(opts.cancelText || '取消');
     const okBtn = m.querySelector('#uiConfirmOk');
-    okBtn.textContent = opts.okText || '确认';
+    okBtn.textContent = _uiTr(opts.okText || '确认');
     m.hidden = false;
     setTimeout(() => { try { okBtn.focus(); } catch (e) {} }, 20);
   });
@@ -156,7 +258,34 @@ if (typeof window !== 'undefined') {
 }
 
 /* ---------- 公共应用内更新检查弹窗 ---------- */
-function initUpdateModal(defaultVersion = '1.0.0') {
+function renderReleaseNotes(md) {
+  const raw = String(md || '').replace(/\r\n?/g, '\n').trim();
+  if (!raw) return `<p class="upd-empty">${esc(_uiTr('无更新说明'))}</p>`;
+  const fmtInline = s => esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+  const out = [];
+  let inList = false;
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  for (const line of raw.split('\n')) {
+    const t = line.trim();
+    if (!t) { closeList(); continue; }
+    const h = t.match(/^#{2,4}\s+(.+)$/);
+    if (h) { closeList(); out.push(`<h4>${fmtInline(h[1])}</h4>`); continue; }
+    const li = t.match(/^[-*]\s+(.+)$/);
+    if (li) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${fmtInline(li[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${fmtInline(t)}</p>`);
+  }
+  closeList();
+  return out.join('');
+}
+
+function initUpdateModal(defaultVersion = '1.1.0') {
   const btn = document.getElementById('updateBtn');
   const modal = document.getElementById('updateModal');
   if (!btn || !modal) return;
@@ -170,37 +299,66 @@ function initUpdateModal(defaultVersion = '1.0.0') {
   const closeBtn = document.getElementById('updClose');
   const closeX = document.getElementById('updCloseX');
   const CACHE_KEY = 'prisvest-upd-check';
+  const SEEN_KEY = 'prisvest-upd-seen';
   let lastInfo = null;
   let isChecking = false;
   let isApplying = false;
   if (lbl) lbl.textContent = `v${defaultVersion}`;
 
-  const renderInfo = (info) => {
+  const markSeen = () => {
+    if (lastInfo && lastInfo.has_update && lastInfo.latest) {
+      try { localStorage.setItem(SEEN_KEY, String(lastInfo.latest)); } catch (e) {}
+    }
+  };
+  const closeUpdateModal = () => {
+    modal.hidden = true;
+    markSeen();
+  };
+
+  const renderInfo = (info, { allowAutoOpen = false } = {}) => {
     lastInfo = info;
     if (dot) dot.hidden = !(info && info.has_update);
     if (lbl && info && info.has_update) lbl.textContent = `新版 v${info.latest}`;
     else if (lbl) lbl.textContent = `v${(info && info.current) || defaultVersion}`;
     if (!info) return;
-    if (linkEl && info.release_url) linkEl.href = info.release_url;
+    if (linkEl && info.release_url && /^https:\/\//i.test(String(info.release_url))) linkEl.href = info.release_url;
+    else if (linkEl) linkEl.href = 'https://github.com/Janus-T0/Prisvest/releases';
     if (linkEl) linkEl.hidden = !!(info && (info.no_release || info.status === 'no_release'));
     if (!info.ok) {
       metaEl.innerHTML = `当前版本：<b>v${esc(info.current || defaultVersion)}</b><br>检查失败：${esc(info.err || info.message || '网络异常')}`;
       notesEl.hidden = true;
+      notesEl.removeAttribute('data-no-i18n');
       applyBtn.hidden = true;
+      closeBtn.textContent = '关闭';
       return;
     }
     if (info.has_update) {
       const tip = info.frozen ? '点击「立即更新并重启」将下载安装包、校验 SHA256 并原地升级（保留全部个人数据）。' : '当前为源码模式，请使用 git pull 更新。';
       metaEl.innerHTML = `当前版本：<b>v${esc(info.current)}</b> → 最新版本：<b>v${esc(info.latest)}</b><br>${esc(tip)}`;
-      notesEl.textContent = info.notes || '无更新说明';
+      const hasNotes = !!(info.notes && String(info.notes).trim());
+      if (hasNotes) notesEl.setAttribute('data-no-i18n', '');
+      else notesEl.removeAttribute('data-no-i18n');
+      notesEl.innerHTML = renderReleaseNotes(info.notes);
       notesEl.hidden = false;
       applyBtn.hidden = !(info.frozen && info.download_url && info.sha_url);
       applyBtn.disabled = false;
       applyBtn.textContent = '立即更新并重启';
+      closeBtn.textContent = '暂不更新';
+      if (allowAutoOpen && info.latest && modal.hidden) {
+        let seen = '';
+        try { seen = localStorage.getItem(SEEN_KEY) || ''; } catch (e) {}
+        const anyOpen = document.querySelectorAll && [...document.querySelectorAll('.modal')].some(m => !m.hidden);
+        if (seen !== String(info.latest) && !anyOpen) {
+          modal.hidden = false;
+          markSeen();
+        }
+      }
     } else {
       metaEl.innerHTML = `当前版本：<b>v${esc(info.current || defaultVersion)}</b><br>${esc(info.message || '当前已是最新版本')}`;
       notesEl.hidden = true;
+      notesEl.removeAttribute('data-no-i18n');
       applyBtn.hidden = true;
+      closeBtn.textContent = '关闭';
     }
   };
 
@@ -212,8 +370,10 @@ function initUpdateModal(defaultVersion = '1.0.0') {
     try {
       const res = await fetch('/api/update/check' + (force ? '?force=1' : ''));
       const info = await res.json();
-      try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(info)); } catch (e) {}
-      if (!isApplying) renderInfo(info);
+      if (info && info.ok) {
+        try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(info)); } catch (e) {}
+      }
+      if (!isApplying) renderInfo(info, { allowAutoOpen: !force });
     } catch (err) {
       if (!isApplying) renderInfo({ ok: false, current: defaultVersion, err: err.message || String(err) });
     } finally {
@@ -229,9 +389,12 @@ function initUpdateModal(defaultVersion = '1.0.0') {
     else runCheck(false);
   });
   recheckBtn.addEventListener('click', () => runCheck(true));
-  closeBtn.addEventListener('click', () => { modal.hidden = true; });
-  if (closeX) closeX.addEventListener('click', () => { modal.hidden = true; });
-  registerModalEsc(modal, 45);
+  closeBtn.addEventListener('click', closeUpdateModal);
+  if (closeX) closeX.addEventListener('click', closeUpdateModal);
+  registerEscHandler(() => {
+    if (!modal.hidden) { closeUpdateModal(); return true; }
+    return false;
+  }, 45);
 
   applyBtn.addEventListener('click', async () => {
     if (isApplying) return;
@@ -256,7 +419,7 @@ function initUpdateModal(defaultVersion = '1.0.0') {
 
   try {
     const cached = sessionStorage.getItem(CACHE_KEY);
-    if (cached) renderInfo(JSON.parse(cached));
+    if (cached) renderInfo(JSON.parse(cached), { allowAutoOpen: true });
     else setTimeout(() => runCheck(false), 2500);
   } catch (e) {
     setTimeout(() => runCheck(false), 2500);
@@ -347,8 +510,8 @@ function initBackupModal(onRestored) {
       const ok = await uiConfirm(
         `确定从「${file.name}」恢复本地数据？\n\n` +
         '• 按文件覆盖投资配置、分类规则与备份内包含的月份账单\n' +
-        '• 不会删除备份之外本机新增的其他月份账单\n' +
-        '• 覆盖前会自动备份现有文件到本机 backups 目录\n' +
+        '• 若备份包含账单数据，本机多余的旧月份账单会被移出以保持精确一致\n' +
+        '• 覆盖前会自动备份现有文件到 %LOCALAPPDATA%\\FinanceModel\\backups\n' +
         '• 本机邮箱授权码与账单密码会完整保留（新机无邮箱配置时自动还原账号外壳）',
         { title: '恢复本地备份', okText: '确认恢复' }
       );
@@ -394,7 +557,7 @@ function syncThemeBtn() {
   if (!btn) return;
   const dark = isDark();
   const lbl = btn.querySelector('.btn-label');
-  if (lbl) lbl.textContent = dark ? '浅色' : '深色';
+  if (lbl) lbl.textContent = _uiTr(dark ? '浅色' : '深色');
   const ico = btn.querySelector('.ico-theme');
   if (ico) ico.innerHTML = dark
     ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>'
@@ -758,16 +921,38 @@ syncThemeBtn();
             '<div class="as-row-main"><b>外观主题</b><span class="as-hint">跟随系统或固定浅色/深色</span></div>' +
             '<div class="as-seg" id="asThemeSeg"><button type="button" data-theme-opt="system">跟随系统</button><button type="button" data-theme-opt="light">浅色</button><button type="button" data-theme-opt="dark">深色</button></div>' +
           '</div>' +
+          '<div class="as-row">' +
+            '<div class="as-row-main"><b>界面语言</b><span class="as-hint">切换界面显示语言（中文 / English）</span></div>' +
+            '<div class="as-seg" id="asLangSeg" data-no-i18n><button type="button" data-lang-opt="en">English</button><button type="button" data-lang-opt="zh-CN">简体中文</button></div>' +
+          '</div>' +
+          '<div class="as-row">' +
+            '<div class="as-row-main"><b>主显示币种</b><span class="as-hint">切换后自动按汇率折算外币持仓与账单</span></div>' +
+            '<select id="asCurrencySel" class="as-sel" aria-label="主显示币种">' + currencyOptionsHtml(curCode()) + '</select>' +
+          '</div>' +
+          '<details class="as-fx-details" id="asFxDetails">' +
+            '<summary><span>汇率设置</span><small id="asFxMeta">点击查看 / 自定义汇率</small></summary>' +
+            '<div class="as-fx-body">' +
+              '<div class="as-fx-bar">' +
+                '<span class="as-hint" id="asFxStatus">加载中…</span>' +
+                '<button type="button" id="asFxRefreshBtn">刷新汇率</button>' +
+              '</div>' +
+              '<div class="as-fx-grid" id="asFxGrid"></div>' +
+              '<div class="as-fx-foot">' +
+                '<button type="button" id="asFxResetBtn">恢复自动</button>' +
+                '<button type="button" id="asFxSaveBtn" class="primary">保存汇率</button>' +
+              '</div>' +
+            '</div>' +
+          '</details>' +
           '<div class="as-fb">' +
-            '<img class="as-fb-qr" src="/static/img/qq_group.jpg" alt="Prisvest QQ 交流群二维码">' +
+            '<img class="as-fb-qr as-fb-qq" src="/static/img/qq_group.jpg" alt="Prisvest QQ 交流群二维码">' +
             '<div class="as-fb-body">' +
               '<b>问题反馈与交流群</b>' +
-              '<span class="as-fb-num">QQ 群：1137523521</span>' +
+              '<span class="as-fb-num as-fb-qq">QQ 群：1137523521</span>' +
               '<div class="as-fb-acts">' +
-                '<button type="button" id="asCopyQqBtn">复制群号</button>' +
+                '<button type="button" class="as-fb-qq" id="asCopyQqBtn">复制群号</button>' +
                 '<a class="as-fb-link" href="https://github.com/Janus-T0/Prisvest/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>' +
               '</div>' +
-              '<span class="as-hint">请勿在群内发送真实账单原件或个人金额截图。</span>' +
+              '<span class="as-hint as-fb-qq">请勿在群内发送真实账单原件或个人金额截图。</span>' +
             '</div>' +
           '</div>' +
         '</div>' +
@@ -782,6 +967,47 @@ syncThemeBtn();
       const goBtn = modal.querySelector('#asGoInvestBtn');
       const navBtns = [...modal.querySelectorAll('#asNavSeg button[data-order]')];
       const themeBtns = [...modal.querySelectorAll('#asThemeSeg button[data-theme-opt]')];
+      const langBtns = [...modal.querySelectorAll('#asLangSeg button[data-lang-opt]')];
+
+      const curSel = modal.querySelector('#asCurrencySel');
+      const fxDetails = modal.querySelector('#asFxDetails');
+      const fxMeta = modal.querySelector('#asFxMeta');
+      const fxStatus = modal.querySelector('#asFxStatus');
+      const fxGrid = modal.querySelector('#asFxGrid');
+      const fxRefreshBtn = modal.querySelector('#asFxRefreshBtn');
+      const fxResetBtn = modal.querySelector('#asFxResetBtn');
+      const fxSaveBtn = modal.querySelector('#asFxSaveBtn');
+
+      const renderFxState = (st) => {
+        if (!st || !st.ok) return;
+        const base = st.currency || curCode();
+        const upd = (st.fx && st.fx.updated) || '内置参考';
+        const src = (st.fx && st.fx.source) || 'default';
+        const ovCount = base === 'CNY'
+          ? Object.keys((st.fx && st.fx.overrides) || {}).length
+          : Object.keys(((st.fx && st.fx.overrides_to_base) || {})[base] || {}).length;
+        if (fxMeta) fxMeta.textContent = ovCount ? `含 ${ovCount} 项手动覆盖` : `更新于 ${upd}`;
+        if (fxStatus) fxStatus.textContent = `1 单位外币折合 ${base} · ${upd}（${src}${ovCount ? `，含 ${ovCount} 项手动` : ''}）`;
+        const rates = st.rates_to_base || {};
+        if (fxGrid) {
+          fxGrid.innerHTML = CURRENCY_ORDER.filter(c => c !== base).map(c => {
+            const val = rates[c] != null ? rates[c] : '';
+            return `<label class="as-fx-item"><span>1 ${esc(c)} =</span><input type="number" step="0.0001" min="0.000001" data-fx-code="${esc(c)}" value="${esc(String(val))}"><span>${esc(base)}</span></label>`;
+          }).join('');
+        }
+      };
+
+      const loadFxState = async () => {
+        if (fxStatus) fxStatus.textContent = '正在加载汇率…';
+        try {
+          const res = await fetch('/api/fx');
+          const out = await res.json();
+          if (res.ok && out && out.ok) renderFxState(out);
+          else if (fxStatus) fxStatus.textContent = '读取汇率失败';
+        } catch (err) {
+          if (fxStatus) fxStatus.textContent = '读取汇率失败';
+        }
+      };
 
       const syncUI = () => {
         const invOn = window.isInvestEnabled();
@@ -791,8 +1017,103 @@ syncThemeBtn();
         navBtns.forEach(b => b.classList.toggle('on', b.dataset.order === first));
         const curT = getAppThemeMode();
         themeBtns.forEach(b => b.classList.toggle('on', b.dataset.themeOpt === curT));
+        const curL = typeof getLang === 'function' ? getLang() : 'en';
+        langBtns.forEach(b => b.classList.toggle('on', b.dataset.langOpt === curL));
+        if (curSel) curSel.value = curCode();
       };
       modal._syncUI = syncUI;
+
+      if (curSel) curSel.addEventListener('change', async () => {
+        const nextCur = curSel.value;
+        const prevCur = curCode();
+        if (nextCur === prevCur) return;
+        curSel.disabled = true;
+        try {
+          const res = await fetch('/api/preferences', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ currency: nextCur }),
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '保存失败');
+          document.documentElement.setAttribute('data-currency', nextCur);
+          toast(`已切换主币种为 ${nextCur}，正在刷新…`, 1400);
+          setTimeout(() => { location.reload(); }, 250);
+        } catch (err) {
+          curSel.value = prevCur;
+          toast('切换币种失败：' + (err.message || err));
+          curSel.disabled = false;
+        }
+      });
+
+      if (fxDetails) fxDetails.addEventListener('toggle', () => {
+        if (fxDetails.open) loadFxState();
+      });
+
+      if (fxRefreshBtn) fxRefreshBtn.addEventListener('click', async () => {
+        fxRefreshBtn.disabled = true;
+        const oldTxt = fxRefreshBtn.textContent;
+        fxRefreshBtn.textContent = '刷新中…';
+        try {
+          const res = await fetch('/api/fx/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '刷新失败');
+          renderFxState(out);
+          toast('汇率已更新并重新折算');
+        } catch (err) {
+          toast('刷新汇率失败：' + (err.message || err));
+        } finally {
+          fxRefreshBtn.disabled = false;
+          fxRefreshBtn.textContent = oldTxt;
+        }
+      });
+
+      if (fxResetBtn) fxResetBtn.addEventListener('click', async () => {
+        fxResetBtn.disabled = true;
+        try {
+          const res = await fetch('/api/fx/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clear: true }),
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '操作失败');
+          renderFxState(out);
+          toast('已恢复自动汇率');
+        } catch (err) {
+          toast('恢复失败：' + (err.message || err));
+        } finally {
+          fxResetBtn.disabled = false;
+        }
+      });
+
+      if (fxSaveBtn) fxSaveBtn.addEventListener('click', async () => {
+        const overrides = {};
+        if (fxGrid) fxGrid.querySelectorAll('input[data-fx-code]').forEach(inp => {
+          const v = inp.value.trim();
+          const orig = (inp.defaultValue || '').trim();
+          if (v === orig) return;
+          if (v === '') overrides[inp.dataset.fxCode] = '';
+          else overrides[inp.dataset.fxCode] = Number(v);
+        });
+        if (!Object.keys(overrides).length) { toast('未修改任何汇率'); return; }
+        fxSaveBtn.disabled = true;
+        try {
+          const res = await fetch('/api/fx/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ overrides }),
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '保存失败');
+          renderFxState(out);
+          toast('已保存自定义汇率并重算');
+        } catch (err) {
+          toast('保存失败：' + (err.message || err));
+        } finally {
+          fxSaveBtn.disabled = false;
+        }
+      });
 
       invChk.addEventListener('change', async () => {
         const nextVal = !!invChk.checked;
@@ -837,6 +1158,27 @@ syncThemeBtn();
       themeBtns.forEach(b => b.addEventListener('click', () => {
         window.setAppTheme(b.dataset.themeOpt, b);
         themeBtns.forEach(x => x.classList.toggle('on', x === b));
+      }));
+
+      langBtns.forEach(b => b.addEventListener('click', async () => {
+        const nextL = b.dataset.langOpt === 'en' ? 'en' : 'zh-CN';
+        const curL = typeof getLang === 'function' ? getLang() : 'en';
+        if (nextL === curL) return;
+        langBtns.forEach(x => { x.disabled = true; });
+        try {
+          const res = await fetch('/api/preferences', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ language: nextL }),
+          });
+          const out = await res.json();
+          if (!res.ok || !out.ok) throw new Error((out && out.err) || '保存失败');
+          if (typeof setLang === 'function') setLang(nextL);
+          location.reload();
+        } catch (err) {
+          langBtns.forEach(x => { x.disabled = false; });
+          toast('保存失败：' + (err.message || err));
+        }
       }));
 
       const copyQqBtn = modal.querySelector('#asCopyQqBtn');
@@ -919,13 +1261,13 @@ syncThemeBtn();
       if (t === activeTipTarget) return;
       hideTip();
       activeTipTarget = t;
-      const txt = t.getAttribute('data-tip') || '';
+      const txt = _uiTr(t.getAttribute('data-tip') || '');
       if (!txt) return;
       const delay = t.classList && t.classList.contains('help-q') ? 60 : 180;
       tipTimer = setTimeout(() => {
         if (activeTipTarget !== t) return;
         tipEl.textContent = txt;
-        tipEl.classList.toggle('has-money', !(t.classList && t.classList.contains('help-q')) && /[¥元]/.test(txt));
+        tipEl.classList.toggle('has-money', !(t.classList && t.classList.contains('help-q')) && /[¥￥€£元]|(?:HK|NT|US|S|A|C)\$|\$\d|(?:USD|HKD|EUR|GBP|JPY|SGD|AUD|CAD|TWD|CNY)\b/.test(txt));
         tipEl.style.left = '-9999px';
         tipEl.style.top = '-9999px';
         tipEl.classList.add('on');
@@ -937,7 +1279,7 @@ syncThemeBtn();
       if (!t || !t.getBoundingClientRect) return;
       hideTip();
       activeTipTarget = t;
-      const txt = t.getAttribute('data-tip') || '';
+      const txt = _uiTr(t.getAttribute('data-tip') || '');
       if (!txt) return;
       const r = t.getBoundingClientRect();
       tipEl.textContent = txt;
@@ -965,5 +1307,11 @@ syncThemeBtn();
     document.addEventListener('keydown', hideTip, true);
     window.addEventListener('scroll', hideTip, true);
     window.addEventListener('blur', hideTip);
+    document.addEventListener('focusin', e => {
+      const el = e.target;
+      if (el && el.tagName === 'INPUT' && el.type === 'number' && el.value === '0') {
+        try { el.select(); } catch (_) {}
+      }
+    }, true);
   }
 })();

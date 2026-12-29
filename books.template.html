@@ -132,7 +132,7 @@
         <select id="catFilter" aria-label="分类筛选"><option value="">全部分类</option></select>
         <select id="platFilter" aria-label="平台筛选">
           <option value="">全部平台</option>
-          <option>微信支付</option><option>支付宝</option><option>银行卡</option>
+          <option value="微信支付">微信支付</option><option value="支付宝">支付宝</option><option value="银行卡">银行卡</option>
         </select>
         <select id="sortSel" aria-label="排序方式">
           <option value="time">时间：最新优先</option>
@@ -232,6 +232,8 @@
               <option value="163">网易 163 邮箱</option>
               <option value="126">网易 126 邮箱</option>
               <option value="gmail">Gmail</option>
+              <option value="outlook">Outlook / Hotmail</option>
+              <option value="icloud">iCloud Mail</option>
               <option value="custom">自定义 IMAP</option>
             </select>
           </label>
@@ -279,7 +281,8 @@
       <label>日期<input id="mDate" type="date"></label>
       <label>类型<select id="mType"><option value="expense">支出</option><option value="income">收入</option></select></label>
       <label>分类<select id="mCat"></select></label>
-      <label>金额（元）<input id="mAmt" type="number" step="0.01" min="0.01" placeholder="例如 35.50"></label>
+      <label>币种<select id="mCurrency" aria-label="交易币种"></select></label>
+      <label>金额（<span id="mAmtUnit" class="cur-unit">元</span>）<input id="mAmt" type="number" step="0.01" min="0.01" placeholder="例如 35.50"></label>
       <label class="full">商家 / 对方<input id="mMerch" type="text" placeholder="例如 便利店 / AA 聚餐"></label>
       <label class="full">备注（可选）<input id="mNote" type="text" placeholder="可选"></label>
     </div>
@@ -393,7 +396,7 @@
   <div class="box" style="width:min(480px,92vw)">
     <div class="modal-head"><h3>检查更新</h3><button type="button" class="modal-x" id="updCloseX" aria-label="关闭">×</button></div>
     <div class="upd-meta" id="updMeta">正在检查 GitHub Releases…</div>
-    <pre class="upd-notes" id="updNotes" hidden></pre>
+    <div class="upd-notes" id="updNotes" hidden></div>
     <div class="foot" style="flex-wrap:wrap">
       <button id="updRecheck" type="button">重新检查</button>
       <a id="updReleaseLink" href="https://github.com/Janus-T0/Prisvest/releases" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;padding:6px 12px;font-size:12.5px;color:var(--ink2);text-decoration:none;border:1px solid var(--border);border-radius:2px">前往 Release</a>
@@ -437,6 +440,7 @@
   <div class="drawer-body" id="drawerBody"></div>
 </aside>
 
+<script src="/static/js/i18n.js"></script>
 <script src="/static/js/common.js"></script>
 <script src="/static/js/books_core.js"></script>
 <script src="/static/js/books_charts.js"></script>

@@ -19,6 +19,7 @@
     scene: 'full',      // 'books_only' | 'full'
     navFirst: 'invest', // 'invest' | 'books'
     goalMode: 'none',   // 'none' | 'custom' | 'fire'
+    currency: typeof curCode === 'function' ? curCode() : 'CNY',
     step: 1,
     statusLoaded: false,
     uploadToken: '',
@@ -28,7 +29,17 @@
   };
 
   const getSteps = () => (state.scene === 'books_only' ? [1, 2] : [1, 2, 3, 4]);
-  const fmtYen = v => '¥' + Math.round(Number(v) || 0).toLocaleString('zh-CN');
+  const fmtYen = v => (typeof fmtMoney0 === 'function' ? fmtMoney0(v, state.currency) : ('¥' + Math.round(Number(v) || 0).toLocaleString('zh-CN')));
+
+  const wlCurSel = document.getElementById('wlCurrency');
+  if (wlCurSel && typeof currencyOptionsHtml === 'function') {
+    wlCurSel.innerHTML = currencyOptionsHtml(state.currency);
+    wlCurSel.addEventListener('change', () => {
+      state.currency = wlCurSel.value || 'CNY';
+      document.documentElement.setAttribute('data-currency', state.currency);
+      if (typeof applyCurrencyUnits === 'function') applyCurrencyUnits();
+    });
+  }
 
   /* ---- 主题选择（直接复用 common.js 的 THEME_KEY 与 setAppTheme） ---- */
   const themeBtns = [...document.querySelectorAll('#wlThemeSeg button[data-theme-opt]')];
@@ -41,6 +52,66 @@
     themeBtns.forEach(x => x.classList.toggle('on', x === b));
   }));
   syncThemeSeg();
+
+  const wlLangWrap = document.getElementById('wlLangWrap');
+  const wlLangMenu = document.getElementById('wlLangMenu');
+  const wlLangBtn = document.getElementById('wlLangBtn');
+  const wlLangLbl = document.getElementById('wlLangLbl');
+  const wlLangOpts = wlLangMenu ? [...wlLangMenu.querySelectorAll('.wl-lang-opt[data-lang-opt]')] : [];
+  const syncLangMenu = () => {
+    const cur = (typeof getLang === 'function') ? getLang() : 'en';
+    if (wlLangLbl) wlLangLbl.textContent = cur === 'zh-CN' ? '语言' : 'Language';
+    if (wlLangBtn) wlLangBtn.setAttribute('aria-label', cur === 'zh-CN' ? '语言' : 'Language');
+    wlLangOpts.forEach(opt => {
+      const on = opt.dataset.langOpt === cur;
+      opt.classList.toggle('on', on);
+      opt.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  };
+  const setLangMenuOpen = open => {
+    if (!wlLangMenu || !wlLangBtn) return;
+    wlLangMenu.hidden = !open;
+    wlLangBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  if (wlLangBtn && wlLangMenu) {
+    syncLangMenu();
+    wlLangBtn.addEventListener('click', e => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      setLangMenuOpen(wlLangMenu.hidden);
+    });
+    wlLangOpts.forEach(opt => opt.addEventListener('click', e => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      const next = opt.dataset.langOpt === 'zh-CN' ? 'zh-CN' : 'en';
+      const cur = (typeof getLang === 'function') ? getLang() : 'en';
+      if (next !== cur && typeof setLang === 'function') {
+        setLang(next);
+        syncLangMenu();
+        const curSel = document.getElementById('wlCurrency');
+        if (curSel && typeof currencyOptionsHtml === 'function') {
+          const prev = curSel.value || state.currency || 'CNY';
+          curSel.innerHTML = currencyOptionsHtml(prev);
+          curSel.value = prev;
+        }
+        if (typeof applyCurrencyUnits === 'function') applyCurrencyUnits();
+        if (!wizEl.hidden) renderStep();
+      } else {
+        syncLangMenu();
+      }
+      setLangMenuOpen(false);
+    }));
+    document.addEventListener('click', e => {
+      if (wlLangMenu.hidden) return;
+      if (wlLangWrap && typeof wlLangWrap.contains === 'function' && e && e.target && wlLangWrap.contains(e.target)) return;
+      setLangMenuOpen(false);
+    });
+    if (typeof registerEscHandler === 'function') {
+      registerEscHandler(() => {
+        if (wlLangMenu.hidden) return false;
+        setLangMenuOpen(false);
+        return true;
+      });
+    }
+  }
 
   /* ---- 画面 0 按钮 ---- */
   document.getElementById('wlStartBtn').addEventListener('click', () => {
@@ -65,7 +136,7 @@
       const res = await fetch('/api/welcome/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'skip' }),
+        body: JSON.stringify({ mode: 'skip', language: typeof getLang === 'function' ? getLang() : 'en' }),
       });
       const out = await res.json();
       if (!res.ok || !out.ok) throw new Error((out && out.err) || '初始化失败');
@@ -337,9 +408,11 @@
     const row = document.createElement('div');
     row.className = 'wl-hold-grid wl-hold-row';
     const cat = preset.category || 'equity';
+    const rowCur = preset.currency || state.currency || 'CNY';
+    const curOpts = typeof currencyShortOptionsHtml === 'function' ? currencyShortOptionsHtml(rowCur) : '<option value="CNY">CNY</option>';
     row.innerHTML = `
       <button type="button" class="wl-del-btn" aria-label="删除行" title="删除">×</button>
-      <input type="text" class="h-code" maxlength="6" placeholder="000311" value="${esc(preset.fund_code || '')}">
+      <input type="text" class="h-code" maxlength="16" placeholder="000311 / VOO" value="${esc(preset.fund_code || '')}">
       <input type="text" class="h-name" maxlength="60" placeholder="基金/资产名称" value="${esc(preset.name || '')}">
       <select class="h-cat" aria-label="资产类别">
         <option value="equity"${cat === 'equity' ? ' selected' : ''}>权益</option>
@@ -348,6 +421,7 @@
         <option value="cash"${cat === 'cash' ? ' selected' : ''}>现金</option>
         <option value="other"${cat === 'other' ? ' selected' : ''}>其他</option>
       </select>
+      <select class="h-cur" aria-label="资产币种">${curOpts}</select>
       <input type="number" class="h-val r" min="0" step="0.01" placeholder="0" value="${preset.value != null ? esc(preset.value) : ''}">
       <input type="number" class="h-cost r" min="0" step="0.01" placeholder="同当前" value="${preset.cost != null ? esc(preset.cost) : ''}">
       <input type="number" class="h-dca r" min="0" step="10" placeholder="0" value="${preset.monthly_dca != null ? esc(preset.monthly_dca) : ''}">
@@ -360,21 +434,39 @@
     const codeInp = row.querySelector('.h-code');
     const nameInp = row.querySelector('.h-name');
     const catSel = row.querySelector('.h-cat');
+    const curSel = row.querySelector('.h-cur');
     const feeInp = row.querySelector('.h-fee');
+    const basePh = nameInp.placeholder;
     let lookupTimer = 0;
-    let lastCode = '';
+    let reqSeq = 0;
+    let curManual = false;
+    if (curSel) curSel.addEventListener('change', () => { curManual = true; });
+    const normCode = v => (typeof normalizeAssetCode === 'function' ? normalizeAssetCode(v) : String(v || '').trim().toUpperCase());
+    const validCode = v => (typeof isValidAssetCode === 'function' ? isValidAssetCode(v) : /^\d{6}$/.test(v));
+    let lastCode = normCode(preset.fund_code || '');
+    let autoName = lastCode ? String(preset.name || '').trim() : '';
     let autoFee = feeInp ? feeInp.value.trim() : '';
     const lookupFund = () => {
-      const code = (codeInp.value || '').trim();
-      if (!/^\d{6}$/.test(code) || code === lastCode) return;
+      const code = normCode(codeInp.value);
+      if (!validCode(code) || code === lastCode) return;
       lastCode = code;
+      const seq = ++reqSeq;
+      if (!nameInp.value.trim()) nameInp.placeholder = typeof tr === 'function' ? tr('查询中…') : '查询中…';
       fetch('/api/fund_info?code=' + encodeURIComponent(code))
         .then(r => r.json())
         .then(out => {
+          if (seq !== reqSeq) return;
+          nameInp.placeholder = basePh;
           if (!out || !out.ok || !out.info) return;
-          if (!nameInp.value.trim() && out.info.name) nameInp.value = out.info.name;
+          if ((!nameInp.value.trim() || nameInp.value.trim() === autoName) && out.info.name) {
+            nameInp.value = out.info.name;
+            autoName = out.info.name;
+          }
           if (out.info.category && ['equity', 'bond', 'gold', 'cash', 'other'].includes(out.info.category)) {
             catSel.value = out.info.category;
+          }
+          if (curSel && !curManual && out.info.currency) {
+            curSel.value = out.info.currency;
           }
           if (feeInp && out.info.fee_rate_pct != null) {
             const curF = feeInp.value.trim();
@@ -384,11 +476,29 @@
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (seq === reqSeq) nameInp.placeholder = basePh;
+        });
     };
     codeInp.addEventListener('input', () => {
       clearTimeout(lookupTimer);
-      lookupTimer = setTimeout(lookupFund, 320);
+      const code = normCode(codeInp.value);
+      if (code !== lastCode) {
+        reqSeq++;
+        nameInp.placeholder = basePh;
+        if (autoName && nameInp.value.trim() === autoName) {
+          nameInp.value = '';
+          autoName = '';
+        }
+        if (feeInp && autoFee && feeInp.value.trim() === autoFee) {
+          feeInp.value = '';
+          autoFee = '';
+        }
+        lastCode = '';
+      }
+      if (validCode(code)) {
+        lookupTimer = setTimeout(lookupFund, /^\d{6}$/.test(code) ? 250 : 500);
+      }
     });
     codeInp.addEventListener('blur', lookupFund);
     holdRowsEl.appendChild(row);
@@ -403,7 +513,7 @@
     const rows = [...holdRowsEl.querySelectorAll('.wl-hold-row')];
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      const code = (r.querySelector('.h-code').value || '').trim();
+      const code = typeof normalizeAssetCode === 'function' ? normalizeAssetCode(r.querySelector('.h-code').value) : (r.querySelector('.h-code').value || '').trim().toUpperCase();
       const name = (r.querySelector('.h-name').value || '').trim();
       const cat = r.querySelector('.h-cat').value || 'equity';
       const valRaw = r.querySelector('.h-val').value;
@@ -416,8 +526,9 @@
         if (seenNames.has(name)) throw new Error(`持仓名称重复：${name}`);
         seenNames.add(name);
         if (code) {
-          if (!/^\d{6}$/.test(code)) throw new Error(`基金代码格式无效：${code}（需 6 位数字）`);
-          if (seenCodes.has(code)) throw new Error(`基金代码重复：${code}`);
+          const valid = typeof isValidAssetCode === 'function' ? isValidAssetCode(code) : /^\d{6}$/.test(code);
+          if (!valid) throw new Error(`代码格式无效：${code}（需 6 位基金代码或股票/ETF 代码）`);
+          if (seenCodes.has(code)) throw new Error(`代码重复：${code}`);
           seenCodes.add(code);
         }
       }
@@ -431,10 +542,12 @@
       if (validate && feePct !== null && (!Number.isFinite(feePct) || feePct < 0 || feePct >= 10)) {
         throw new Error(`${name} 的申购费率须在 0%–10% 之间`);
       }
+      const curSel = r.querySelector('.h-cur');
       const item = {
         fund_code: code,
         name,
         category: cat,
+        currency: (curSel && curSel.value) || state.currency || 'CNY',
         value: Number.isFinite(val) ? val : 0,
         cost: cost !== null && Number.isFinite(cost) ? cost : '',
         monthly_dca: Number.isFinite(dca) ? dca : 0,
@@ -466,9 +579,9 @@
   allocIds.forEach(id => document.getElementById(id).addEventListener('input', syncAllocSum));
   document.getElementById('wlAllocDefaultBtn').addEventListener('click', () => {
     document.getElementById('wlAllocEq').value = 60;
-    document.getElementById('wlAllocBond').value = 40;
-    document.getElementById('wlAllocGold').value = 0;
-    document.getElementById('wlAllocCash').value = 0;
+    document.getElementById('wlAllocBond').value = 20;
+    document.getElementById('wlAllocGold').value = 10;
+    document.getElementById('wlAllocCash').value = 10;
     document.getElementById('wlAllocOther').value = 0;
     syncAllocSum();
   });
@@ -477,7 +590,26 @@
     const cash = Number(document.getElementById('wlCash').value || 0) || 0;
     const debt = Number(document.getElementById('wlDebt').value || 0) || 0;
     const holds = readHoldings(false);
-    const dcaSum = holds.reduce((s, a) => s + (Number(a.monthly_dca) || 0), 0);
+    const dcaByCur = new Map();
+    holds.forEach(a => {
+      const amt = Number(a.monthly_dca) || 0;
+      if (amt <= 0) return;
+      const cur = String(a.currency || state.currency || 'CNY').toUpperCase();
+      dcaByCur.set(cur, (dcaByCur.get(cur) || 0) + amt);
+    });
+    let dcaTxt;
+    if (dcaByCur.size === 0) {
+      dcaTxt = fmtYen(0);
+    } else if (dcaByCur.size === 1) {
+      const [[cur, amt]] = [...dcaByCur.entries()];
+      const loc = (typeof isEn === 'function' && isEn()) ? 'en-US' : 'zh-CN';
+      dcaTxt = cur === (state.currency || 'CNY').toUpperCase()
+        ? fmtYen(amt)
+        : `${cur} ${Math.round(amt).toLocaleString(loc)}`;
+    } else {
+      const loc = (typeof isEn === 'function' && isEn()) ? 'en-US' : 'zh-CN';
+      dcaTxt = [...dcaByCur.entries()].map(([cur, amt]) => `${cur} ${Math.round(amt).toLocaleString(loc)}`).join(' + ');
+    }
     const gTxt = state.goalMode === 'fire'
       ? 'FIRE 自由'
       : (state.goalMode === 'custom' ? (document.getElementById('wlGoalName').value.trim() || '自定义目标') : '关闭（极简）');
@@ -486,7 +618,7 @@
       ['初始现金 / 应急金', fmtYen(cash)],
       ['当前负债', fmtYen(debt)],
       ['持仓数量', `${holds.length} 项`],
-      ['月定投合计', fmtYen(dcaSum)],
+      ['月定投合计', dcaTxt],
       ['目标模式', gTxt],
       ['默认首页', homeTxt],
     ].map(([k, v]) => `<div class="wl-sum-item"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('');
@@ -537,7 +669,7 @@
   const submitWizard = async (opts = {}) => {
     if (state.submitting) return;
     const isBooksOnly = state.scene === 'books_only';
-    const payload = { mode: isBooksOnly ? 'books_only' : 'full' };
+    const payload = { mode: isBooksOnly ? 'books_only' : 'full', currency: state.currency || 'CNY', language: typeof getLang === 'function' ? getLang() : 'en' };
     if (!opts.skipBooksFields) {
       const caVal = document.getElementById('wlCoreAlert').value;
       if (caVal !== '') payload.core_spend_alert_monthly = Number(caVal);
@@ -566,7 +698,7 @@
         return;
       }
       if (opts.skipAlloc) {
-        payload.allocation = { equity: 60, bond: 40, gold: 0, cash: 0, other: 0 };
+        payload.allocation = { equity: 60, bond: 20, gold: 10, cash: 10, other: 0 };
         payload.dca_day = 1;
       } else {
         if (!syncAllocSum()) {

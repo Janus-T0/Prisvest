@@ -399,7 +399,7 @@ def restore_sanitized_backup_zip(zip_bytes, root_dir, ledger_mod=None, backup_ba
                     mc = getattr(ledger_mod, "_MONTH_CACHE", None)
                     if isinstance(mc, dict):
                         mc.clear()
-                    for cache_name in ("_RULES_CACHE", "_TREND_CACHE"):
+                    for cache_name in ("_RULES_CACHE", "_TREND_CACHE", "_FX_CFG_CACHE"):
                         c = getattr(ledger_mod, cache_name, None)
                         if isinstance(c, dict):
                             c["key"] = None
@@ -421,7 +421,7 @@ def restore_sanitized_backup_zip(zip_bytes, root_dir, ledger_mod=None, backup_ba
                 try:
                     cur_mc = json.loads(target_mail_cfg.read_text(encoding="utf-8"))
                     if isinstance(cur_mc, dict):
-                        has_local_accounts = bool(cur_mc.get("accounts") or [])
+                        has_local_accounts = bool((cur_mc.get("accounts") or []) or cur_mc.get("email") or cur_mc.get("secret_dpapi"))
                         if isinstance(cur_mc.get("sender_passwords"), dict):
                             existing_sender_passwords = cur_mc["sender_passwords"]
                 except Exception:
@@ -523,7 +523,7 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
                 "ok": True,
                 "coverage": ledger.coverage(12),
                 "recurring": ledger.detect_recurring(12),
-                "budgets": (ledger.load_rules().get("monthly_budgets") or {}),
+                "budgets": ledger._budgets_for_base(ledger._load_rules_cached(), *ledger._fx_context()),
             })
         except Exception as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 500)
@@ -549,6 +549,9 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
             handler.send_header("Content-Disposition", f'attachment; filename="{fname}"')
             handler.send_header("Content-Length", str(len(zip_bytes)))
             handler.send_header("Cache-Control", "no-store")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.send_header("X-Frame-Options", "DENY")
+            handler.send_header("Connection", "close")
             handler.end_headers()
             handler.wfile.write(zip_bytes)
         except Exception as e:
@@ -558,7 +561,7 @@ def handle_get(handler, path, parsed, ledger, data_path, get_sidebar_badges, mai
     return False
 
 
-def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=None, mail_sync=None, ensure_initialized=None):
+def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=None, mail_sync=None, ensure_initialized=None, data_path=None):
     if path == "/api/books/txn":
         if ledger is None:
             handler._json({"ok": False, "err": "记账模块未加载"}, 500)
@@ -597,6 +600,7 @@ def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=Non
                 desc=req.get("desc", ""),
                 note=req.get("note", ""),
                 pay=req.get("pay", "手动记账"),
+                currency=req.get("currency"),
             )
             if out.get("ok"):
                 sync_cashflow_actual()
@@ -789,7 +793,7 @@ def handle_post(handler, path, body, ledger, sync_cashflow_actual, data_lock=Non
 
     if path == "/api/backup/restore":
         try:
-            root_dir = Path(ledger.BASE).parent if ledger is not None else Path(__file__).resolve().parent.parent
+            root_dir = Path(ledger.BASE).parent if ledger is not None else (Path(data_path).parent if data_path else Path(__file__).resolve().parent.parent)
             mail_cfg_p = mail_sync.config_path() if mail_sync is not None and hasattr(mail_sync, "config_path") else None
             out = restore_sanitized_backup_zip(body, root_dir, ledger_mod=ledger, data_lock=data_lock, mail_cfg_path=mail_cfg_p)
             if any(a.startswith("记账/") for a in (out.get("restored") or [])):

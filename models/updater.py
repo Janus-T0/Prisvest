@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 GITHUB_REPO = "Janus-T0/Prisvest"
 ASSET_NAME = "Prisvest-win64.zip"
 SHA_ASSET_NAME = "Prisvest-win64.zip.sha256"

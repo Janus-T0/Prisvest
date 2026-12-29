@@ -659,6 +659,15 @@ class MailSyncTest(unittest.TestCase):
             )
         self.assertEqual(fake.selected, ('"[Gmail]/All Mail"', True))
 
+    def test_outlook_icloud_presets_and_english_mail_keywords(self):
+        for pid in ("outlook", "icloud"):
+            self.assertIn(pid, mail_sync.PROVIDER_PRESETS)
+            p = mail_sync.PROVIDER_PRESETS[pid]
+            self.assertEqual(p["imap_port"], 993)
+            self.assertTrue(p["use_ssl"])
+        self.assertTrue(mail_sync._is_bill_candidate("statements@chase.com", "Monthly Statement"))
+        self.assertFalse(mail_sync._is_bill_candidate("security@chase.com", "Your verification code"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,36 @@ def fund(name, key, code, shares, nav, cost, pending=0, **extra):
 
 
 class FinanceCoreTest(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+        import serve_dashboard as _srv
+        self._old_um_cfg = copy.deepcopy(um.CFG)
+        self._old_srv_cfg = _srv.CFG
+        self._srv = _srv
+        self._iso_td = tempfile.TemporaryDirectory()
+        iso_cfg = Path(self._iso_td.name) / "config.json"
+        iso_cfg.write_text((MODELS / "config.example.json").read_text(encoding="utf-8"), encoding="utf-8")
+        _srv.CFG = iso_cfg
+        um.CFG = json.loads(iso_cfg.read_text(encoding="utf-8"))
+        try:
+            import ledger as _lg
+            self._old_lg_base = _lg.BASE
+            self._old_lg_fx_cache = dict(_lg._FX_CFG_CACHE)
+            _lg.BASE = Path(self._iso_td.name) / "记账"
+            _lg._FX_CFG_CACHE = {"key": None, "value": ("CNY", {})}
+            self._lg = _lg
+        except Exception:
+            self._lg = None
+
+    def tearDown(self):
+        um.CFG = self._old_um_cfg
+        self._srv.CFG = self._old_srv_cfg
+        if self._lg is not None:
+            self._lg.BASE = self._old_lg_base
+            self._lg._FX_CFG_CACHE = self._old_lg_fx_cache
+        self._iso_td.cleanup()
+
     def test_settle_pending_uses_order_nav_and_keeps_cost(self):
         data = {"assets": [fund("沪深300", "hs300", "110020", 1000, 1.66, 2000,
                                 pending=900, pending_until="2026-12-08")]}
@@ -1394,20 +1424,27 @@ class FinanceCoreTest(unittest.TestCase):
                 return False
 
         rel_json = json.dumps({
-            "tag_name": "v1.1.0",
-            "html_url": "https://github.com/Janus-T0/Prisvest/releases/tag/v1.1.0",
+            "tag_name": "v9.9.0",
+            "html_url": "https://github.com/Janus-T0/Prisvest/releases/tag/v9.9.0",
             "body": "fix bugs",
             "assets": [
-                {"name": updater.ASSET_NAME, "browser_download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v1.1.0/Prisvest-win64.zip"},
-                {"name": updater.SHA_ASSET_NAME, "browser_download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v1.1.0/Prisvest-win64.zip.sha256"},
+                {"name": updater.ASSET_NAME, "browser_download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v9.9.0/Prisvest-win64.zip"},
+                {"name": updater.SHA_ASSET_NAME, "browser_download_url": "https://github.com/Janus-T0/Prisvest/releases/download/v9.9.0/Prisvest-win64.zip.sha256"},
             ],
         }).encode("utf-8")
         with mock.patch("urllib.request.urlopen", return_value=_FakeResp(rel_json)):
             info = updater.check_update(repo="Janus-T0/Prisvest", force=True)
         self.assertTrue(info["ok"])
         self.assertTrue(info["has_update"])
-        self.assertEqual(info["latest"], "1.1.0")
+        self.assertEqual(info["latest"], "9.9.0")
         self.assertTrue(info["download_url"].startswith("https://github.com/"))
+
+        # Ensure CHANGELOG.md contains a non-empty section for the current APP_VERSION
+        import re as _re
+        cl_text = (MODELS.parent / "CHANGELOG.md").read_text(encoding="utf-8")
+        cl_m = _re.search(rf"^##\s+\[v{_re.escape(updater.APP_VERSION)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", cl_text, _re.S | _re.M)
+        self.assertIsNotNone(cl_m, f"CHANGELOG.md missing section for v{updater.APP_VERSION}")
+        self.assertTrue(cl_m.group(1).strip())
 
         with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("https://api.github.com", 404, "Not Found", {}, io.BytesIO(b""))):
             info404 = updater.check_update(repo="Janus-T0/Prisvest", force=True)
@@ -2653,6 +2690,506 @@ class FinanceCoreTest(unittest.TestCase):
             rows = safeio.fetch_sp500_otc_limits([("050025", "博时"), ("161125", "易方达")])
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["code"], "161125")
+
+    def test_multi_currency_safeio_fx_and_roundtrip_revaluation(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import safeio
+        import serve_dashboard as sd
+
+        self.assertEqual(safeio.normalize_currency("usd"), "USD")
+        self.assertEqual(safeio.normalize_currency("美元"), "USD")
+        self.assertEqual(safeio.normalize_currency("港币"), "HKD")
+        self.assertEqual(safeio.normalize_currency("RMB"), "CNY")
+        self.assertEqual(safeio.normalize_currency("UNKNOWN_CODE"), "CNY")
+
+        fx_cfg = {"fx": {"rates_to_cny": {"USD": 7.0, "HKD": 0.9}, "overrides": {"USD": 7.2}}}
+        eff = safeio.effective_fx_to_cny(fx_cfg)
+        self.assertAlmostEqual(eff["USD"], 7.2, places=6)
+        self.assertAlmostEqual(eff["HKD"], 0.9, places=6)
+        self.assertAlmostEqual(safeio.convert_amount(100.0, "USD", "CNY", fx_cfg), 720.0, places=2)
+        self.assertAlmostEqual(safeio.convert_amount(720.0, "CNY", "USD", fx_cfg), 100.0, places=2)
+        self.assertAlmostEqual(safeio.convert_amount(100.0, "USD", "HKD", fx_cfg), 800.0, places=2)
+
+        # fetch_fx_rates primary (jsDelivr) and fallback (open.er-api.com)
+        primary_body = json.dumps({"usd": {"cny": 7.1, "hkd": 7.8, "eur": 0.92, "gbp": 0.79, "jpy": 150.0, "sgd": 1.35, "aud": 1.5, "cad": 1.38, "twd": 32.0}}).encode("utf-8")
+        with mock.patch.object(safeio, "_http_read_capped", return_value=primary_body):
+            res = safeio.fetch_fx_rates()
+        self.assertEqual(res["source"], "jsdelivr")
+        self.assertAlmostEqual(res["rates_to_cny"]["USD"], 7.1, places=4)
+        self.assertAlmostEqual(res["rates_to_cny"]["HKD"], 7.1 / 7.8, places=4)
+
+        def _fail_primary(req, timeout=8, max_bytes=2097152):
+            if "jsdelivr" in req.full_url:
+                raise TimeoutError("cdn down")
+            return json.dumps({"rates": {"CNY": 7.2, "HKD": 7.8, "EUR": 0.9, "GBP": 0.8, "JPY": 150.0, "SGD": 1.35, "AUD": 1.5, "CAD": 1.4, "TWD": 32.0}}).encode("utf-8")
+        with mock.patch.object(safeio, "_http_read_capped", side_effect=_fail_primary):
+            res_fb = safeio.fetch_fx_rates()
+        self.assertEqual(res_fb["source"], "er-api")
+        self.assertAlmostEqual(res_fb["rates_to_cny"]["USD"], 7.2, places=4)
+
+        # Lossless round-trip CNY -> USD -> CNY revaluation & fx API helpers
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            data_p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 720.0},
+                "assets": [
+                    {"key": "eq1", "name": "美股指数", "category": "equity", "currency": "USD",
+                     "value": 7200.0, "cost": 7200.0, "orig_value": 1000.0, "orig_cost": 1000.0, "pending": 0.0},
+                    {"key": "cash", "name": "现金", "category": "cash", "currency": "CNY",
+                     "value": 720.0, "cost": 720.0, "orig_value": 720.0, "orig_cost": 720.0, "pending": 0.0},
+                ],
+                "dca": {"day": 1, "items": []},
+                "projection": {"start_age": 30, "end_age": 60},
+                "signal": {"target_pct": 60},
+            }, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "preferences": {"currency": "CNY", "enable_invest": True},
+                "fx": {"rates_to_cny": {"USD": 7.2}},
+                "fi": {"annual_income": 72000.0, "base_spend": 36000.0},
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            try:
+                out_usd = sd.save_preferences({"currency": "USD"})
+                self.assertTrue(out_usd["ok"])
+                d_usd = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(d_usd["assets"][0]["value"], 1000.0, places=2)
+                self.assertAlmostEqual(d_usd["assets"][1]["value"], 100.0, places=2)
+                self.assertAlmostEqual(d_usd["hero"]["debt"], 100.0, places=2)
+
+                out_cny = sd.save_preferences({"currency": "CNY"})
+                self.assertTrue(out_cny["ok"])
+                d_cny = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(d_cny["assets"][0]["value"], 7200.0, places=2)
+                self.assertAlmostEqual(d_cny["assets"][1]["value"], 720.0, places=2)
+                self.assertAlmostEqual(d_cny["hero"]["debt"], 720.0, places=2)
+
+                ov = sd.save_fx_overrides({"overrides": {"USD": 7.5}})
+                self.assertTrue(ov["ok"])
+                self.assertAlmostEqual(sd.get_fx_state()["rates_to_base"]["USD"], 7.5, places=4)
+                self.assertAlmostEqual(sd.get_fx_state()["fx"]["overrides"]["USD"], 7.5, places=4)
+                d_ov = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(d_ov["assets"][0]["value"], 7500.0, places=2)
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+
+    def test_welcome_complete_with_usd_base_and_mixed_holdings(self):
+        import json
+        import tempfile
+        import serve_dashboard as sd
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            rules_p = root / "rules.json"
+            old_d, old_c, old_r = sd.DATA, sd.CFG, sd.ROOT
+            sd.DATA, sd.CFG, sd.ROOT = data_p, cfg_p, root
+            (root / "记账").mkdir()
+            (root / "记账" / "rules.example.json").write_text(json.dumps({"spend_categories": ["餐饮"], "income_categories": ["工资"]}), encoding="utf-8")
+            (root / "models").mkdir()
+            (root / "models" / "config.example.json").write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "monthly": {"base_equity": 0, "bond": 0},
+                "preferences": {"currency": "CNY", "enable_invest": True},
+                "fx": {"rates_to_cny": {"USD": 7.0, "HKD": 0.9}},
+            }), encoding="utf-8")
+            try:
+                res = sd.welcome_complete({
+                    "mode": "full",
+                    "currency": "USD",
+                    "cash": 1000,
+                    "debt": 200,
+                    "assets": [
+                        {"fund_code": "000311", "name": "沪深300", "category": "equity", "currency": "CNY", "value": 7000, "cost": 7000, "monthly_dca": 0},
+                        {"fund_code": "", "name": "US ETF", "category": "equity", "currency": "USD", "value": 500, "cost": 400, "monthly_dca": 0},
+                    ],
+                })
+                self.assertTrue(res["ok"])
+                cfg_out = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_out["preferences"]["currency"], "USD")
+                d_out = json.loads(data_p.read_text(encoding="utf-8"))
+                by_name = {a["name"]: a for a in d_out["assets"]}
+                self.assertAlmostEqual(by_name["US ETF"]["value"], 500.0, places=2)
+                self.assertAlmostEqual(by_name["沪深300"]["orig_value"], 7000.0, places=2)
+                self.assertEqual(by_name["沪深300"]["currency"], "CNY")
+                self.assertGreater(by_name["沪深300"]["value"], 0)
+            finally:
+                sd.DATA, sd.CFG, sd.ROOT = old_d, old_c, old_r
+
+    def test_global_ticker_lookup_history_and_fx_valuation(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import safeio
+        import serve_dashboard as sd
+        import update_market as um
+
+        for good in ("000311", "VOO", "voo", "2800.HK", "BRK-B", "VWRA.L", "510300.SS"):
+            self.assertTrue(safeio.is_valid_asset_code(good), msg=good)
+        for bad in ("000311&x=1", "123", "../VOO", ".HK", "VOO..", "-AAPL"):
+            self.assertFalse(safeio.is_valid_asset_code(bad), msg=bad)
+        self.assertEqual(safeio.normalize_asset_code("voo"), "VOO")
+        self.assertEqual(safeio.normalize_asset_code("000311"), "000311")
+        self.assertEqual(safeio.infer_ticker_currency("000311"), "CNY")
+        self.assertEqual(safeio.infer_ticker_currency("VOO"), "USD")
+        self.assertEqual(safeio.infer_ticker_currency("2800.HK"), "HKD")
+        self.assertEqual(safeio.infer_ticker_currency("VWRA.L"), "GBP")
+        self.assertEqual(safeio.infer_ticker_currency("510300.SS"), "CNY")
+
+        yahoo_voo = json.dumps({
+            "chart": {"result": [{
+                "meta": {"symbol": "VOO", "shortName": "Vanguard S&P 500 ETF", "currency": "USD", "instrumentType": "ETF"},
+                "timestamp": [1798122600, 1798468200],
+                "indicators": {"quote": [{"close": [500.0, 505.0]}]},
+            }]}
+        }).encode("utf-8")
+        with mock.patch.object(safeio, "_http_read_capped", return_value=yahoo_voo):
+            info = safeio.fetch_fund_info("voo")
+            self.assertEqual(info["code"], "VOO")
+            self.assertEqual(info["currency"], "USD")
+            self.assertEqual(info["category"], "equity")
+            self.assertEqual(info["index"], "usINX")
+            hist = safeio.fetch_fund_lsjz("VOO")
+            self.assertEqual(len(hist), 2)
+            self.assertAlmostEqual(hist[-1][1], 505.0, places=2)
+
+        # UK GBp pence must scale by 0.01 to GBP
+        yahoo_gbp = json.dumps({
+            "chart": {"result": [{
+                "meta": {"symbol": "CSPX.L", "shortName": "iShares Core S&P 500", "currency": "GBp", "instrumentType": "ETF"},
+                "timestamp": [1798468200],
+                "indicators": {"quote": [{"close": [45000.0]}]},
+            }]}
+        }).encode("utf-8")
+        with mock.patch.object(safeio, "_http_read_capped", return_value=yahoo_gbp):
+            uk_info = safeio.fetch_fund_info("CSPX.L")
+            self.assertEqual(uk_info["currency"], "GBP")
+            self.assertEqual(uk_info["index"], "usINX")
+            uk_hist = safeio.fetch_fund_lsjz("CSPX.L")
+            self.assertAlmostEqual(uk_hist[-1][1], 450.0, places=2)
+
+        # Tencent fallback when Yahoo fails
+        def _fake_fb(req, timeout=8, max_bytes=2097152):
+            if "yahoo" in req.full_url:
+                raise TimeoutError("yahoo blocked")
+            if "hk02800" in req.full_url:
+                return ('v_hk02800="100~盈富基金~02800~22.80~22.50' + "~" * 26 + '2026/12/29 14:00:00";').encode("gbk")
+            return ('v_usVOO="200~标普500ETF~VOO.AM~510.00~505.00' + "~" * 26 + '2026-12-28 16:00:00";').encode("gbk")
+        with mock.patch.object(safeio, "_http_read_capped", side_effect=_fake_fb):
+            h_voo = safeio.fetch_fund_lsjz("VOO")
+            self.assertAlmostEqual(h_voo[-1][1], 510.0, places=2)
+            h_hk = safeio.fetch_fund_lsjz("2800.HK")
+            self.assertAlmostEqual(h_hk[-1][1], 22.8, places=2)
+
+        self.assertEqual(safeio.infer_global_asset_index("QQQ", "Invesco QQQ Trust"), "usIXIC")
+        self.assertEqual(safeio.infer_global_asset_index("2800.HK", "Tracker Fund of Hong Kong"), "hkHSI")
+        self.assertEqual(safeio.infer_global_asset_index("510300.SS", ""), "sh000300")
+        self.assertIsNone(safeio.infer_global_asset_index("AAPL", "Apple Inc."))
+        self.assertIsNone(safeio.infer_global_asset_index("BND", "Vanguard Total Bond Market ETF"))
+        self.assertIsNone(safeio.infer_global_asset_index("3033.HK", "CSOP Hang Seng TECH Index ETF"))
+
+        # add_fund + ensure_shares + reconcile with foreign currency ticker VOO while base=CNY
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            data_p.write_text(json.dumps({
+                "hero": {"gjj": 0, "debt": 0},
+                "assets": [{"key": "cash", "name": "现金", "category": "cash", "value": 10000.0}],
+                "dca": {"day": 1, "items": []},
+                "projection": {"start_age": 30, "end_age": 60},
+                "signal": {"target_pct": 60},
+            }, ensure_ascii=False), encoding="utf-8")
+            cfg_p.write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "preferences": {"currency": "CNY", "enable_invest": True},
+                "fx": {"rates_to_cny": {"USD": 7.0}},
+            }, ensure_ascii=False), encoding="utf-8")
+            old_d, old_c = sd.DATA, sd.CFG
+            old_um_cfg = um.CFG
+            sd.DATA, sd.CFG = data_p, cfg_p
+            um.CFG = {"preferences": {"currency": "CNY"}, "fx": {"rates_to_cny": {"USD": 7.0}}}
+            try:
+                with mock.patch.object(sd, "fetch_fund_info", return_value={"name": "Vanguard S&P 500 ETF", "currency": "USD", "category": "equity", "key": "overseas", "index": None, "fee_rate": 0.0, "fee_rate_pct": 0.0}), \
+                     mock.patch.object(sd, "fetch_fund_lsjz", return_value=[("2026-12-27", 500.0), ("2026-12-28", 510.0)]):
+                    sd.calibrate({"mode": "add_fund", "fund_code": "voo", "key": "overseas", "shares": 2, "cost": 1000, "pending": 0, "dca_amount": 0})
+                    d_added = json.loads(data_p.read_text(encoding="utf-8"))
+                    voo = next(x for x in d_added["assets"] if x.get("fund_code") == "VOO")
+                    self.assertEqual(voo["currency"], "USD")
+                    self.assertEqual(voo.get("index"), "usINX")
+                    self.assertAlmostEqual(voo["orig_value"], 1020.0, places=2)
+                    self.assertAlmostEqual(voo["value"], 7140.0, places=2)
+                    self.assertAlmostEqual(voo["orig_cost"], 1000.0, places=2)
+                    self.assertAlmostEqual(voo["cost"], 7000.0, places=2)
+                    self.assertAlmostEqual(voo["yesterday_pnl"], 140.0, places=2)
+
+                    # reconcile updates shares in native USD then converts value back to CNY
+                    sd.calibrate({"mode": "reconcile", "fund_code": "VOO", "shares": 3, "cost": 10500})
+                    d_rc = json.loads(data_p.read_text(encoding="utf-8"))
+                    voo_rc = next(x for x in d_rc["assets"] if x.get("fund_code") == "VOO")
+                    self.assertAlmostEqual(voo_rc["orig_value"], 1530.0, places=2)
+                    self.assertAlmostEqual(voo_rc["value"], 10710.0, places=2)
+                    self.assertAlmostEqual(voo_rc["orig_cost"], 1500.0, places=2)
+
+                # ensure_shares converts CNY value to native USD before dividing by share price
+                d_mig = {"assets": [{"name": "VOO", "key": "fund_VOO", "fund_code": "VOO", "currency": "USD", "value": 7000.0, "pending": 0.0}]}
+                with mock.patch.object(um, "nav_pair", return_value=(500.0, 495.0, "2026-12-28", "2026-12-27")):
+                    um.ensure_shares(d_mig)
+                self.assertAlmostEqual(d_mig["assets"][0]["shares"], 2.0, places=4)
+            finally:
+                sd.DATA, sd.CFG = old_d, old_c
+                um.CFG = old_um_cfg
+
+    def test_language_preference_and_html_injection(self):
+        import json
+        import tempfile
+        import safeio
+        import serve_dashboard as sd
+
+        self.assertEqual(safeio.normalize_preferences({})["language"], "en")
+        self.assertEqual(safeio.normalize_language("en-US"), "en")
+        self.assertEqual(safeio.normalize_language("zh-TW"), "zh-CN")
+        self.assertEqual(safeio.normalize_language("fr-FR"), "en")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_p = root / "data.json"
+            cfg_p = root / "config.json"
+            (root / "models").mkdir()
+            (root / "models" / "config.example.json").write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "monthly": {"base_equity": 0, "bond": 0},
+                "preferences": {"currency": "CNY", "language": "en", "enable_invest": True},
+            }), encoding="utf-8")
+            old_d, old_c, old_r = sd.DATA, sd.CFG, sd.ROOT
+            sd.DATA, sd.CFG, sd.ROOT = data_p, cfg_p, root
+            try:
+                res = sd.welcome_complete({"mode": "skip"})
+                self.assertTrue(res["ok"])
+                cfg_out = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_out["preferences"]["language"], "en")
+
+                html = sd._apply_html_prefs('<!doctype html><html lang="zh-CN"></html>', cfg_out["preferences"])
+                self.assertIn('lang="en"', html)
+                self.assertIn('data-lang="en"', html)
+
+                sd.save_preferences({"language": "zh-CN"})
+                cfg_zh = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_zh["preferences"]["language"], "zh-CN")
+                html_zh = sd._apply_html_prefs('<!doctype html><html lang="zh-CN"></html>', cfg_zh["preferences"])
+                self.assertIn('lang="zh-CN"', html_zh)
+                self.assertIn('data-lang="zh-CN"', html_zh)
+            finally:
+                sd.DATA, sd.CFG, sd.ROOT = old_d, old_c, old_r
+
+    def test_v11_audit_fx_pending_dca_overrides_and_legacy_lang(self):
+        import json
+        import tempfile
+        from datetime import date
+        from unittest import mock
+        import safeio
+        import serve_dashboard as sd
+        import update_market as um
+
+        # Strict API validators reject substring aliases, unknown lang, and bools
+        self.assertEqual(safeio.strict_currency("usd"), "USD")
+        self.assertEqual(safeio.strict_currency("foo美元bar"), "")
+        self.assertEqual(safeio.strict_currency(True), "")
+        self.assertEqual(safeio.strict_language("en-US"), "en")
+        self.assertEqual(safeio.strict_language("fr"), "")
+        self.assertEqual(safeio.strict_language(False), "")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "models").mkdir()
+            data_p = root / "data.json"
+            cfg_p = root / "models" / "config.json"
+            (root / "models" / "config.example.json").write_text(json.dumps({
+                "targets": {"equity_ratio": 0.6},
+                "monthly": {"base_equity": 0, "bond": 0},
+                "preferences": {"currency": "CNY", "enable_invest": True},
+                "fx": {"rates_to_cny": {"USD": 7.0, "EUR": 8.0}},
+            }), encoding="utf-8")
+            old_d, old_c, old_r, old_um_c = sd.DATA, sd.CFG, sd.ROOT, um.CFG
+            sd.DATA, sd.CFG, sd.ROOT = data_p, cfg_p, root
+            um.CFG = {"preferences": {"currency": "CNY"}, "fx": {"rates_to_cny": {"USD": 7.0, "EUR": 8.0}}}
+            try:
+                # 1) Legacy v1.0 config without `language` stays zh-CN
+                cfg_p.write_text(json.dumps({
+                    "targets": {"equity_ratio": 0.6},
+                    "monthly": {"base_equity": 0, "bond": 0},
+                    "preferences": {"currency": "CNY", "enable_invest": True},
+                    "fx": {"rates_to_cny": {"USD": 7.0, "EUR": 8.0}},
+                }), encoding="utf-8")
+                data_p.write_text(json.dumps({"meta": {"as_of": "2026-12-01"}, "hero": {"debt": 0}, "assets": []}), encoding="utf-8")
+                self.assertEqual(sd._current_prefs()["language"], "zh-CN")
+
+                # 2) add_fund(VOO, pending=100 USD) stores base pending=700, orig_pending=100, pending_orders aligned
+                with mock.patch.object(sd, "fetch_fund_info", return_value={"name": "VOO", "currency": "USD", "category": "equity", "key": "overseas", "index": "usINX", "fee_rate": 0.0, "fee_rate_pct": 0.0}), \
+                     mock.patch.object(sd, "fetch_fund_lsjz", return_value=[("2026-12-27", 500.0), ("2026-12-28", 500.0)]):
+                    sd.calibrate({"mode": "add_fund", "fund_code": "VOO", "key": "equity", "currency": "USD", "shares": 2, "cost": 1100, "pending": 100, "dca_amount": 50})
+                d1 = json.loads(data_p.read_text(encoding="utf-8"))
+                voo = next(a for a in d1["assets"] if a.get("fund_code") == "VOO")
+                self.assertAlmostEqual(voo["pending"], 700.0, places=2)
+                self.assertAlmostEqual(voo["orig_pending"], 100.0, places=2)
+                self.assertAlmostEqual(voo["pending_orders"][0]["amount"], 700.0, places=2)
+                self.assertAlmostEqual(voo["pending_orders"][0]["orig_amount"], 100.0, places=2)
+                # DCA item converted from USD 50 -> CNY 350 with orig_amount preserved
+                self.assertAlmostEqual(d1["dca"]["items"][0]["amount"], 350.0, places=2)
+                self.assertAlmostEqual(d1["dca"]["items"][0]["orig_amount"], 50.0, places=2)
+
+                # 3) settle_pending settles in native USD (100/500 = 0.2 shares) and clears orig_pending
+                d1["pending_orders"] = None
+                voo["pending_orders"][0]["until"] = "2020-01-02"
+                voo["pending_orders"][0]["order_date"] = "2020-01-01"
+                with mock.patch.object(um, "nav_since", return_value=(500.0, date(2020, 1, 1))):
+                    um.settle_pending(d1, today=date(2026, 12, 29))
+                self.assertAlmostEqual(voo["shares"], 2.2, places=4)
+                self.assertEqual(voo["pending"], 0)
+                self.assertNotIn("orig_pending", voo)
+                data_p.write_text(json.dumps(d1), encoding="utf-8")
+
+                # 4) setup_init repeated saves preserve orig_pending and do NOT multiply foreign DCA
+                sd.calibrate({"mode": "trade", "fund_code": "VOO", "action": "buy", "amount": 700})
+                for _ in range(2):
+                    sd.setup_init({"assets": [{"name": "VOO", "fund_code": "VOO", "category": "equity", "currency": "USD", "value": 1200, "cost": 1200, "monthly_dca": 50}]})
+                d2 = json.loads(data_p.read_text(encoding="utf-8"))
+                voo2 = next(a for a in d2["assets"] if a.get("fund_code") == "VOO")
+                self.assertAlmostEqual(voo2["orig_pending"], 100.0, places=2)
+                self.assertAlmostEqual(d2["dca"]["items"][0]["amount"], 350.0, places=2)
+
+                # 5) Switch CNY -> USD, edit emergency cash, save FX overrides -> cash MUST NOT revert & EUR unaffected by CNY edit
+                sd.save_preferences({"currency": "USD"})
+                sd.calibrate({"mode": "emergency", "cash": 5000})
+                sd.save_fx_overrides({"overrides": {"CNY": 0.2, "EUR": 1.25}})
+                cfg_ov = json.loads(cfg_p.read_text(encoding="utf-8"))
+                d3 = json.loads(data_p.read_text(encoding="utf-8"))
+                cash3 = next(a for a in d3["assets"] if a.get("category") == "cash")
+                self.assertAlmostEqual(cash3["value"], 5000.0, places=2)
+                self.assertAlmostEqual(cfg_ov["fx"]["overrides_to_base"]["USD"]["CNY"], 0.2, places=4)
+                self.assertAlmostEqual(cfg_ov["fx"]["overrides_to_base"]["USD"]["EUR"], 1.25, places=4)
+                # HKD must remain identical to auto rate (0.855/7.0) after overriding CNY under USD
+                hkd_rate = safeio.fx_rate("HKD", "USD", cfg_ov)
+                self.assertAlmostEqual(hkd_rate, safeio.DEFAULT_FX_TO_CNY["HKD"] / 7.0, places=5)
+
+                # 6) Clearing CNY override when base=USD removes ONLY USD.CNY override, keeping USD.EUR intact
+                sd.save_fx_overrides({"overrides": {"CNY": ""}})
+                cfg_clr = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertNotIn("CNY", (cfg_clr["fx"].get("overrides_to_base") or {}).get("USD", {}))
+                self.assertAlmostEqual(safeio.fx_rate("EUR", "USD", cfg_clr), 1.25, places=4)
+
+                # 7) _ensure_nav divides native value by native nav
+                fake = {"name": "VOO", "fund_code": "VOO", "currency": "USD", "value": 7000.0, "orig_value": 1000.0, "pending": 0.0}
+                d3["assets"].append(fake)
+                data_p.write_text(json.dumps(d3), encoding="utf-8")
+                with mock.patch.object(sd, "fetch_fund_lsjz", return_value=[("2026-12-28", 500.0)]):
+                    # Reset base to CNY for native/base difference check
+                    cfg_clr["preferences"]["currency"] = "CNY"
+                    cfg_p.write_text(json.dumps(cfg_clr), encoding="utf-8")
+                    sd.calibrate({"mode": "trade", "fund_code": "VOO", "action": "sell", "amount": 500})
+
+                # 8) _is_local_request rejects same-site Sec-Fetch-Site and malformed Origin without raising
+                class _FakeReq:
+                    def __init__(self, headers):
+                        self.headers = headers
+                self.assertFalse(sd.Handler._is_local_request(_FakeReq({"Host": "127.0.0.1:8765", "Sec-Fetch-Site": "same-site"})))
+                self.assertFalse(sd.Handler._is_local_request(_FakeReq({"Host": "127.0.0.1:8765", "Origin": "http://[::1"})))
+                self.assertTrue(sd.Handler._is_local_request(_FakeReq({"Host": "127.0.0.1:8765", "Sec-Fetch-Site": "same-origin"})))
+
+                # 9) compute_values infers USD for VOO lacking currency and clears stale nav_index
+                um.CFG = {"preferences": {"currency": "CNY"}, "fx": {"rates_to_cny": {"USD": 7.0}}}
+                d_cv = {"assets": [{"name": "VOO", "key": "overseas", "fund_code": "VOO", "shares": 2.0, "nav": 500.0, "nav_date": "2026-12-27", "nav_index": 5900.0, "cost": 7000.0, "pending": 0}]}
+                with mock.patch.object(um, "nav_index_for", return_value=None):
+                    um.compute_values(d_cv, {"overseas": (510.0, 500.0, "2026-12-28", "2026-12-27")}, {})
+                self.assertEqual(d_cv["assets"][0]["currency"], "USD")
+                self.assertAlmostEqual(d_cv["assets"][0]["value"], 7140.0, places=2)
+                self.assertIsNone(d_cv["assets"][0]["nav_index"])
+
+                # 9b) compute_values skips asset with shares=None instead of zeroing value
+                d_none_sh = {"assets": [{"name": "VOO", "key": "overseas", "fund_code": "VOO", "shares": None, "value": 7000.0, "pending": 0}]}
+                um.compute_values(d_none_sh, {"overseas": (510.0, 500.0, "2026-12-28", "2026-12-27")}, {})
+                self.assertAlmostEqual(d_none_sh["assets"][0]["value"], 7000.0, places=2)
+
+                # 10) revalue_data_for_fx converts pending_orders, dca.items, history, pnl, invalidates fi_mc, keeps hold_pnl aligned
+                d_fx = {
+                    "hero": {"debt": 700.0, "daily_pnl": 7.0},
+                    "assets": [{
+                        "name": "VOO", "key": "overseas", "fund_code": "VOO", "currency": "USD",
+                        "shares": 2.0, "nav": 500.0, "value": 7000.0, "cost": 6300.0, "hold_pnl": 700.0,
+                        "yesterday_pnl": 70.0,
+                        "pending": 700.0, "orig_pending": 100.0,
+                        "pending_orders": [{"amount": 700.0, "orig_amount": 100.0, "order_date": "2026-12-28", "until": "2026-12-29"}],
+                    }],
+                    "dca": {"day": 1, "items": [{"name": "VOO", "fund_code": "VOO", "amount": 350.0, "orig_amount": 50.0}]},
+                    "history": [{"date": "2026-12-28", "net_worth": 6300.0, "fi_base": 7000.0, "debt": 700.0}],
+                    "fi_mc": {"age_p50": 45},
+                    "projection": {"balance": 6300.0, "start_age": 30, "end_age": 55},
+                    "signal": {},
+                }
+                c_usd = {"preferences": {"currency": "USD"}, "fx": {"rates_to_cny": {"USD": 7.0}}, "monthly": {"base_equity": 350.0, "bond": 0.0}, "fi": {"repay_first_year": 7000.0}}
+                safeio.revalue_data_for_fx(d_fx, c_usd, old_base="CNY")
+                a_fx = d_fx["assets"][0]
+                self.assertAlmostEqual(a_fx["pending"], 100.0, places=2)
+                self.assertAlmostEqual(a_fx["pending_orders"][0]["amount"], 100.0, places=2)
+                self.assertAlmostEqual(d_fx["dca"]["items"][0]["amount"], 50.0, places=2)
+                self.assertAlmostEqual(d_fx["history"][0]["net_worth"], 900.0, places=2)
+                self.assertAlmostEqual(a_fx["yesterday_pnl"], 10.0, places=2)
+                self.assertAlmostEqual(d_fx["hero"]["daily_pnl"], 1.0, places=2)
+                self.assertNotIn("fi_mc", d_fx)
+                self.assertAlmostEqual(a_fx["hold_pnl"], round(a_fx["value"] - a_fx["cost"], 2), places=2)
+
+                # 11) revalue_data_for_fx seeds CNY DCA orig_amount when switching CNY -> USD
+                d_cny_dca = {
+                    "hero": {"debt": 0},
+                    "assets": [{"name": "HS300", "key": "hs300", "fund_code": "000311", "value": 7000.0, "cost": 7000.0}],
+                    "dca": {"day": 1, "items": [{"name": "HS300", "fund_code": "000311", "amount": 1000.0}]},
+                }
+                safeio.revalue_data_for_fx(d_cny_dca, {"preferences": {"currency": "USD"}, "fx": {"rates_to_cny": {"USD": 7.0}}}, old_base="CNY")
+                self.assertEqual(d_cny_dca["dca"]["items"][0]["currency"], "CNY")
+                self.assertAlmostEqual(d_cny_dca["dca"]["items"][0]["orig_amount"], 1000.0, places=2)
+                self.assertAlmostEqual(d_cny_dca["dca"]["items"][0]["amount"], 142.86, places=2)
+
+                # 12) calibrate(trade buy) preserves existing value on foreign asset without shares/orig_value
+                cfg_p.write_text(json.dumps({"preferences": {"currency": "CNY"}, "fx": {"rates_to_cny": {"USD": 7.0}}}), encoding="utf-8")
+                data_p.write_text(json.dumps({"hero": {"debt": 0}, "assets": [{"name": "QQQ", "key": "qqq", "fund_code": "QQQ", "value": 7000.0, "cost": 7000.0, "pending": 0}]}), encoding="utf-8")
+                sd.calibrate({"mode": "trade", "fund_code": "QQQ", "action": "buy", "amount": 700.0})
+                d_q = json.loads(data_p.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(d_q["assets"][0]["orig_value"], 1100.0, places=2)
+                self.assertAlmostEqual(d_q["assets"][0]["value"], 7700.0, places=2)
+
+                # 13) save_radars rejects bool thresholds; welcome_complete rejects invalid row currency
+                with self.assertRaises(ValueError):
+                    sd.save_radars({"radars": [], "min_daily": True})
+                with self.assertRaises(ValueError):
+                    sd.welcome_complete({"mode": "full", "currency": "USD", "assets": [{"name": "X", "currency": "BTC", "value": 100}]})
+
+                # 14) v1.0 upgrade with data.json ONLY (no config.json) stays zh-CN
+                cfg_p.unlink(missing_ok=True)
+                self.assertEqual(sd._current_prefs()["language"], "zh-CN")
+                # Fresh install (neither cfg nor data) defaults to en
+                data_p.unlink(missing_ok=True)
+                self.assertEqual(sd._current_prefs()["language"], "en")
+                self.assertIn('data-lang="en"', sd.render_welcome())
+
+                # 15) welcome_complete does NOT double-scale an already-USD config
+                cfg_p.write_text(json.dumps({
+                    "preferences": {"currency": "USD", "language": "en", "custom_goal_amount": 100000},
+                    "fi": {"annual_income": 80000, "base_spend": 40000},
+                    "params": {"core_spend_alert_monthly": 2000},
+                    "fx": {"rates_to_cny": {"USD": 7.0}},
+                }), encoding="utf-8")
+                sd.welcome_complete({"mode": "full", "currency": "USD", "assets": []})
+                cfg_usd2 = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertAlmostEqual(cfg_usd2["fi"]["annual_income"], 80000.0, places=2)
+                self.assertAlmostEqual(cfg_usd2["params"]["core_spend_alert_monthly"], 2000.0, places=2)
+            finally:
+                sd.DATA, sd.CFG, sd.ROOT, um.CFG = old_d, old_c, old_r, old_um_c
 
 
 if __name__ == "__main__":

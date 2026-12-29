@@ -81,10 +81,10 @@ button.on{background:var(--accent-soft);color:var(--accent-text);border-color:co
 .hold-scroll{overflow-x:hidden;margin:0;padding:0}
 .grid .mkt-card{height:0;min-height:100%;overflow:hidden}
 .mkt-card .card-head-row{flex:none}
-.mkt-card .hold-scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;margin:0;padding:0}
+.mkt-card .hold-scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:auto;margin:0;padding:0}
 .mkt-card .hold-head{position:sticky;top:0;z-index:2;background:var(--surface)}
 .mkt-card .note{flex:none;margin-top:10px}
-.hold-row{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,.82fr) minmax(0,.90fr) minmax(0,.76fr) minmax(0,.84fr) minmax(0,.82fr) minmax(0,.94fr);gap:6px;min-width:0;
+.hold-row{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,.82fr) minmax(0,.90fr) minmax(0,.76fr) minmax(0,.84fr) minmax(0,.82fr) minmax(0,.94fr);gap:6px;min-width:560px;
   align-items:center;padding:9px 6px;margin:0;border-bottom:1px solid var(--border);font-size:12.5px;border-radius:var(--r-sm);transition:background .15s var(--ease-out)}
 .hold-row > *{min-width:0}
 .hold-row:not(.hold-head):hover{background:var(--surface2)}
@@ -277,7 +277,7 @@ svg.has-hi .donut-slice:not(.hi):not(:hover){opacity:.48}
 .view-tabs .seg-thumb{top:3px;bottom:3px}
 
 .badges{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-@media(min-width:1100px){.badges{grid-template-columns:repeat(6,1fr)}}
+@media(min-width:1360px){.badges{grid-template-columns:repeat(6,1fr)}}
 @media(max-width:900px){.badges{grid-template-columns:repeat(2,1fr)}}
 .badge{display:grid;grid-template-columns:24px 1fr;grid-template-rows:auto 3px;gap:5px 9px;align-items:center;
   border:1px solid transparent;border-radius:var(--r-ctrl);padding:11px 12px;background:var(--surface2);transition:border-color .16s var(--ease-out)}
@@ -442,7 +442,7 @@ td.num,th.num{text-align:right}
 }
 
 /* ---- What-If 滑块 ---- */
-.whatif{display:grid;grid-template-columns:repeat(3,1fr) auto;gap:10px 14px;align-items:end;
+.whatif{display:grid;grid-template-columns:repeat(2,1fr) auto;gap:10px 14px;align-items:end;
   margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
 .wi-item label{display:flex;justify-content:space-between;font-size:12px;color:var(--ink2);margin-bottom:6px}
 .wi-item label b{color:var(--ink);font-variant-numeric:tabular-nums}
@@ -499,8 +499,10 @@ html.privacy-mode .hold-ret,
 html.privacy-mode #actTitle.has-money,
 html.privacy-mode .act-rows .sig.is-dca .sig-v,
 html.privacy-mode .act-rows .sig.is-dca .sig-a,
-html.privacy-mode #sigNotices .n-txt,
+html.privacy-mode #sigNotices .nmsg,
 html.privacy-mode #allocLegend .pending-tag,
+html.privacy-mode #allocLegend .orig-cur-tag,
+html.privacy-mode #cfEmPreview,
 html.privacy-mode #chartHint,
 html.privacy-mode #postHint,
 html.privacy-mode #postNote,
@@ -599,7 +601,7 @@ html.privacy-mode #sankeyTt{filter:blur(6px);user-select:none;transition:filter 
 #prefsModal .su-sec-title small{margin-left:6px;font-size:12px;font-weight:400;color:var(--ink2)}
 #prefsModal .su-add{height:28px;padding:0 11px;font-size:12px;border-radius:var(--r-sm)}
 #prefsModal .su-table{border:1px solid var(--border);border-radius:var(--r-ctrl);overflow-x:auto;overflow-y:hidden;background:var(--surface2)}
-#prefsModal .su-grid{display:grid;grid-template-columns:26px 84px minmax(118px,1.5fr) 72px minmax(92px,1fr) minmax(92px,1fr) minmax(84px,.9fr) 96px;gap:6px;align-items:center;min-width:702px}
+#prefsModal .su-grid{display:grid;grid-template-columns:26px 80px minmax(112px,1.4fr) 68px 66px minmax(88px,1fr) minmax(88px,1fr) minmax(80px,.85fr) 90px;gap:6px;align-items:center;min-width:768px}
 #prefsModal .su-thead{padding:9px 12px;font-size:12px;color:var(--ink2);border-bottom:1px solid var(--border)}
 #prefsModal .su-thead span{white-space:nowrap}
 #prefsModal .su-rows{display:flex;flex-direction:column}
@@ -687,4 +689,15 @@ html.privacy-mode #sankeyTt{filter:blur(6px);user-select:none;transition:filter 
   .pf-mode-row,.pf-mod-grid,.pf-grid3{grid-template-columns:repeat(2,minmax(0,1fr))}
   .pf-grid5{grid-template-columns:repeat(3,minmax(0,1fr))}
   .radar-grid{grid-template-columns:1fr}
+}
+
+html[data-lang="en"] .rule b{width:92px}
+html[data-lang="en"] .sig-k{width:136px}
+html[data-lang="en"] .act-rows .sig-k{width:auto}
+html[data-lang="en"] .fm-grid{grid-template-columns:82px repeat(5,1fr)}
+html[data-lang="en"] .bars .row{grid-template-columns:116px 1fr 92px}
+html[data-lang="en"] #prefsModal .su-grid{grid-template-columns:26px 86px minmax(112px,1.3fr) 78px 68px minmax(104px,1fr) minmax(118px,1fr) minmax(118px,1fr) 82px;min-width:850px}
+html[data-lang="en"] .radar-cfg-btn[data-active="0"]{display:none}
+@media (max-width:720px){
+  html[data-lang="en"] .bars .row{grid-template-columns:104px 1fr 78px}
 }

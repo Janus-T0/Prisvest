@@ -27,8 +27,10 @@ from safeio import (  # noqa: E402
     atomic_write_json,
     compute_equity_pct,
     compute_lot_yesterday_pnl,
+    convert_amount,
     estimate_asset_value,
     enabled_qdii_radars,
+    fetch_fx_rates,
     file_lock,
     last_scheduled as _shared_last_scheduled,
     evaluate_qdii_radar,
@@ -37,10 +39,17 @@ from safeio import (  # noqa: E402
     fetch_sp500_otc_limits,
     fetch_tencent_quotes,
     format_signal_note,
+    infer_ticker_currency,
+    is_cn_fund_code,
     load_json_with_example,
+    normalize_currency,
+    normalize_fx_config,
+    normalize_preferences,
     parse_iso_date_prefix,
     recompute_fi_derived,
+    revalue_data_for_fx,
 )
+from safeio import _fetch_yahoo_chart
 import market_data  # noqa: E402
 
 _root_env = os.environ.get("FINANCE_ROOT")
@@ -267,16 +276,43 @@ def nav_pair(code, force=False):
     return market_data.fund_nav_pair(code, force=force)
 
 
+_GLOBAL_IDX_YAHOO = {"usINX": "^GSPC", "usIXIC": "^IXIC", "hkHSI": "^HSI"}
+_GLOBAL_IDX_CACHE = {}
+
+
+def _global_index_close_on(idx_code, day_iso):
+    ys = _GLOBAL_IDX_YAHOO.get(idx_code)
+    if not ys or not day_iso:
+        return None
+    with _INDEX_LOCK:
+        rows = _GLOBAL_IDX_CACHE.get(ys)
+    if rows is None:
+        try:
+            rows = _fetch_yahoo_chart(ys, range_s="1mo", timeout=6).get("rows") or []
+        except Exception:
+            rows = []
+        with _INDEX_LOCK:
+            _GLOBAL_IDX_CACHE[ys] = rows
+    best = None
+    for d, v in rows:
+        if d <= day_iso:
+            best = float(v)
+    return best
+
+
 def nav_index_for(asset, day_iso):
     idx = asset.get("index")
     if not idx or not day_iso:
         return None
+    if idx in _GLOBAL_IDX_YAHOO:
+        return _global_index_close_on(idx, day_iso)
     sym = idx[2:] if idx.startswith("sh") else idx
     return index_close_on(sym, day_iso)
 
 
 def ensure_shares(data):
     """一次性迁移：由旧 base_value/base_date 推导 shares，并补齐净值与指数锚点。"""
+    base_cur = normalize_preferences(CFG)["currency"]
     changed = []
     for a in data["assets"]:
         code = a.get("fund_code")
@@ -287,11 +323,19 @@ def ensure_shares(data):
         except Exception as e:
             print(f"  [warn] {a['name']} 净值查询失败，暂不迁移份额: {e}", file=sys.stderr)
             continue
-        pending_v = float(a.get("pending") or 0)
-        if a.get("base_value") is not None:
-            base_v = float(a.get("base_value") or 0)
+        cur = normalize_currency(a.get("currency") or infer_ticker_currency(code))
+        if cur != base_cur:
+            orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(a.get("pending") or 0), base_cur, cur, CFG)
+            if a.get("orig_value") is not None:
+                base_v = max(0.0, float(a["orig_value"]) - orig_pend)
+            else:
+                base_v = convert_amount(max(0.0, float(a.get("value") or 0) - float(a.get("pending") or 0)), base_cur, cur, CFG)
         else:
-            base_v = max(0.0, float(a.get("value") or 0) - pending_v)
+            pending_v = float(a.get("pending") or 0)
+            if a.get("base_value") is not None:
+                base_v = float(a.get("base_value") or 0)
+            else:
+                base_v = max(0.0, float(a.get("value") or 0) - pending_v)
         if base_v > 0 and a.get("base_date"):
             nav_at_base, _ = nav_since(code, a["base_date"])
             shares = round(base_v / nav_at_base, 4) if nav_at_base else 0.0
@@ -301,6 +345,8 @@ def ensure_shares(data):
         a["nav"] = n1
         a["nav_date"] = d1
         a["nav_index"] = nav_index_for(a, d1)
+        if cur != base_cur:
+            a["currency"] = cur
         for k in ("base_value", "base_index", "base_date"):
             a.pop(k, None)
         changed.append((a["name"], shares, n1, d1))
@@ -328,6 +374,11 @@ def estimate_value(a, quotes):
     return estimate_asset_value(a, quotes)
 
 
+def _ensure_shares_nav(data):
+    """兼容调用：预热缺失 shares 的基金净值。"""
+    pass
+
+
 def compute_values(data, states, quotes):
     """按最新净值重算市值、昨日收益与盘中估算。
 
@@ -339,6 +390,7 @@ def compute_values(data, states, quotes):
     混进 12-08；未更新的基金放进 pending 返回，由调用方标注日期。
     返回 {"pnl": float, "date": str|None, "pending": [{"name", "nav_date"}]}。
     """
+    base_cur = normalize_preferences(CFG)["currency"]
     rows = []  # (名称, 净值日, 收益)
     for a in data["assets"]:
         code = a.get("fund_code")
@@ -349,14 +401,36 @@ def compute_values(data, states, quotes):
         if not st:
             a["yesterday_pnl"] = None
             continue
+        if a.get("shares") is None:
+            continue
         n1, n0, d1, d0 = st
-        pnl = compute_lot_yesterday_pnl(a, n1, n0, d0)
-        a["yesterday_pnl"] = round(pnl, 2)
+        cur = normalize_currency(a.get("currency") or infer_ticker_currency(code))
+        pnl_native = compute_lot_yesterday_pnl(a, n1, n0, d0)
+        prev_nav_date = a.get("nav_date")
         a["nav"] = n1
         a["nav_date"] = d1
-        a["nav_index"] = nav_index_for(a, d1) or a.get("nav_index")
-        a["value"] = round((a.get("shares") or 0) * n1 + (a.get("pending") or 0), 2)
-        a["est_value"] = estimate_value(a, quotes)
+        new_nav_idx = nav_index_for(a, d1)
+        if new_nav_idx is not None:
+            a["nav_index"] = new_nav_idx
+        elif prev_nav_date and prev_nav_date != d1:
+            a["nav_index"] = None
+        if cur != base_cur:
+            orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(a.get("pending") or 0), base_cur, cur, CFG)
+            orig_val = round((a.get("shares") or 0) * n1 + orig_pend, 2)
+            a["currency"] = cur
+            a["orig_value"] = orig_val
+            val_base = round(convert_amount(orig_val, cur, base_cur, CFG), 2)
+            est_native = estimate_value({**a, "pending": orig_pend, "value": orig_val}, quotes)
+            est_base = round(convert_amount(float(est_native or orig_val), cur, base_cur, CFG), 2)
+            pnl = convert_amount(pnl_native, cur, base_cur, CFG)
+            a["value"] = val_base
+            a["est_value"] = est_base
+            a["yesterday_pnl"] = round(pnl, 2)
+        else:
+            pnl = pnl_native
+            a["yesterday_pnl"] = round(pnl, 2)
+            a["value"] = round((a.get("shares") or 0) * n1 + (a.get("pending") or 0), 2)
+            a["est_value"] = estimate_value(a, quotes)
         rows.append((a["name"], d1, pnl))
 
     if not rows:
@@ -417,7 +491,7 @@ def apply_dca(data, today=None):
         fund_code = item.get("fund_code") or asset.get("fund_code")
         if not fund_code:
             continue
-        amount = int(round(item.get("amount", 0)))
+        amount = round(float(item.get("amount") or 0), 2)
         if amount <= 0:
             asset["last_dca_month"] = plan_ym
             asset.pop("dca_check_note", None)
@@ -430,15 +504,34 @@ def apply_dca(data, today=None):
         if not nav or nav_date is None:
             print(f"  [wait] {item['name']}: {scheduled} 之后的净值未出")
             continue
-        fee_rate = float(item.get("fee_rate", asset.get("fee_rate", 0.001)))
-        shares = round(amount / (1.0 + fee_rate) / nav, 2)
-        asset["shares"] = round((asset.get("shares") or 0) + shares, 4)
-        asset["cost"] = round((asset.get("cost") or 0) + amount, 2)
+        default_fee = 0.001 if is_cn_fund_code(fund_code) else 0.0
+        _raw_fr = item.get("fee_rate") if item.get("fee_rate") is not None else asset.get("fee_rate")
+        fee_rate = float(default_fee if _raw_fr is None else _raw_fr)
+        base_cur = normalize_preferences(CFG)["currency"]
+        asset_cur = normalize_currency(asset.get("currency") or infer_ticker_currency(fund_code))
+        if asset_cur != base_cur and item.get("orig_amount") is not None:
+            amt_native = round(float(item["orig_amount"]), 2)
+            amount_base = round(convert_amount(amt_native, asset_cur, base_cur, CFG), 2)
+        elif asset_cur != base_cur:
+            amt_native = convert_amount(amount, base_cur, asset_cur, CFG)
+            amount_base = amount
+        else:
+            amt_native = float(amount)
+            amount_base = amount
+        share_dec = 2 if is_cn_fund_code(fund_code) else 4
+        shares = round(amt_native / (1.0 + fee_rate) / nav, share_dec)
+        asset["shares"] = round((asset.get("shares") or 0) + shares, share_dec)
+        old_cost_base = float(asset.get("cost") or 0)
+        asset["cost"] = round(old_cost_base + amount_base, 2)
+        if asset_cur != base_cur:
+            asset["currency"] = asset_cur
+            prev_orig_cost = float(asset["orig_cost"]) if asset.get("orig_cost") is not None else convert_amount(old_cost_base, base_cur, asset_cur, CFG)
+            asset["orig_cost"] = round(prev_orig_cost + amt_native, 2)
         asset["last_dca_month"] = plan_ym
         asset.pop("dca_check_note", None)
         nd = nav_date.isoformat() if hasattr(nav_date, "isoformat") else str(nav_date)
-        asset.setdefault("lots", []).append({"shares": shares, "nav": nav, "date": nd, "amount": round(float(amount), 2)})
-        done.append((asset["name"], amount, shares, nav_date, nav))
+        asset.setdefault("lots", []).append({"shares": shares, "nav": nav, "date": nd, "amount": round(float(amt_native), 2)})
+        done.append((asset["name"], amount_base, shares, nav_date, nav))
     items = plan.get("items", [])
     if items and all(
         (_match_dca_asset(it) or {}).get("last_dca_month") == plan_ym
@@ -452,15 +545,20 @@ def settle_pending(data, today=None):
     """在途申购到期后，按申购确认日净值转成份额；cost 已含在途本金，不再重复加。"""
     today = today or date.today()
     today_iso = today.isoformat() if hasattr(today, "isoformat") else str(today)
+    base_cur = normalize_preferences(CFG)["currency"]
     settled = []
     for a in data["assets"]:
         code = a.get("fund_code")
         if not code:
             continue
+        cur = normalize_currency(a.get("currency") or infer_ticker_currency(code))
+        is_fx = cur != base_cur
+        default_fee = 0.001 if is_cn_fund_code(code) else 0.0
+        share_dec = 2 if is_cn_fund_code(code) else 4
         orders = a.get("pending_orders")
         if orders:
             remaining = []
-            fee_rate = float(a.get("fee_rate", 0.001))
+            fee_rate = float(a.get("fee_rate", default_fee))
             for o in orders:
                 until = o.get("until")
                 pend = float(o.get("amount") or 0)
@@ -479,20 +577,30 @@ def settle_pending(data, today=None):
                     print(f"  [wait] {a['name']}: {order_date} 的确认净值未出")
                     remaining.append(o)
                     continue
-                shares = round(pend / (1.0 + fee_rate) / nav, 2)
-                a["shares"] = round((a.get("shares") or 0) + shares, 4)
+                if is_fx:
+                    pend_native = float(o["orig_amount"]) if o.get("orig_amount") is not None else convert_amount(pend, base_cur, cur, CFG)
+                else:
+                    pend_native = pend
+                shares = round(pend_native / (1.0 + fee_rate) / nav, share_dec)
+                a["shares"] = round((a.get("shares") or 0) + shares, share_dec)
                 nd = nav_date.isoformat() if hasattr(nav_date, "isoformat") else str(nav_date)
                 a["confirm_note"] = f"{until} 确认，{shares} 份，已并入"
-                a.setdefault("lots", []).append({"shares": shares, "nav": nav, "date": nd, "amount": round(pend, 2)})
+                a.setdefault("lots", []).append({"shares": shares, "nav": nav, "date": nd, "amount": round(pend_native, 2)})
                 settled.append((a["name"], shares, nav, nd))
             if remaining:
-                remaining.sort(key=lambda x: (x["until"], x["order_date"]))
+                remaining.sort(key=lambda x: (x.get("until") or "", x.get("order_date") or ""))
                 a["pending_orders"] = remaining
                 a["pending"] = round(sum(float(x["amount"]) for x in remaining), 2)
+                if is_fx:
+                    a["orig_pending"] = round(sum(
+                        float(x["orig_amount"]) if x.get("orig_amount") is not None else convert_amount(float(x["amount"]), base_cur, cur, CFG)
+                        for x in remaining
+                    ), 2)
                 a["pending_order_date"] = remaining[0]["order_date"]
                 a["pending_until"] = remaining[0]["until"]
             else:
                 a["pending"] = 0
+                a.pop("orig_pending", None)
                 a.pop("pending_orders", None)
                 a.pop("pending_until", None)
                 a.pop("pending_order_date", None)
@@ -511,16 +619,21 @@ def settle_pending(data, today=None):
         if not nav or nav_date is None:
             print(f"  [wait] {a['name']}: {order_date} 的确认净值未出")
             continue
-        fee_rate = float(a.get("fee_rate", 0.001))
-        shares = round(pend / (1.0 + fee_rate) / nav, 2)
-        a["shares"] = round((a.get("shares") or 0) + shares, 4)
+        fee_rate = float(a.get("fee_rate", default_fee))
+        if is_fx:
+            pend_native = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(pend), base_cur, cur, CFG)
+        else:
+            pend_native = float(pend)
+        shares = round(pend_native / (1.0 + fee_rate) / nav, share_dec)
+        a["shares"] = round((a.get("shares") or 0) + shares, share_dec)
         a["pending"] = 0
+        a.pop("orig_pending", None)
         a.pop("pending_until", None)
         a.pop("pending_order_date", None)
         a["confirm_note"] = f"{until} 确认，{shares} 份，已并入"
         nd = nav_date.isoformat() if hasattr(nav_date, "isoformat") else str(nav_date)
         # 记录这批份额的买入基准净值与实付金额：首日收益需扣减申购费
-        a.setdefault("lots", []).append({"shares": shares, "nav": nav, "date": nd, "amount": round(float(pend), 2)})
+        a.setdefault("lots", []).append({"shares": shares, "nav": nav, "date": nd, "amount": round(pend_native, 2)})
         settled.append((a["name"], shares, nav, nd))
     return settled
 
@@ -743,9 +856,9 @@ def compute_portfolio_xirr(data, today=None):
     """按已导入的投资申购/赎回流水 + 当前持仓总市值计算实盘年化 XIRR（%）。"""
     assets = data.get("assets") or []
     total_cost = round(sum(float(a.get("cost") or 0) for a in assets if a.get("fund_code")), 2)
-    fi_base = float((data.get("hero") or {}).get("fi_base") or 0)
+    term_val = round(sum(float(a.get("value") or 0) for a in assets if a.get("fund_code")), 2)
     data.setdefault("hero", {})["total_cost"] = total_cost
-    if ledger is None or total_cost <= 0 or fi_base <= 0:
+    if ledger is None or total_cost <= 0 or term_val <= 0:
         data["hero"]["xirr"] = None
         return None
     try:
@@ -753,6 +866,7 @@ def compute_portfolio_xirr(data, today=None):
     except Exception:
         data["hero"]["xirr"] = None
         return None
+    base_cur = normalize_preferences(CFG)["currency"]
     cfs = []
     buy_sum = sell_sum = 0.0
     for md in months.values():
@@ -760,7 +874,7 @@ def compute_portfolio_xirr(data, today=None):
             if t.get("dup_of") or t.get("type") != "investment":
                 continue
             kind = ledger._inv_kind(t)
-            amt = float(t.get("amount") or 0)
+            amt = float(ledger._txn_amt(t, base_cur, CFG))
             if amt <= 0 or kind not in ("buy", "sell"):
                 continue
             try:
@@ -782,7 +896,7 @@ def compute_portfolio_xirr(data, today=None):
     if (end_d - cfs[0][0]).days < 14:
         data["hero"]["xirr"] = None
         return None
-    cfs.append((end_d, fi_base))
+    cfs.append((end_d, term_val))
     r = market_data.irr(cfs)
     if r is None:
         data["hero"]["xirr"] = None
@@ -805,6 +919,25 @@ def main():
     force_all = "--force" in sys.argv
     force_nav = force_all or ("--force-nav" in sys.argv)
     print("抓取市场数据...")
+    today_local = date.today().isoformat()
+    fx_meta = CFG.get("fx") or {}
+    if force_all or (fx_meta.get("fetched_on") or fx_meta.get("updated")) != today_local:
+        try:
+            fx_fetched = fetch_fx_rates(timeout=5)
+            with file_lock(BASE / "config.json"):
+                fresh_cfg = load_json_with_example(BASE / "config.json", default={})
+                fx_cfg = normalize_fx_config(fresh_cfg)
+                merged_rates = dict(fx_cfg["rates_to_cny"])
+                merged_rates.update(fx_fetched["rates_to_cny"])
+                fx_cfg["rates_to_cny"] = merged_rates
+                fx_cfg["updated"] = fx_fetched["updated"]
+                fx_cfg["fetched_on"] = fx_fetched.get("fetched_on") or today_local
+                fx_cfg["source"] = fx_fetched["source"]
+                fresh_cfg["fx"] = fx_cfg
+                atomic_write_json(BASE / "config.json", fresh_cfg)
+                CFG = fresh_cfg
+        except Exception as e:
+            print(f"  [warn] 汇率更新失败（沿用本地缓存）: {e}", file=sys.stderr)
     before_bytes = DATA_JSON.read_bytes() if DATA_JSON.exists() else None
     data = load_json_with_example(DATA_JSON)
     radar_ids = enabled_qdii_radars(CFG)
@@ -824,12 +957,50 @@ def main():
             pass
         states = nav_fut.result()
         qdii_radars_res = rd_fut.result() if rd_fut is not None else []
+        # Pre-warm global index history and any due nav_since queries BEFORE acquiring cross-process file locks
+        warm_futs = []
+        seen_gidx = set()
+        today_s = date.today().isoformat()
+        for a in (data.get("assets") or []):
+            code = a.get("fund_code")
+            if not code:
+                continue
+            st = states.get(_asset_id(a))
+            idx_code = a.get("index")
+            if st and idx_code in ("usINX", "usIXIC", "hkHSI") and (idx_code, st[2]) not in seen_gidx:
+                seen_gidx.add((idx_code, st[2]))
+                warm_futs.append(ex.submit(nav_index_for, a, st[2]))
+            if a.get("shares") is None:
+                warm_futs.append(ex.submit(nav_pair, code, False))
+            for o in (a.get("pending_orders") or []):
+                u = o.get("until")
+                if u and today_s >= u and float(o.get("amount") or 0) > 0:
+                    warm_futs.append(ex.submit(nav_since, code, o.get("order_date") or prev_trading_day(a, u)))
+            u_leg = a.get("pending_until")
+            if not a.get("pending_orders") and u_leg and today_s >= u_leg and float(a.get("pending") or 0) > 0:
+                warm_futs.append(ex.submit(nav_since, code, a.get("pending_order_date") or prev_trading_day(a, u_leg)))
+        dca_plan = data.get("dca") or {}
+        if dca_plan.get("items"):
+            sched_d = last_scheduled(date.today(), dca_plan.get("day", 27))
+            start_d = parse_iso_date_prefix(dca_plan.get("start"))
+            if not start_d or sched_d >= start_d:
+                sched_iso = sched_d.isoformat()
+                for it in dca_plan["items"]:
+                    c = it.get("fund_code")
+                    if c and float(it.get("amount") or 0) > 0:
+                        warm_futs.append(ex.submit(nav_since, c, sched_iso))
+        for wf in warm_futs:
+            try:
+                wf.result()
+            except Exception:
+                pass
 
     # 在跨进程文件锁外完成全部外网拉取；若期间 data.json 被并发修改，缺净值的基金在锁外补抓后重试合并
     market = build_market(data.get("market"))
     for _attempt in range(2):
         missing_funds = []
-        with file_lock(DATA_JSON):
+        with file_lock(DATA_JSON), file_lock(BASE / "config.json"):
+            CFG = load_json_with_example(BASE / "config.json")
             cur_bytes = DATA_JSON.read_bytes() if DATA_JSON.exists() else None
             if cur_bytes != before_bytes:
                 data = load_json_with_example(DATA_JSON)
@@ -862,6 +1033,7 @@ def main():
                 overseas_rows = next((g["rows"] for g in market["groups"] if g.get("title") == "海外"), [])
                 bond_rows = next((g["rows"] for g in market["groups"] if g.get("title") == "债券"), [])
                 quotes = {r["code"]: r["close"] for r in a_rows + overseas_rows + bond_rows if r.get("code") and r.get("close") is not None}
+                revalue_data_for_fx(data, CFG)
                 daily = compute_values(data, states, quotes)
                 data["hero"]["daily_pnl"] = daily["pnl"]
                 data["hero"]["daily_pnl_date"] = daily["date"]
@@ -881,7 +1053,7 @@ def main():
                 data["hero"]["pending_total"] = round(sum(a.get("pending", 0) for a in data["assets"]), 2)
                 for a in data["assets"]:
                     cost = a.get("cost")
-                    a["hold_pnl"] = round(a["value"] - cost, 2) if cost else None
+                    a["hold_pnl"] = None if (cost is None or asset_category(a) == "cash") else round(float(a["value"]) - float(cost), 2)
                 eq_pct = compute_equity_pct(data["assets"], CFG)
                 if eq_pct is not None:
                     data["signal"]["equity_pct"] = eq_pct

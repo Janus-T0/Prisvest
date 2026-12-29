@@ -151,7 +151,7 @@
     paneSettings.hidden = !isS;
   }
 
-  const EMAIL_SUFFIX = { qq: '@qq.com', '163': '@163.com', '126': '@126.com', gmail: '@gmail.com', custom: '' };
+  const EMAIL_SUFFIX = { qq: '@qq.com', '163': '@163.com', '126': '@126.com', gmail: '@gmail.com', outlook: '@outlook.com', icloud: '@icloud.com', custom: '' };
 
   function getProviderSuffix(providerId) {
     const presets = (cfgCache && cfgCache.presets) || [];

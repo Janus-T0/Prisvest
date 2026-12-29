@@ -657,14 +657,16 @@ def reconcile_all():
         rematched = 0
         touched_keys = set()
         for k, m in sorted(months.items()):
-            for t in m["transactions"]:
-                if not is_bank_platform(t["platform"]) or t.get("dup_of") or t["type"] == "income":
-                    continue
-                mm = _match_bank(t, platform_all, consumed)
+            bank_candidates = [
+                t for t in m["transactions"]
+                if is_bank_platform(t["platform"]) and not t.get("dup_of") and t["type"] != "income"
+            ]
+            batch_matches = _match_bank_batch(bank_candidates, platform_all, consumed)
+            for t in bank_candidates:
+                mm = batch_matches.get(t["id"])
                 if mm:
                     t["dup_of"] = mm["id"]
                     t["cat"] = mm.get("cat") or t["cat"]
-                    consumed.add(mm["id"])
                     touched_keys.add(k)
                     rematched += 1
         neutralized = _neutralize_closed_alipay_refunds(months, load_rules())
@@ -712,21 +714,125 @@ def _split_reimb_allowance(raw_reimb, rules):
 def _core_spend_threshold():
     try:
         cfg = json.loads((BASE.parent / "models" / "config.json").read_text(encoding="utf-8"))
-        v = float((cfg.get("params") or {}).get("core_spend_alert_monthly", 5000.0))
-        return v if math.isfinite(v) and v >= 0 else 5000.0
+        params = cfg.get("params") or {}
+        if "core_spend_alert_monthly" in params and params["core_spend_alert_monthly"] not in (None, ""):
+            v = float(params["core_spend_alert_monthly"])
+            if math.isfinite(v) and v >= 0:
+                return v
     except Exception:
-        return 5000.0
+        pass
+    return round(5000.0 * _cny_scale(*_fx_context()), 2)
 
 
-def _summary_net_and_cats(month, rules):
+_TREND_CACHE = {"key": None, "value": None}
+_FX_CFG_CACHE = {"key": None, "value": ("CNY", {})}
+
+
+def _safeio_mod():
+    try:
+        import safeio
+        return safeio
+    except ImportError:
+        m_dir = str(BASE.parent / "models")
+        if m_dir not in sys.path:
+            sys.path.insert(0, m_dir)
+        try:
+            import safeio
+            return safeio
+        except ImportError:
+            return None
+
+
+def _fx_context():
+    """读取主币种与汇率配置（按 mtime+size 缓存，兼容单测切换 DATA/BASE）。"""
+    cfg_p = BASE.parent / "models" / "config.json"
+    if not cfg_p.exists():
+        return "CNY", {}
+    try:
+        st = cfg_p.stat()
+        key = (str(cfg_p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return "CNY", {}
+    with _CACHE_LOCK:
+        if _FX_CFG_CACHE["key"] == key:
+            return _FX_CFG_CACHE["value"]
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        sio = _safeio_mod()
+        base_cur = sio.normalize_preferences(cfg)["currency"] if sio is not None else "CNY"
+        val = (base_cur, cfg if isinstance(cfg, dict) else {})
+    except Exception:
+        val = ("CNY", {})
+    with _CACHE_LOCK:
+        _FX_CFG_CACHE["key"] = key
+        _FX_CFG_CACHE["value"] = val
+    return val
+
+
+def _txn_amt(t, base_cur=None, cfg=None):
+    """返回交易折算到主币种的金额；同币种零误差直返原值。"""
+    amt = float(t.get("amount") or 0.0)
+    raw_cur = t.get("currency")
+    if not raw_cur:
+        raw_cur = "CNY"
+    if base_cur is None:
+        base_cur, cfg = _fx_context()
+    sio = _safeio_mod()
+    if sio is None:
+        return amt
+    cur = sio.normalize_currency(raw_cur)
+    if cur == base_cur:
+        return amt
+    return round(sio.convert_amount(amt, cur, base_cur, cfg), 2)
+
+
+def _cur_meta(code):
+    sio = _safeio_mod()
+    if sio is not None:
+        return sio.currency_meta(code)
+    return {"code": "CNY", "symbol": "¥", "name": "人民币", "unit": "元", "decimals": 2}
+
+
+def _cur_sym(code):
+    return _cur_meta(code)["symbol"]
+
+
+def _cny_scale(base_cur=None, fx_cfg=None):
+    if base_cur is None:
+        base_cur, fx_cfg = _fx_context()
+    if base_cur == "CNY":
+        return 1.0
+    sio = _safeio_mod()
+    if sio is None:
+        return 1.0
+    try:
+        return float(sio.fx_rate("CNY", base_cur, fx_cfg))
+    except Exception:
+        return 1.0
+
+
+def _budgets_for_base(rules, base_cur, fx_cfg):
+    raw_b = rules.get("monthly_budgets") or {}
+    if not isinstance(raw_b, dict) or not raw_b:
+        return {}
+    sio = _safeio_mod()
+    b_cur = sio.normalize_currency(rules.get("budgets_currency") or "CNY") if sio is not None else (rules.get("budgets_currency") or "CNY")
+    if sio is None or b_cur == base_cur:
+        return raw_b
+    return {k: round(sio.convert_amount(float(v), b_cur, base_cur, fx_cfg), 2) for k, v in raw_b.items() if v is not None}
+
+
+def _summary_net_and_cats(month, rules, base_cur=None, fx_cfg=None):
     """快速计算单月净支出与分类净额（仅用于基线对比，不返回明细）。"""
+    if base_cur is None:
+        base_cur, fx_cfg = _fx_context()
     txns = _load_month_cached(month).get("transactions", [])
     exp = refund = repay_off = 0.0
     cats = {}
     for t in txns:
         if t.get("dup_of"):
             continue
-        typ, amt = t["type"], float(t["amount"])
+        typ, amt = t["type"], _txn_amt(t, base_cur, fx_cfg)
         if typ == "expense":
             exp += amt
             c = t.get("cat") or "其他"
@@ -743,6 +849,7 @@ def _summary_net_and_cats(month, rules):
 def summary(month, include_dups=False):
     data = _load_month_cached(month)
     rules = _load_rules_cached()
+    base_cur, fx_cfg = _fx_context()
     all_txns = data["transactions"]
     txns = [t for t in all_txns if not t.get("dup_of")]
 
@@ -757,7 +864,7 @@ def summary(month, include_dups=False):
 
     for t in txns:
         typ = t["type"]
-        amt = float(t["amount"])
+        amt = _txn_amt(t, base_cur, fx_cfg)
         if typ == "expense":
             cat = t.get("cat") or "其他"
             cat_sum[cat] = cat_sum.get(cat, 0.0) + amt
@@ -801,8 +908,8 @@ def summary(month, include_dups=False):
     for t in txns:
         if t["type"] == "investment":
             kind = _inv_kind(t)
-            inv_sum[kind] += float(t["amount"])
-            item = _public(t)
+            inv_sum[kind] += _txn_amt(t, base_cur, fx_cfg)
+            item = _public(t, base_cur, fx_cfg)
             item["kind"] = kind
             inv_items.append(item)
 
@@ -829,7 +936,7 @@ def summary(month, include_dups=False):
         p_exps = []
         p_cats = {}
         for pm in prior_ms:
-            pe, pc = _summary_net_and_cats(pm, rules)
+            pe, pc = _summary_net_and_cats(pm, rules, base_cur, fx_cfg)
             p_exps.append(pe)
             for ck, cv in pc.items():
                 p_cats[ck] = p_cats.get(ck, 0.0) + max(0.0, cv)
@@ -837,11 +944,12 @@ def summary(month, include_dups=False):
         compare["avg_expense"] = round(avg_e, 2)
         if avg_e > 0:
             compare["delta_pct"] = round((net_exp - avg_e) / avg_e * 100, 1)
+        anom_thr = 300.0 * _cny_scale(base_cur, fx_cfg)
         for ck, cv in cat_sum.items():
-            if cv < 300:
+            if cv < anom_thr:
                 continue
             avg_c = p_cats.get(ck, 0.0) / len(prior_ms)
-            if avg_c > 0 and cv >= 1.5 * avg_c and (cv - avg_c) >= 300:
+            if avg_c > 0 and cv >= 1.5 * avg_c and (cv - avg_c) >= anom_thr:
                 compare["cat_anomalies"][ck] = {
                     "avg": round(avg_c, 2),
                     "delta": round(cv - avg_c, 2),
@@ -852,6 +960,8 @@ def summary(month, include_dups=False):
         "month": month,
         "months": ms_all,
         "is_empty": not txns,
+        "currency": base_cur,
+        "currency_info": _cur_meta(base_cur),
         "totals": {
             "income": round(income_total, 2),
             "reimbursement": round(reimb_total, 2),
@@ -867,7 +977,7 @@ def summary(month, include_dups=False):
             "count": sum(1 for t in txns if t["type"] == "expense"),
         },
         "compare": compare,
-        "budgets": rules.get("monthly_budgets") or {},
+        "budgets": _budgets_for_base(rules, base_cur, fx_cfg),
         "categories": categories,
         "income_categories": income_cats,
         "daily": daily_series,
@@ -880,16 +990,16 @@ def summary(month, include_dups=False):
         },
         "pending": pending,
         "unconfirmed": [
-            _public(t) for t in txns
+            _public(t, base_cur, fx_cfg) for t in txns
             if t["type"] == "transfer" and is_bank_platform(t["platform"]) and t.get("raw_cat") == "充值"
         ],
-        "unreviewed_reimb": [_public(t) for t in txns if _is_unreviewed_reimb(t, rules)],
+        "unreviewed_reimb": [_public(t, base_cur, fx_cfg) for t in txns if _is_unreviewed_reimb(t, rules)],
         "trend": trend(),
         "categories_allowed": rules["spend_categories"] + rules["income_categories"] + ["投资", "还款", "内部划转", "退款"],
         "spend_categories_allowed": list(rules["spend_categories"]),
         "income_categories_allowed": list(rules["income_categories"]),
         "last_import_batch": get_last_import_batch(),
-        "transactions": [_public(t) for t in (all_txns if include_dups else txns)],
+        "transactions": [_public(t, base_cur, fx_cfg) for t in (all_txns if include_dups else txns)],
     }
 
 
@@ -910,6 +1020,7 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
         return summary(picked[0], include_dups=include_dups)
 
     rules = _load_rules_cached()
+    base_cur, fx_cfg = _fx_context()
     allow_label = (rules.get("reimb_fixed_allowance_label") or "通讯补贴").strip() or "通讯补贴"
     months_map = {m: _load_month_cached(m) for m in picked}
     income_total = reimb_total = reimb_allow_total = reimb_gross_total = repay_offset_total = expense_total = refund_total = 0.0
@@ -928,7 +1039,7 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
         m_raw_reimb = 0.0
         for t in txns:
             typ = t["type"]
-            amt = float(t["amount"])
+            amt = _txn_amt(t, base_cur, fx_cfg)
             if typ == "expense":
                 count += 1
                 cat = t.get("cat") or "其他"
@@ -964,13 +1075,13 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
             if typ == "investment":
                 kind = _inv_kind(t)
                 inv_sum[kind] += amt
-                it = _public(t)
+                it = _public(t, base_cur, fx_cfg)
                 it["kind"] = kind
                 inv_items.append(it)
             if typ == "transfer" and is_bank_platform(t.get("platform")) and t.get("raw_cat") == "充值":
-                unconfirmed.append(_public(t))
+                unconfirmed.append(_public(t, base_cur, fx_cfg))
             if _is_unreviewed_reimb(t, rules):
-                unreviewed_reimb.append(_public(t))
+                unreviewed_reimb.append(_public(t, base_cur, fx_cfg))
         m_allow, m_reimb = _split_reimb_allowance(m_raw_reimb, rules)
         if m_allow > 0:
             inc_sum[allow_label] = inc_sum.get(allow_label, 0.0) + m_allow
@@ -984,7 +1095,7 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
                 "date": f"{m}-{d_idx:02d}",
                 "amount": max(0.0, round(day_map.get(str(d_idx), 0.0), 2)),
             })
-        out_txns.extend(_public(t) for t in (all_t if include_dups else txns))
+        out_txns.extend(_public(t, base_cur, fx_cfg) for t in (all_t if include_dups else txns))
 
     raw_net_exp = expense_total - refund_total - repay_offset_total
     net_exp = max(0.0, raw_net_exp)
@@ -1007,6 +1118,8 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
         "months": ms,
         "is_empty": not out_txns,
         "is_range": True,
+        "currency": base_cur,
+        "currency_info": _cur_meta(base_cur),
         "range_start": picked[0],
         "range_end": picked[-1],
         "range_months": len(picked),
@@ -1024,7 +1137,7 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
             "daily_avg": round(net_exp / total_days, 2) if total_days else 0.0,
             "count": count,
         },
-        "budgets": rules.get("monthly_budgets") or {},
+        "budgets": _budgets_for_base(rules, base_cur, fx_cfg),
         "categories": categories,
         "income_categories": income_cats,
         "daily": daily_series,
@@ -1049,25 +1162,28 @@ def range_summary(start_month=None, end_month=None, include_dups=False):
 
 def _inv_kind(t):
     text = f"{t.get('desc') or ''} {t.get('raw_cat') or ''}"
-    if "赎回" in text or "卖出" in text:
+    t_low = text.lower()
+    if "赎回" in text or "卖出" in text or any(k in t_low for k in ("redeem", "redemption", "etf sale", "sell ")):
         return "sell"
-    if "收益" in text or "分红" in text:
+    if "收益" in text or "分红" in text or any(k in t_low for k in ("dividend", "interest", "distribution")):
         return "income"
     if "自动转入" in text or "转入" in text:
         return "internal"
-    if "买入" in text or "申购" in text:
+    if "买入" in text or "申购" in text or any(k in t_low for k in ("buy ", "purchase", "etf purchase", "vanguard", "fidelity", "schwab")):
         return "buy"
     return "other"
 
 
-def _public(t):
-    return {k: t.get(k) for k in (
+def _public(t, base_cur=None, cfg=None):
+    out = {k: t.get(k) for k in (
         "id", "time", "date", "platform", "type", "amount", "merchant", "desc",
         "cat", "pay", "status", "note", "dup_of", "manual", "raw_cat", "source_file",
     )}
-
-
-_TREND_CACHE = {"key": None, "value": None}
+    sio = _safeio_mod()
+    cur = sio.normalize_currency(t.get("currency") or "CNY") if sio is not None else (t.get("currency") or "CNY")
+    out["currency"] = cur
+    out["base_amount"] = round(_txn_amt(t, base_cur, cfg), 2)
+    return out
 
 
 def _months_signature():
@@ -1078,11 +1194,16 @@ def _months_signature():
     if RULES_PATH.exists():
         st = RULES_PATH.stat()
         sig.append((RULES_PATH.name, st.st_mtime_ns, st.st_size))
+    cfg_p = BASE.parent / "models" / "config.json"
+    if cfg_p.exists():
+        st = cfg_p.stat()
+        sig.append((cfg_p.name, st.st_mtime_ns, st.st_size))
     return tuple(sig)
 
 
 def _trend_from(months, limit=12):
     rules = _load_rules_cached()
+    base_cur, fx_cfg = _fx_context()
     keys = sorted(months)[-limit:]
     out = []
     for m in keys:
@@ -1090,17 +1211,18 @@ def _trend_from(months, limit=12):
         for t in months[m]["transactions"]:
             if t.get("dup_of"):
                 continue
+            tamt = _txn_amt(t, base_cur, fx_cfg)
             if t["type"] == "income":
                 if t.get("cat") == "差旅报销":
-                    raw_reimb += t["amount"]
+                    raw_reimb += tamt
                 elif t.get("cat") == "代付回款":
-                    m_repay_offset += t["amount"]
+                    m_repay_offset += tamt
                 else:
-                    inc += t["amount"]
+                    inc += tamt
             elif t["type"] == "expense":
-                exp += t["amount"]
+                exp += tamt
             elif t["type"] == "refund":
-                exp -= t["amount"]
+                exp -= tamt
         m_allow, m_reimb = _split_reimb_allowance(raw_reimb, rules)
         inc += m_allow
         out.append({
@@ -1126,7 +1248,7 @@ def trend(months=None, limit=12):
 
 
 
-def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", pay="手动记账"):
+def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", pay="手动记账", currency=None):
     """手动录入单笔日常收支（现金/AA 等补充流水）。"""
     try:
         d_parsed = datetime.strptime(str(date_str or "").strip(), "%Y-%m-%d")
@@ -1134,6 +1256,8 @@ def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", 
         raise ValueError(f"无效日期格式（需 YYYY-MM-DD）: {date_str}")
     if txn_type not in ("expense", "income"):
         raise ValueError(f"不支持的记账类型: {txn_type}")
+    if isinstance(amount, bool):
+        raise ValueError("金额必须为有效数字")
     try:
         amt_raw = float(amount)
     except (TypeError, ValueError):
@@ -1150,6 +1274,17 @@ def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", 
     merch = (merchant or "").strip() or "手动记账"
     month = d_parsed.strftime("%Y-%m")
     tid = f"手动:{uuid.uuid4().hex[:10]}"
+    base_cur, _ = _fx_context()
+    sio = _safeio_mod()
+    if currency not in (None, ""):
+        if sio is not None:
+            cur = sio.strict_currency(currency)
+            if not cur:
+                raise ValueError(f"不支持的币种代码: {currency}")
+        else:
+            cur = str(currency).strip().upper()
+    else:
+        cur = base_cur
     txn = {
         "id": tid,
         "platform": "手动记账",
@@ -1168,12 +1303,12 @@ def add_manual_txn(date_str, txn_type, cat, amount, merchant, desc="", note="", 
         "dup_of": None,
         "source_file": "manual",
     }
+    if cur != "CNY":
+        txn["currency"] = cur
     with _WRITE_LOCK:
         data = load_month(month)
         data["transactions"].append(txn)
         save_month(data)
-        _TREND_CACHE["key"] = None
-        _TREND_CACHE["value"] = None
     return {"ok": True, "id": tid, "month": month}
 
 
@@ -1669,6 +1804,8 @@ def save_budgets(budgets):
             if num > 0:
                 cleaned[cat] = num
         rules["monthly_budgets"] = cleaned
+        base_cur_b, _ = _fx_context()
+        rules["budgets_currency"] = base_cur_b
         save_rules(rules)
     return {"ok": True, "budgets": cleaned}
 

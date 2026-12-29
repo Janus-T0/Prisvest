@@ -59,6 +59,7 @@ if "%STANDALONE%"=="1" (
     copy /y "%ROOT%\models\config.example.json" "%ROOT%\dist\Prisvest\models\config.example.json" >nul
     copy /y "%ROOT%\记账\rules.example.json" "%ROOT%\dist\Prisvest\记账\rules.example.json" >nul
     copy /y "%ROOT%\README.md" "%ROOT%\dist\Prisvest\README.md" >nul
+    copy /y "%ROOT%\README.zh-CN.md" "%ROOT%\dist\Prisvest\README.zh-CN.md" >nul
     copy /y "%ROOT%\LICENSE" "%ROOT%\dist\Prisvest\LICENSE" >nul
     echo Done. Output: %ROOT%\dist\Prisvest\Prisvest.exe
     pause
@@ -80,6 +81,7 @@ if "%STANDALONE%"=="1" (
   --collect-all webview --collect-all clr_loader --collect-all pythonnet ^
   --hidden-import webview.platforms.edgechromium ^
   --hidden-import routes_invest --hidden-import routes_books --hidden-import routes_mail ^
+  --hidden-import safeio --hidden-import updater ^
   --hidden-import openpyxl --hidden-import pypdf --hidden-import et_xmlfile ^
   --hidden-import cryptography --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import mail_sync ^
   --hidden-import ledger_classify --hidden-import ledger_analytics ^

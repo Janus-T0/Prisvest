@@ -614,6 +614,172 @@ class ImportersTest(unittest.TestCase):
             imp._parse_bank_pdf_bytes(raw)
         self.assertNotIsInstance(ctx.exception, imp.PasswordRequiredError)
 
+    def test_bank_csv_currency_column_and_cmb_pdf_multi_currency(self):
+        with tempfile.TemporaryDirectory() as td:
+            bp = Path(td) / "bank_fx.csv"
+            bp.write_text(
+                "交易日期,币种,交易金额,摘要,对方户名\n"
+                "2026-12-10,USD,-100.00,消费,Apple US\n"
+                "2026-12-11,港币,-200.00,消费,HK Cafe\n"
+                "2026-12-12,EUR,50.00,入账,Refund\n"
+                "2026-12-13,人民币,-30.00,消费,食堂\n",
+                encoding="utf-8-sig",
+            )
+            plat, rows, _ = imp.parse_file_with_meta(bp)
+            self.assertEqual(plat, imp.PLATFORM_BANK)
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[0].get("currency"), "USD")
+            self.assertEqual(rows[1].get("currency"), "HKD")
+            self.assertEqual(rows[2].get("currency"), "EUR")
+            self.assertNotIn("currency", rows[3])
+
+        # CMB regex matches USD / HKD / JPY / EUR / RMB
+        m_usd = imp.CMB_ROW_RE.match("2026-12-01 USD -45.00 1000.00 CARD AMAZON")
+        self.assertIsNotNone(m_usd)
+        self.assertEqual(m_usd.group(2), "USD")
+        m_hkd = imp.CMB_ROW_RE.match("2026-12-02 HKD -120.50 5000.00 POS MTR")
+        self.assertIsNotNone(m_hkd)
+        self.assertEqual(m_hkd.group(2), "HKD")
+
+    def test_english_bank_csv_headers_dates_and_currency_inference(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # 1) English headers + mixed currency symbols + MM/DD/YYYY & ISO timestamps
+            p1 = d / "overseas_mixed.csv"
+            p1.write_text(
+                "Transaction Date,Description,Amount\n"
+                "12/15/2026,Coffee Shop,-$45.00\n"
+                "2026-12-16T14:30:00Z,Refund,($20.00)\n"
+                "12/17/2026,Paris Cafe,-€30.50\n"
+                "12/18/2026,MTR,-HK$120\n"
+                "12/19/2026,London Tube,-£15\n"
+                "12/20/2026,Toronto Store,-CA$18\n"
+                "12/21/2026,SG Hawker,-S$22\n"
+                "12/22/2026,Taipei Shop,-NT$300\n"
+                "12/23/2026,Tokyo Ramen,\"-1,200円\"\n"
+                "12/24/2026,Cloud Service,-USD 12.50\n",
+                encoding="utf-8-sig",
+            )
+            self.assertEqual(imp.detect_platform(p1), imp.PLATFORM_BANK)
+            plat, rows, _ = imp.parse_file_with_meta(p1)
+            self.assertEqual(plat, imp.PLATFORM_BANK)
+            self.assertEqual(len(rows), 10)
+            expected = [
+                ("2026-12-15", "USD", 45.0, "Coffee Shop"),
+                ("2026-12-16", "USD", 20.0, "Refund"),
+                ("2026-12-17", "EUR", 30.5, "Paris Cafe"),
+                ("2026-12-18", "HKD", 120.0, "MTR"),
+                ("2026-12-19", "GBP", 15.0, "London Tube"),
+                ("2026-12-20", "CAD", 18.0, "Toronto Store"),
+                ("2026-12-21", "SGD", 22.0, "SG Hawker"),
+                ("2026-12-22", "TWD", 300.0, "Taipei Shop"),
+                ("2026-12-23", "JPY", 1200.0, "Tokyo Ramen"),
+                ("2026-12-24", "USD", 12.5, "Cloud Service"),
+            ]
+            for r, (dt_s, cur, amt, merch) in zip(rows, expected):
+                self.assertEqual(r["date"], dt_s)
+                self.assertEqual(r.get("currency"), cur)
+                self.assertAlmostEqual(r["amount"], amt, places=2)
+                self.assertEqual(r["merchant"], merch)
+
+            # 2) DMY auto-detection + split Debit/Credit (HKD) header inference
+            p2 = d / "hk_split.csv"
+            p2.write_text(
+                "Date,Description,Debit (HKD),Credit (HKD)\n"
+                "15/12/2026,Octopus,50.00,\n"
+                "02/12/2026,Salary,,12000.00\n",
+                encoding="utf-8-sig",
+            )
+            _, rows2, _ = imp.parse_file_with_meta(p2)
+            self.assertEqual([r["date"] for r in rows2], ["2026-12-15", "2026-12-02"])
+            self.assertEqual([r.get("currency") for r in rows2], ["HKD", "HKD"])
+            self.assertEqual(rows2[0]["type"], "expense")
+            self.assertEqual(rows2[1]["type"], "income")
+
+            # 3) Amount (JPY) header with ¥ cell stays JPY
+            p3 = d / "jp_stmt.csv"
+            p3.write_text(
+                "Date,Description,Amount (JPY)\n"
+                "2026-12-01,Lawson,\"-¥1,200\"\n",
+                encoding="utf-8-sig",
+            )
+            _, rows3, _ = imp.parse_file_with_meta(p3)
+            self.assertEqual(rows3[0].get("currency"), "JPY")
+            self.assertAlmostEqual(rows3[0]["amount"], 1200.0, places=2)
+
+            # 4) Preamble Account Currency fallback
+            p4 = d / "sg_preamble.csv"
+            p4.write_text(
+                "DBS Bank Statement\n"
+                "Account Currency: SGD\n"
+                "Transaction Date,Details,Amount\n"
+                "05 Dec 2026,Grab,-18.50\n",
+                encoding="utf-8-sig",
+            )
+            _, rows4, _ = imp.parse_file_with_meta(p4)
+            self.assertEqual(rows4[0]["date"], "2026-12-05")
+            self.assertEqual(rows4[0].get("currency"), "SGD")
+            self.assertAlmostEqual(rows4[0]["amount"], 18.5, places=2)
+
+            # 5) Guards: Debit/Credit not treated as split cols; Credit Card type doesn't flip sign; false-positive words
+            p5 = d / "guards.csv"
+            p5.write_text(
+                "Date,Type,Description,Debit/Credit,Amount\n"
+                "2026-12-05,Credit Card,EUROPE AUDIT FACADE,,-50.00\n",
+                encoding="utf-8-sig",
+            )
+            _, rows5, _ = imp.parse_file_with_meta(p5)
+            self.assertEqual(rows5[0]["type"], "expense")
+            self.assertAlmostEqual(rows5[0]["amount"], 50.0, places=2)
+            self.assertNotIn("currency", rows5[0])
+            self.assertIsNone(imp._detect_currency("EUROPE"))
+            self.assertIsNone(imp._detect_currency("AUDIT"))
+            self.assertIsNone(imp._detect_currency("FACADE"))
+
+            # 6) PDF preamble Currency fallback on generic bank row
+            pdf_rows = imp._bank_from_text(
+                "Monthly Statement\n"
+                "Currency: USD\n"
+                "2026-12-01 -42.00 1000.00 AMAZON MARKETPLACE\n"
+            )
+            self.assertEqual(len(pdf_rows), 1)
+            self.assertEqual(pdf_rows[0].get("currency"), "USD")
+            self.assertAlmostEqual(pdf_rows[0]["amount"], 42.0, places=2)
+
+    def test_european_decimal_and_overseas_bank_directions(self):
+        self.assertAlmostEqual(imp.parse_amount("12,50 €"), 12.50, places=2)
+        self.assertAlmostEqual(imp.parse_amount("1.234,56 EUR"), 1234.56, places=2)
+        self.assertAlmostEqual(imp.parse_amount("-€1.234,56"), -1234.56, places=2)
+        self.assertAlmostEqual(imp.parse_amount("($12.34)"), -12.34, places=2)
+        self.assertAlmostEqual(imp.parse_amount("$(12.50)"), -12.50, places=2)
+        self.assertAlmostEqual(imp.parse_amount("€(12,50)"), -12.50, places=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "revolut.csv"
+            p.write_text(
+                "Date,Type,Description,Amount,Currency\n"
+                "2026-12-01,SALE,WHOLE FOODS,45.20,USD\n"
+                "2026-12-02,REFUND,AMAZON,12.50,USD\n"
+                "2026-12-03,TOPUP,Bank transfer,500.00,USD\n"
+                "2026-12-04,CARD_PAYMENT,Payment thank you,200.00,USD\n"
+                "2026-12-05,PAYMENT,Landlord Rent,-1200.00,GBP\n"
+                "2026-12-06,PAYMENT,ONLINE PAYMENT,500.00,USD\n"
+                "2026-12-07,TRANSFER,To Savings,-300.00,USD\n"
+                "2026-12-08,CARD_REFUND,Amazon,25.00,USD\n",
+                encoding="utf-8-sig",
+            )
+            _, rows, _ = imp.parse_file_with_meta(p)
+            self.assertEqual(rows[0]["type"], "expense")
+            self.assertEqual(rows[1]["type"], "refund")
+            self.assertEqual(rows[2]["type"], "transfer")
+            self.assertEqual(rows[3]["type"], "expense")
+            self.assertEqual(rows[4]["type"], "expense")
+            self.assertAlmostEqual(rows[4]["amount"], 1200.0, places=2)
+            self.assertEqual(rows[5]["type"], "repayment")
+            self.assertEqual(rows[6]["type"], "transfer")
+            self.assertEqual(rows[7]["type"], "refund")
+
 
 if __name__ == "__main__":
     unittest.main()

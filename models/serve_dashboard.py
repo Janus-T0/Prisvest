@@ -51,14 +51,30 @@ import routes_mail  # noqa: E402
 import updater  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 from safeio import (  # noqa: E402
+    CURRENCIES,
     DEFAULT_PREFERENCES,
     QDII_RADAR_PRESETS,
     asset_category,
     atomic_write_json,
     compute_equity_pct,
     compute_lot_yesterday_pnl,
+    convert_amount,
+    currency_meta,
+    currency_symbol,
+    currency_unit,
+    effective_fx_to_cny,
     estimate_asset_value,
+    fetch_fx_rates,
+    fx_rate,
+    fx_rates_to_base,
+    infer_ticker_currency,
+    is_cn_fund_code,
+    is_valid_asset_code,
     last_scheduled,
+    normalize_asset_code,
+    normalize_currency,
+    normalize_fx_config,
+    normalize_language,
     normalize_preferences,
     enabled_qdii_radars,
     fetch_bond_10y_latest,
@@ -69,9 +85,13 @@ from safeio import (  # noqa: E402
     file_lock,
     format_signal_note,
     infer_fund_meta,
+    infer_global_asset_index,
     load_json_with_example,
     parse_iso_date_prefix,
     recompute_fi_derived,
+    revalue_data_for_fx,
+    strict_currency,
+    strict_language,
 )
 
 
@@ -312,6 +332,8 @@ def _fast_refresh_in_process(auto=False):
                     if r.get("code") and r.get("close") is not None:
                         idx_px[r["code"]] = float(r["close"])
 
+        cfg_fast = load_json_with_example(CFG, default={})
+        base_cur_fast = normalize_preferences(cfg_fast)["currency"]
         pnl_rows = []
         for a in assets:
             if not a.get("fund_code"):
@@ -319,31 +341,52 @@ def _fast_refresh_in_process(auto=False):
                 continue
             if a.get("shares") is None:
                 continue
+            cur = normalize_currency(a.get("currency") or infer_ticker_currency(a.get("fund_code")))
             rows = nav_rows.get(_asset_id(a))
             if not rows or len(rows) < 2:
                 # 净值接口临时限流时沿用现有净值，仅按最新指数行情重算盘中估算市值
                 total_shares = float(a.get("shares") or 0)
                 n1 = float(a.get("nav") or 0)
-                pend = float(a.get("pending") or 0)
                 ni, idx = a.get("nav_index"), a.get("index")
-                if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
-                    a["est_value"] = round(total_shares * n1 * idx_px[idx] / ni + pend, 2)
+                if cur != base_cur_fast:
+                    orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(a.get("pending") or 0), base_cur_fast, cur, cfg_fast)
+                    if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
+                        est_native = round(total_shares * n1 * idx_px[idx] / ni + orig_pend, 2)
+                        a["est_value"] = round(convert_amount(est_native, cur, base_cur_fast, cfg_fast), 2)
+                    else:
+                        a["est_value"] = a.get("value")
                 else:
-                    a["est_value"] = a.get("value")
+                    pend = float(a.get("pending") or 0)
+                    if total_shares and n1 and ni and idx and idx in quotes and ni > 0:
+                        a["est_value"] = round(total_shares * n1 * idx_px[idx] / ni + pend, 2)
+                    else:
+                        a["est_value"] = a.get("value")
                 if a.get("nav_date") and a.get("yesterday_pnl") is not None:
                     pnl_rows.append((a["name"], a["nav_date"], float(a["yesterday_pnl"])))
                 continue
             (d0, n0), (d1, n1) = rows[-2], rows[-1]
             total_shares = float(a.get("shares") or 0)
-            pnl = compute_lot_yesterday_pnl(a, n1, n0, d0)
-            a["yesterday_pnl"] = round(pnl, 2)
+            pnl_native = compute_lot_yesterday_pnl(a, n1, n0, d0)
             if d1 != a.get("nav_date") and d1 == today_iso and a.get("index") in idx_px:
                 a["nav_index"] = idx_px[a["index"]]
             a["nav"] = n1
             a["nav_date"] = d1
-            pend = float(a.get("pending") or 0)
-            a["value"] = round(total_shares * n1 + pend, 2)
-            a["est_value"] = estimate_asset_value(a, idx_px)
+            if cur != base_cur_fast:
+                orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(a.get("pending") or 0), base_cur_fast, cur, cfg_fast)
+                orig_val = round(total_shares * n1 + orig_pend, 2)
+                a["currency"] = cur
+                a["orig_value"] = orig_val
+                a["value"] = round(convert_amount(orig_val, cur, base_cur_fast, cfg_fast), 2)
+                est_native = estimate_asset_value({**a, "pending": orig_pend, "value": orig_val}, idx_px)
+                a["est_value"] = round(convert_amount(float(est_native or orig_val), cur, base_cur_fast, cfg_fast), 2)
+                pnl = convert_amount(pnl_native, cur, base_cur_fast, cfg_fast)
+                a["yesterday_pnl"] = round(pnl, 2)
+            else:
+                pnl = pnl_native
+                a["yesterday_pnl"] = round(pnl, 2)
+                pend = float(a.get("pending") or 0)
+                a["value"] = round(total_shares * n1 + pend, 2)
+                a["est_value"] = estimate_asset_value(a, idx_px)
             pnl_rows.append((a["name"], d1, pnl))
 
         if pnl_rows:
@@ -547,6 +590,8 @@ def _asset_category(a):
 def setup_init(req):
     """通用初始化配置向导：支持任意资产列表、类别、代码与月定投，写入 data.json / config.json。"""
     def _num(raw, key, default=0.0, lo=0.0, hi=1e9):
+        if isinstance(raw, bool):
+            raise ValueError(f"字段 {key} 必须为数字")
         try:
             val = float(default if raw in (None, "") else raw)
         except (TypeError, ValueError):
@@ -577,13 +622,36 @@ def setup_init(req):
     seen_names = set()
     seen_codes = set()
     keep_fields = (
-        "lots", "pending", "pending_orders", "pending_order_date",
+        "lots", "pending", "orig_pending", "pending_orders", "pending_order_date",
         "pending_until", "confirm_note", "fee_rate", "settlement_days",
         "last_dca_month", "index", "nav", "nav_date", "nav_index",
     )
     if isinstance(raw_assets, list) and raw_assets:
+        raw_assets = req.get("assets")
+        if not isinstance(raw_assets, list):
+            raise ValueError("资产列表格式无效")
+        prefetched_names = {}
+        missing_codes = []
+        for row in raw_assets:
+            if not isinstance(row, dict):
+                continue
+            rname = str(row.get("name") or "").strip()
+            rc = normalize_asset_code(row.get("fund_code"))
+            if not rname and is_valid_asset_code(rc) and rc not in prefetched_names and rc not in missing_codes:
+                missing_codes.append(rc)
+        if missing_codes:
+            def _lookup_name(c):
+                try:
+                    return c, fetch_fund_info(c, timeout=6)["name"]
+                except Exception:
+                    return c, f"标的 {c}"
+            with ThreadPoolExecutor(max_workers=min(4, len(missing_codes))) as _ex_su:
+                for c, nm in _ex_su.map(_lookup_name, missing_codes):
+                    prefetched_names[c] = nm
         with _data_write_lock(include_cfg=True):
             data = load_json_with_example(DATA, default={})
+            cfg_su = load_json_with_example(CFG, default={})
+            base_cur_su = normalize_preferences(cfg_su)["currency"]
             old_assets = data.get("assets") or []
             old_by_code = {
                 str(a.get("fund_code") or "").strip(): a
@@ -609,13 +677,9 @@ def setup_init(req):
             seen_keys = set()
             for i, row in enumerate(raw_assets):
                 name = str(row.get("name") or "").strip()
-                code_pre = str(row.get("fund_code") or "").strip()
-                if not name and re.fullmatch(r"\d{6}", code_pre):
-                    try:
-                        info = fetch_fund_info(code_pre, timeout=6)
-                        name = info["name"]
-                    except Exception:
-                        name = f"基金 {code_pre}"
+                code_pre = normalize_asset_code(row.get("fund_code"))
+                if not name and is_valid_asset_code(code_pre):
+                    name = prefetched_names.get(code_pre) or f"标的 {code_pre}"
                 if not name:
                     continue
                 if name in seen_names:
@@ -626,16 +690,16 @@ def setup_init(req):
                     cat = "other"
                 val = round(_num(row.get("value"), f"{name}.value", 0.0), 2)
                 mdca = round(_num(row.get("monthly_dca"), f"{name}.monthly_dca", 0.0), 2)
-                code = str(row.get("fund_code") or "").strip()
+                code = code_pre
                 if code:
-                    if not re.fullmatch(r"\d{6}", code):
-                        raise ValueError(f"基金代码格式无效：{code}（需为 6 位数字）")
+                    if not is_valid_asset_code(code):
+                        raise ValueError(f"代码格式无效：{code}（需为 6 位基金代码或股票/ETF 代码）")
                     if code in seen_codes:
-                        raise ValueError(f"基金代码重复：{code}")
+                        raise ValueError(f"代码重复：{code}")
                     seen_codes.add(code)
                 raw_key = re.sub(r"[^a-zA-Z0-9_-]", "", str(row.get("key") or ""))
                 if not raw_key or raw_key in seen_keys or (code and raw_key in ("equity", "bond", "gold", "other")):
-                    base_k = f"fund_{code}" if code else (raw_key or f"asset_{i + 1}")
+                    base_k = f"fund_{re.sub(r'[^A-Za-z0-9_]', '_', code)}" if code else (raw_key or f"asset_{i + 1}")
                     key = base_k
                     n_dup = 2
                     while key in seen_keys:
@@ -671,31 +735,93 @@ def setup_init(req):
                     for fk in keep_fields:
                         if fk in old and old[fk] is not None:
                             item[fk] = old[fk]
-                    same_val = abs(float(old.get("value") or 0) - val) < 0.005
+                    old_cur = normalize_currency(old.get("currency") or base_cur_su)
+                    row_cur_chk = normalize_currency(row.get("currency") or old_cur)
+                    same_cur = (old_cur == row_cur_chk)
+                    same_val = abs(float(old.get("orig_value") if old.get("orig_value") is not None else (old.get("value") or 0)) - val) < 0.005
                     same_code = (old.get("fund_code") or "") == code
                     if not same_code:
                         item.pop("index", None)
                         item.pop("fee_rate", None)
-                    if same_val and same_code and old.get("shares") is not None:
+                    if same_val and same_code and same_cur and old.get("shares") is not None:
                         item["shares"] = old["shares"]
                     else:
                         item.pop("nav_index", None)
                         item.pop("nav", None)
                         item.pop("nav_date", None)
+                        item.pop("lots", None)
                 if cat != "cash" and not item.get("index"):
-                    inferred_idx = infer_fund_meta(name).get("index")
+                    inferred_idx = infer_fund_meta(name).get("index") if (not code or is_cn_fund_code(code)) else infer_global_asset_index(code, name)
                     if inferred_idx:
                         item["index"] = inferred_idx
+                raw_rc = row.get("currency")
+                if raw_rc not in (None, ""):
+                    row_cur = strict_currency(raw_rc)
+                    if not row_cur:
+                        raise ValueError(f"不支持的币种代码：{raw_rc}")
+                else:
+                    row_cur = normalize_currency((old.get("currency") if old else None) or base_cur_su)
+                if old:
+                    old_cur_conv = normalize_currency(old.get("currency") or base_cur_su)
+                    if old_cur_conv != row_cur:
+                        if row_cur == base_cur_su:
+                            item.pop("orig_pending", None)
+                            if item.get("pending_orders"):
+                                item["pending_orders"] = [
+                                    {k: v for k, v in o.items() if k != "orig_amount"}
+                                    for o in item["pending_orders"] if isinstance(o, dict)
+                                ]
+                        else:
+                            if item.get("orig_pending") is not None:
+                                item["orig_pending"] = round(convert_amount(float(item["orig_pending"]), old_cur_conv, row_cur, cfg_su), 2)
+                            elif float(item.get("pending") or 0) > 0:
+                                item["orig_pending"] = round(convert_amount(float(item["pending"]), base_cur_su, row_cur, cfg_su), 2)
+                            if item.get("pending_orders"):
+                                conv_orders = []
+                                for o in item["pending_orders"]:
+                                    if not isinstance(o, dict):
+                                        continue
+                                    no = dict(o)
+                                    if no.get("orig_amount") is not None:
+                                        no["orig_amount"] = round(convert_amount(float(no["orig_amount"]), old_cur_conv, row_cur, cfg_su), 2)
+                                    else:
+                                        no["orig_amount"] = round(convert_amount(float(no.get("amount") or 0), base_cur_su, row_cur, cfg_su), 2)
+                                    conv_orders.append(no)
+                                item["pending_orders"] = conv_orders
+                val_native = val
+                item_val = round(convert_amount(val_native, row_cur, base_cur_su, cfg_su), 2) if row_cur != base_cur_su else val_native
+                item["value"] = item_val
+                item["est_value"] = item_val
+                if row_cur != base_cur_su:
+                    item["currency"] = row_cur
+                    item["orig_value"] = val_native
+                else:
+                    item.pop("orig_value", None)
+                    item.pop("orig_cost", None)
+                    item.pop("orig_pending", None)
+                    if row_cur != "CNY":
+                        item["currency"] = row_cur
                 if cat != "cash":
                     raw_cost = row.get("cost")
                     if raw_cost not in (None, ""):
-                        cost_v = round(_num(raw_cost, f"{name}.cost", 0.0), 2)
-                    elif old and old.get("cost") is not None:
-                        cost_v = round(float(old["cost"]), 2)
+                        cost_native = round(_num(raw_cost, f"{name}.cost", 0.0), 2)
+                    elif old and (old.get("orig_cost") is not None or old.get("cost") is not None):
+                        old_cur_c = normalize_currency(old.get("currency") or base_cur_su)
+                        if old_cur_c == row_cur:
+                            cost_native = round(float(old["orig_cost"] if old.get("orig_cost") is not None else old["cost"]), 2)
+                        elif old.get("orig_cost") is not None:
+                            cost_native = round(convert_amount(float(old["orig_cost"]), old_cur_c, row_cur, cfg_su), 2)
+                        else:
+                            cost_native = round(convert_amount(float(old["cost"]), base_cur_su, row_cur, cfg_su), 2)
                     else:
-                        cost_v = val
+                        cost_native = val_native
+                    if row_cur != base_cur_su:
+                        cost_v = round(convert_amount(cost_native, row_cur, base_cur_su, cfg_su), 2)
+                        item["orig_cost"] = cost_native
+                    else:
+                        cost_v = cost_native
                     item["cost"] = cost_v
-                    item["hold_pnl"] = round(val - cost_v, 2) if cost_v > 0 else 0.0
+                    item["hold_pnl"] = round(item_val - cost_v, 2)
                     raw_fee = row.get("fee_rate")
                     if raw_fee not in (None, ""):
                         fr = _num(raw_fee, f"{name}.fee_rate", 0.0)
@@ -708,16 +834,20 @@ def setup_init(req):
                 if mdca > 0:
                     if not item.get("last_dca_month") and code not in old_dca_codes and key not in old_dca_keys:
                         item["last_dca_month"] = cur_plan_ym
-                    dca_item = {"key": key, "name": name, "amount": mdca}
+                    mdca_base = round(convert_amount(mdca, row_cur, base_cur_su, cfg_su), 2) if row_cur != base_cur_su else mdca
+                    dca_item = {"key": key, "name": name, "amount": mdca_base}
+                    if row_cur != base_cur_su:
+                        dca_item["currency"] = row_cur
+                        dca_item["orig_amount"] = round(mdca, 2)
                     if code:
                         dca_item["fund_code"] = code
                     if item.get("fee_rate") is not None:
                         dca_item["fee_rate"] = item["fee_rate"]
                     dca_items.append(dca_item)
                     if cat == "equity":
-                        eq_monthly += mdca
+                        eq_monthly += mdca_base
                     elif cat == "bond":
-                        bond_monthly += mdca
+                        bond_monthly += mdca_base
             if has_cash and not any(a.get("category") == "cash" for a in new_assets):
                 old_cash = next((a for a in (data.get("assets") or []) if _asset_category(a) == "cash"), None)
                 new_assets.append({
@@ -797,7 +927,7 @@ def _recompute_hero(data, cfg=None):
     for a in assets:
         if a.get("fund_code"):
             cost = a.get("cost")
-            a["hold_pnl"] = round(float(a["value"]) - float(cost), 2) if cost else None
+            a["hold_pnl"] = None if (cost is None or _asset_category(a) == "cash") else round(float(a["value"]) - float(cost), 2)
     total = sum(float(a.get("value") or 0) for a in assets)
     hero["net_worth"] = round(total - float(hero.get("debt") or 0))
     invest = sum(float(a.get("value") or 0) for a in assets if _asset_category(a) != "cash")
@@ -903,6 +1033,37 @@ def get_sidebar_badges(data=None):
 def calibrate(req):
     """本地校准/记一笔接口（balances / trade / reconcile）。"""
     mode = req.get("mode")
+    # Pre-fetch network data outside _data_write_lock so slow upstream never stalls dashboard reads
+    prefetched_info = None
+    prefetched_rows = None
+    if mode == "add_fund":
+        pre_code = normalize_asset_code(req.get("fund_code"))
+        if not is_valid_asset_code(pre_code):
+            raise ValueError("代码格式无效（需为 6 位基金代码或股票/ETF 代码，如 VOO、2800.HK）")
+        pre_name = str(req.get("name") or "").strip()
+        pre_raw_cur = req.get("currency")
+        if not pre_name or pre_raw_cur in (None, ""):
+            try:
+                prefetched_info = fetch_fund_info(pre_code, timeout=6)
+            except Exception as e:
+                if not pre_name:
+                    raise ValueError(f"未查到标的 {pre_code} 名称，请手动填写") from e
+        try:
+            prefetched_rows = fetch_fund_lsjz(pre_code, page_size=5, timeout=8)
+        except Exception as e:
+            raise ValueError(f"无法查询标的 {pre_code} 行情: {e}") from e
+    elif mode in ("reconcile", "trade") and (mode == "reconcile" or req.get("action") == "sell"):
+        pre_code = normalize_asset_code(req.get("fund_code"))
+        if pre_code:
+            with _DATA_LOCK:
+                snap = load_json_with_example(DATA, default={})
+            hit = next((x for x in (snap.get("assets") or []) if normalize_asset_code(x.get("fund_code")) == pre_code), None)
+            if hit and float(hit.get("nav") or 0) <= 0:
+                try:
+                    prefetched_rows = fetch_fund_lsjz(pre_code, page_size=5, timeout=6)
+                except Exception as e:
+                    raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作") from e
+
     with _data_write_lock(include_cfg=(mode == "add_fund")):
         data = load_json_with_example(DATA)
         assets = data.get("assets")
@@ -911,6 +1072,8 @@ def calibrate(req):
         data["assets"] = assets
         hero = data.setdefault("hero", {})
         def _fnum(v, label="数值", default=0.0, required=False):
+            if isinstance(v, bool):
+                raise ValueError(f"{label}必须为数字")
             if v is None or str(v).strip() == "":
                 if required:
                     raise ValueError(f"请填写{label}")
@@ -931,17 +1094,30 @@ def calibrate(req):
             fcode = str(asset.get("fund_code") or "").strip()
             if not fcode:
                 raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作")
-            try:
-                rows = fetch_fund_lsjz(fcode, page_size=5, timeout=6)
-            except Exception as e:
-                raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作") from e
+            rows = prefetched_rows
+            if rows is None:
+                try:
+                    rows = fetch_fund_lsjz(fcode, page_size=5, timeout=6)
+                except Exception as e:
+                    raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作") from e
             if not rows or float(rows[-1][1] or 0) <= 0:
                 raise ValueError("当前基金尚无净值，请先点击「刷新行情」后再操作")
             nd, nv = rows[-1]
             asset["nav"] = float(nv)
             asset["nav_date"] = nd
             if asset.get("shares") is None:
-                confirmed = max(0.0, float(asset.get("value") or 0) - float(asset.get("pending") or 0))
+                cfg_nav = load_json_with_example(CFG, default={})
+                base_cur_nav = normalize_preferences(cfg_nav)["currency"]
+                asset_cur_nav = normalize_currency(asset.get("currency") or infer_ticker_currency(fcode))
+                if asset_cur_nav != base_cur_nav:
+                    asset["currency"] = asset_cur_nav
+                    orig_pend = float(asset["orig_pending"]) if asset.get("orig_pending") is not None else convert_amount(float(asset.get("pending") or 0), base_cur_nav, asset_cur_nav, cfg_nav)
+                    if asset.get("orig_value") is not None:
+                        confirmed = max(0.0, float(asset["orig_value"]) - orig_pend)
+                    else:
+                        confirmed = max(0.0, convert_amount(float(asset.get("value") or 0) - float(asset.get("pending") or 0), base_cur_nav, asset_cur_nav, cfg_nav))
+                else:
+                    confirmed = max(0.0, float(asset.get("value") or 0) - float(asset.get("pending") or 0))
                 if confirmed > 0:
                     asset["shares"] = round(confirmed / asset["nav"], 4)
             return asset["nav"]
@@ -951,6 +1127,7 @@ def calibrate(req):
             debt_val = _f0(req.get("debt"))
             if cash_val < 0 or debt_val < 0:
                 raise ValueError("金额不能为负数")
+            base_cur_bal = normalize_preferences(load_json_with_example(CFG, default={}))["currency"]
             cash_asset = next((a for a in assets if asset_category(a) == "cash"), None)
             if not cash_asset:
                 slot = max((int(x.get("slot") or 0) for x in assets), default=0) + 1
@@ -963,16 +1140,26 @@ def calibrate(req):
                     "hold_pnl": None,
                     "est_value": round(cash_val, 2),
                 }
+                if base_cur_bal != "CNY":
+                    cash_asset["currency"] = base_cur_bal
                 assets.append(cash_asset)
             else:
                 cash_asset["value"] = round(cash_val, 2)
                 cash_asset["est_value"] = round(cash_val, 2)
+                cash_asset.pop("orig_value", None)
+                if base_cur_bal == "CNY":
+                    cash_asset.pop("currency", None)
+                else:
+                    cash_asset["currency"] = base_cur_bal
             hero["debt"] = round(debt_val, 2)
+            hero.pop("orig_debt", None)
+            hero.pop("debt_currency", None)
             hero.pop("gjj", None)
         elif mode == "emergency":
             cash_val = _f0(req.get("cash"))
             if cash_val < 0:
                 raise ValueError("应急金不能为负数")
+            base_cur_em = normalize_preferences(load_json_with_example(CFG, default={}))["currency"]
             cash_asset = next((a for a in assets if asset_category(a) == "cash"), None)
             if not cash_asset:
                 slot = max((int(x.get("slot") or 0) for x in assets), default=0) + 1
@@ -985,50 +1172,90 @@ def calibrate(req):
                     "hold_pnl": None,
                     "est_value": round(cash_val, 2),
                 }
+                if base_cur_em != "CNY":
+                    cash_asset["currency"] = base_cur_em
                 assets.append(cash_asset)
             else:
                 cash_asset["value"] = round(cash_val, 2)
                 cash_asset["est_value"] = round(cash_val, 2)
+                cash_asset.pop("orig_value", None)
+                if base_cur_em == "CNY":
+                    cash_asset.pop("currency", None)
+                else:
+                    cash_asset["currency"] = base_cur_em
             hero.pop("emergency_months", None)
         elif mode == "debt":
             debt_val = _f0(req.get("debt"))
             if debt_val < 0:
                 raise ValueError("负债不能为负数")
             hero["debt"] = round(debt_val, 2)
+            hero.pop("orig_debt", None)
+            hero.pop("debt_currency", None)
         elif mode == "trade":
-            code = str(req.get("fund_code") or "").strip()
+            code = normalize_asset_code(req.get("fund_code"))
             action = req.get("action")
             amount = _fnum(req.get("amount"), "交易金额", required=True)
             if amount <= 0:
                 raise ValueError("交易金额必须大于 0")
-            a = next((x for x in assets if x.get("fund_code") == code), None)
+            a = next((x for x in assets if normalize_asset_code(x.get("fund_code")) == code), None)
             if not a:
-                raise ValueError(f"未找到基金 {code}")
+                raise ValueError(f"未找到标的 {code}")
+            cfg_tr = load_json_with_example(CFG, default={})
+            base_cur_tr = normalize_preferences(cfg_tr)["currency"]
+            asset_cur_tr = normalize_currency(a.get("currency") or infer_ticker_currency(code))
+            is_fx_tr = asset_cur_tr != base_cur_tr
+            amt_native = convert_amount(amount, base_cur_tr, asset_cur_tr, cfg_tr) if is_fx_tr else amount
             if action == "buy":
                 order_d, until_d = _next_confirm_date(req.get("order_time"))
                 orders = list(a.get("pending_orders") or [])
                 if not orders and float(a.get("pending") or 0) > 0 and a.get("pending_until"):
-                    orders.append({
+                    seed_order = {
                         "amount": round(float(a["pending"]), 2),
                         "order_date": a.get("pending_order_date") or a["pending_until"],
                         "until": a["pending_until"],
-                    })
+                    }
+                    if is_fx_tr:
+                        seed_orig = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(a["pending"]), base_cur_tr, asset_cur_tr, cfg_tr)
+                        seed_order["orig_amount"] = round(seed_orig, 2)
+                    orders.append(seed_order)
                 merged = False
                 for o in orders:
                     if o.get("order_date") == order_d and o.get("until") == until_d:
                         o["amount"] = round(float(o["amount"]) + amount, 2)
+                        if is_fx_tr:
+                            prev_orig = float(o["orig_amount"]) if o.get("orig_amount") is not None else convert_amount(float(o["amount"]) - amount, base_cur_tr, asset_cur_tr, cfg_tr)
+                            o["orig_amount"] = round(prev_orig + amt_native, 2)
                         merged = True
                         break
                 if not merged:
-                    orders.append({"amount": round(amount, 2), "order_date": order_d, "until": until_d})
+                    new_ord = {"amount": round(amount, 2), "order_date": order_d, "until": until_d}
+                    if is_fx_tr:
+                        new_ord["orig_amount"] = round(amt_native, 2)
+                    orders.append(new_ord)
                 orders.sort(key=lambda x: (x["until"], x["order_date"]))
                 a["pending_orders"] = orders
                 a["pending"] = round(sum(float(o["amount"]) for o in orders), 2)
-                a["cost"] = round(float(a.get("cost") or 0) + amount, 2)
+                old_cost_base = float(a.get("cost") or 0)
+                a["cost"] = round(old_cost_base + amount, 2)
                 a["pending_order_date"] = orders[0]["order_date"]
                 a["pending_until"] = orders[0]["until"]
-                a["confirm_note"] = f"{order_d} 申购 ¥{amount:,.2f}，预计 {until_d} 起计收益"
-                if a.get("shares") is not None and float(a.get("nav") or 0) > 0:
+                a["confirm_note"] = f"{order_d} 申购 {currency_symbol(base_cur_tr)}{amount:,.2f}，预计 {until_d} 起计收益"
+                if is_fx_tr:
+                    a["currency"] = asset_cur_tr
+                    a["orig_pending"] = round(sum(
+                        float(o["orig_amount"]) if o.get("orig_amount") is not None else convert_amount(float(o.get("amount") or 0), base_cur_tr, asset_cur_tr, cfg_tr)
+                        for o in orders
+                    ), 2)
+                    base_orig_cost = float(a["orig_cost"]) if a.get("orig_cost") is not None else convert_amount(old_cost_base, base_cur_tr, asset_cur_tr, cfg_tr)
+                    a["orig_cost"] = round(base_orig_cost + amt_native, 2)
+                    if a.get("shares") is not None and float(a.get("nav") or 0) > 0:
+                        a["orig_value"] = round(float(a["shares"]) * float(a["nav"]) + a["orig_pending"], 2)
+                        a["value"] = round(convert_amount(a["orig_value"], asset_cur_tr, base_cur_tr, cfg_tr), 2)
+                    else:
+                        prev_orig_val = float(a["orig_value"]) if a.get("orig_value") is not None else convert_amount(float(a.get("value") or 0), base_cur_tr, asset_cur_tr, cfg_tr)
+                        a["orig_value"] = round(prev_orig_val + amt_native, 2)
+                        a["value"] = round(convert_amount(a["orig_value"], asset_cur_tr, base_cur_tr, cfg_tr), 2)
+                elif a.get("shares") is not None and float(a.get("nav") or 0) > 0:
                     a["value"] = round(float(a["shares"]) * float(a["nav"]) + a["pending"], 2)
                 else:
                     a["value"] = round(float(a.get("value") or 0) + amount, 2)
@@ -1039,14 +1266,18 @@ def calibrate(req):
                     raise ValueError("当前净值无效，无法按份额扣减")
                 old_shares = float(a.get("shares") or 0)
                 pending = float(a.get("pending") or 0)
+                orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else (convert_amount(pending, base_cur_tr, asset_cur_tr, cfg_tr) if is_fx_tr else pending)
                 confirmed_val = old_shares * nav
-                if amount > confirmed_val + 0.01:
+                if amt_native > confirmed_val + 0.01:
                     raise ValueError("赎回金额不能超过已确认市值")
-                sell_shares = min(old_shares, round(amount / nav, 4))
+                sell_shares = min(old_shares, round(amt_native / nav, 4))
                 new_shares = max(0.0, round(old_shares - sell_shares, 4))
                 if old_shares > 0 and a.get("cost"):
                     confirmed_cost = max(0.0, float(a["cost"]) - pending)
                     a["cost"] = round(confirmed_cost * (new_shares / old_shares) + pending, 2)
+                    if is_fx_tr and a.get("orig_cost") is not None:
+                        conf_oc = max(0.0, float(a["orig_cost"]) - orig_pend)
+                        a["orig_cost"] = round(conf_oc * (new_shares / old_shares) + orig_pend, 2)
                 a["shares"] = new_shares
                 # 按 FIFO 同步扣减 lots 份额与按比例缩减 amount，保持昨日盈亏口径一致
                 if new_shares <= 0:
@@ -1075,18 +1306,23 @@ def calibrate(req):
                         a["lots"] = kept
                     else:
                         a.pop("lots", None)
-                a["value"] = round(new_shares * nav + pending, 2)
+                if is_fx_tr:
+                    a["currency"] = asset_cur_tr
+                    a["orig_value"] = round(new_shares * nav + orig_pend, 2)
+                    a["value"] = round(convert_amount(a["orig_value"], asset_cur_tr, base_cur_tr, cfg_tr), 2)
+                else:
+                    a["value"] = round(new_shares * nav + pending, 2)
                 a["est_value"] = a["value"]
             else:
                 raise ValueError("无效交易类型")
         elif mode == "reconcile":
-            code = str(req.get("fund_code") or "").strip()
+            code = normalize_asset_code(req.get("fund_code"))
             shares = _fnum(req.get("shares"), "份额", required=True)
             if shares < 0:
                 raise ValueError("份额不能为负数")
-            a = next((x for x in assets if x.get("fund_code") == code), None)
+            a = next((x for x in assets if normalize_asset_code(x.get("fund_code")) == code), None)
             if not a:
-                raise ValueError(f"未找到基金 {code}")
+                raise ValueError(f"未找到标的 {code}")
             nav = _ensure_nav(a)
             a["shares"] = round(shares, 4)
             if a["shares"] <= 0:
@@ -1108,25 +1344,35 @@ def calibrate(req):
                         a["lots"] = trimmed
                     else:
                         a.pop("lots", None)
+            cfg_rc = load_json_with_example(CFG, default={})
+            base_cur_rc = normalize_preferences(cfg_rc)["currency"]
+            asset_cur_rc = normalize_currency(a.get("currency") or infer_ticker_currency(code))
             if req.get("cost") is not None and str(req.get("cost")).strip() != "":
                 cost_v = _fnum(req.get("cost"), "持仓成本", required=True)
                 if cost_v < 0:
                     raise ValueError("持仓成本不能为负数")
                 a["cost"] = round(cost_v, 2)
-            a["value"] = round(a["shares"] * nav + float(a.get("pending") or 0), 2)
+                if asset_cur_rc != base_cur_rc:
+                    a["orig_cost"] = round(convert_amount(cost_v, base_cur_rc, asset_cur_rc, cfg_rc), 2)
+            if asset_cur_rc != base_cur_rc:
+                a["currency"] = asset_cur_rc
+                orig_pend = float(a["orig_pending"]) if a.get("orig_pending") is not None else convert_amount(float(a.get("pending") or 0), base_cur_rc, asset_cur_rc, cfg_rc)
+                a["orig_value"] = round(a["shares"] * nav + orig_pend, 2)
+                a["value"] = round(convert_amount(a["orig_value"], asset_cur_rc, base_cur_rc, cfg_rc), 2)
+            else:
+                a["value"] = round(a["shares"] * nav + float(a.get("pending") or 0), 2)
             a["est_value"] = a["value"]
             a.pop("dca_check_note", None)
         elif mode == "add_fund":
-            code = str(req.get("fund_code") or "").strip()
+            code = normalize_asset_code(req.get("fund_code"))
             name = str(req.get("name") or "").strip()
             key = str(req.get("key") or "").strip()
-            if not re.fullmatch(r"\d{6}", code):
-                raise ValueError("基金代码必须为 6 位数字")
-            if not name:
-                try:
-                    name = fetch_fund_info(code, timeout=6)["name"]
-                except Exception as e:
-                    raise ValueError(f"未查到基金 {code} 名称，请手动填写") from e
+            if not is_valid_asset_code(code):
+                raise ValueError("代码格式无效（需为 6 位基金代码或股票/ETF 代码，如 VOO、2800.HK）")
+            fetched_info = prefetched_info
+            raw_cur_req = req.get("currency")
+            if not name and fetched_info:
+                name = fetched_info["name"]
             if key not in ("hs300", "dividend", "overseas", "bond", "equity", "gold", "other"):
                 raise ValueError("无效资产类别")
             cat_map = {
@@ -1139,27 +1385,24 @@ def calibrate(req):
                 "other": "other",
             }
             cat = cat_map[key]
-            if any(x.get("fund_code") == code for x in assets):
-                raise ValueError(f"基金代码 {code} 已存在")
+            if any(normalize_asset_code(x.get("fund_code")) == code for x in assets if x.get("fund_code")):
+                raise ValueError(f"代码 {code} 已存在")
             if any(x.get("name") == name for x in assets):
-                raise ValueError(f"基金名称 {name} 已存在")
+                raise ValueError(f"名称 {name} 已存在")
 
             shares = _fnum(req.get("shares"), "当前份额", 0.0)
             cost = _fnum(req.get("cost"), "累计成本", 0.0)
             pending = _fnum(req.get("pending"), "在途金额", 0.0)
             dca_amount = _fnum(req.get("dca_amount"), "月定投金额", 0.0)
-            fee_rate = _fnum(req.get("fee_rate"), "申购费率", 0.0012)
+            fee_rate = _fnum(req.get("fee_rate"), "申购费率", 0.0012 if is_cn_fund_code(code) else 0.0)
             if shares < 0 or cost < 0 or pending < 0 or dca_amount < 0:
                 raise ValueError("份额、成本、在途或定投金额不能为负数")
             if not (0 <= fee_rate < 0.1):
                 raise ValueError("申购费率范围应为 0% ~ 10%")
 
-            try:
-                rows = fetch_fund_lsjz(code, page_size=5, timeout=8)
-            except Exception as e:
-                raise ValueError(f"无法查询基金 {code} 净值: {e}") from e
+            rows = prefetched_rows
             if not rows:
-                raise ValueError(f"未查到基金 {code} 净值，请确认代码")
+                raise ValueError(f"未查到标的 {code} 净值/收盘价，请确认代码")
             d1, n1 = rows[-1]
             d0, n0 = rows[-2] if len(rows) >= 2 else (d1, n1)
 
@@ -1167,7 +1410,9 @@ def calibrate(req):
             if raw_idx in ("none", ""):
                 idx = None
             elif raw_idx is None:
-                idx = infer_fund_meta(name).get("index") or {"hs300": "sh000300", "dividend": "sh000922", "overseas": "usINX", "bond": "H11001"}.get(key)
+                idx = infer_fund_meta(name).get("index") if is_cn_fund_code(code) else infer_global_asset_index(code, name)
+                if is_cn_fund_code(code) and not idx:
+                    idx = {"hs300": "sh000300", "dividend": "sh000922", "overseas": "usINX", "bond": "H11001"}.get(key)
             else:
                 idx = str(raw_idx).strip() or None
 
@@ -1180,11 +1425,27 @@ def calibrate(req):
                             break
 
             slot = max((int(x.get("slot") or 0) for x in assets), default=0) + 1
-            val = round(shares * n1 + pending, 2)
-            if pending > 0 and cost == 0:
-                cost = round(pending, 2)
+            cfg_cur = load_json_with_example(CFG, default={})
+            base_cur = normalize_preferences(cfg_cur)["currency"]
+            if raw_cur_req not in (None, ""):
+                fund_cur = strict_currency(raw_cur_req)
+                if not fund_cur:
+                    raise ValueError(f"不支持的币种代码：{raw_cur_req}")
+            else:
+                fund_cur = normalize_currency((fetched_info or {}).get("currency") or infer_ticker_currency(code))
+            val_native = round(shares * n1 + pending, 2)
+            cost_native = round(cost if not (pending > 0 and cost == 0) else pending, 2)
+            pend_native = round(pending, 2)
+            yest_native = round(shares * (n1 - n0), 2)
+            if fund_cur != base_cur:
+                val = round(convert_amount(val_native, fund_cur, base_cur, cfg_cur), 2)
+                cost_base = round(convert_amount(cost_native, fund_cur, base_cur, cfg_cur), 2)
+                pend_base = round(convert_amount(pend_native, fund_cur, base_cur, cfg_cur), 2)
+                yest_base = round(convert_amount(yest_native, fund_cur, base_cur, cfg_cur), 2)
+            else:
+                val, cost_base, pend_base, yest_base = val_native, cost_native, pend_native, yest_native
             existing_keys = {str(x.get("key") or "") for x in assets}
-            asset_key = f"fund_{code}"
+            asset_key = f"fund_{re.sub(r'[^A-Za-z0-9_]', '_', code)}"
             if asset_key in existing_keys:
                 n_dup = 2
                 while f"{asset_key}_{n_dup}" in existing_keys:
@@ -1199,25 +1460,36 @@ def calibrate(req):
                 "shares": round(shares, 4),
                 "nav": n1,
                 "nav_date": d1,
-                "cost": round(cost, 2),
-                "pending": round(pending, 2),
+                "cost": cost_base,
+                "pending": pend_base,
                 "value": val,
                 "est_value": val,
                 "fee_rate": round(fee_rate, 6),
-                "yesterday_pnl": round(shares * (n1 - n0), 2),
+                "yesterday_pnl": yest_base,
             }
+            if fund_cur != base_cur:
+                new_asset["currency"] = fund_cur
+                new_asset["orig_value"] = val_native
+                new_asset["orig_cost"] = cost_native
+                if pend_native > 0:
+                    new_asset["orig_pending"] = pend_native
+            elif fund_cur != "CNY":
+                new_asset["currency"] = fund_cur
             if idx:
                 new_asset["index"] = idx
             if nav_idx is not None:
                 new_asset["nav_index"] = nav_idx
-            if key == "overseas":
+            if key == "overseas" or (is_cn_fund_code(code) and ((fetched_info or {}).get("key") == "overseas" or infer_fund_meta(name).get("key") == "overseas")):
                 new_asset["settlement_days"] = 2
             if pending > 0:
                 order_d, until_d = _next_confirm_date()
-                new_asset["pending_orders"] = [{"amount": round(pending, 2), "order_date": order_d, "until": until_d}]
+                p_order = {"amount": pend_base, "order_date": order_d, "until": until_d}
+                if fund_cur != base_cur:
+                    p_order["orig_amount"] = pend_native
+                new_asset["pending_orders"] = [p_order]
                 new_asset["pending_order_date"] = order_d
                 new_asset["pending_until"] = until_d
-                new_asset["confirm_note"] = f"{order_d} 申购 ¥{pending:,.2f}，预计 {until_d} 起计收益"
+                new_asset["confirm_note"] = f"{order_d} 申购 {currency_symbol(fund_cur)}{pending:,.2f}，预计 {until_d} 起计收益"
 
             cash_idx = next((i for i, x in enumerate(assets) if asset_category(x) == "cash"), len(assets))
             assets.insert(cash_idx, new_asset)
@@ -1225,26 +1497,31 @@ def calibrate(req):
             if (data.get("meta") or {}).get("version") == "演示数据":
                 data["meta"] = {"as_of": date.today().isoformat(), "version": "本地配置"}
             if dca_amount > 0:
-                dca_amt_i = int(round(dca_amount))
+                dca_native = round(dca_amount, 2)
+                dca_base = round(convert_amount(dca_native, fund_cur, base_cur, cfg_cur), 2) if fund_cur != base_cur else dca_native
                 dca = data.setdefault("dca", {"day": 1, "items": []})
                 dca_day = int(dca.get("day", 1) or 1)
                 if not dca.get("start") and not (dca.get("items") or []):
                     dca["start"] = (date.today() + timedelta(days=1)).isoformat()
                 new_asset["last_dca_month"] = _last_scheduled(date.today(), dca_day).strftime("%Y-%m")
-                dca.setdefault("items", []).append({
+                dca_item = {
                     "key": asset_key,
                     "name": name,
-                    "amount": dca_amt_i,
+                    "amount": dca_base,
                     "fund_code": code,
                     "fee_rate": round(fee_rate, 6),
-                })
+                }
+                if fund_cur != base_cur:
+                    dca_item["currency"] = fund_cur
+                    dca_item["orig_amount"] = dca_native
+                dca.setdefault("items", []).append(dca_item)
                 if cat in ("equity", "bond"):
                     cfg = load_json_with_example(CFG, default={})
                     m_cfg = cfg.setdefault("monthly", {})
                     if cat == "bond":
-                        m_cfg["bond"] = int(m_cfg.get("bond", 0)) + dca_amt_i
+                        m_cfg["bond"] = round(float(m_cfg.get("bond", 0)) + dca_base, 2)
                     elif cat == "equity":
-                        m_cfg["base_equity"] = int(m_cfg.get("base_equity", 0)) + dca_amt_i
+                        m_cfg["base_equity"] = round(float(m_cfg.get("base_equity", 0)) + dca_base, 2)
                     atomic_write_json(CFG, cfg)
         else:
             raise ValueError("无效校准模式")
@@ -1267,9 +1544,13 @@ def save_radars(req):
         k = str(rid).strip().lower()
         if k in QDII_RADAR_PRESETS and k not in valid_ids:
             valid_ids.append(k)
+    raw_min = req.get("min_daily")
+    raw_prem = req.get("max_premium_pct")
+    if isinstance(raw_min, bool) or isinstance(raw_prem, bool):
+        raise ValueError("阈值必须为数字")
     try:
-        min_daily = float(300 if req.get("min_daily") in (None, "") else req.get("min_daily"))
-        max_prem = float(1.0 if req.get("max_premium_pct") in (None, "") else req.get("max_premium_pct"))
+        min_daily = float(300 if raw_min in (None, "") else raw_min)
+        max_prem = float(1.0 if raw_prem in (None, "") else raw_prem)
     except (TypeError, ValueError):
         raise ValueError("阈值必须为数字")
     if not (math.isfinite(min_daily) and math.isfinite(max_prem)):
@@ -1319,12 +1600,114 @@ def save_radars(req):
     return {"ok": True, "radars": valid_ids, "qdii_radars": results}
 
 
+def _revalue_assets_for_fx(data, cfg, old_base=None):
+    return revalue_data_for_fx(data, cfg, old_base=old_base)
+
+
+def get_fx_state():
+    cfg = load_json_with_example(CFG, default={})
+    base_cur = normalize_preferences(cfg)["currency"]
+    return {
+        "ok": True,
+        "currency": base_cur,
+        "currency_info": currency_meta(base_cur),
+        "currencies": list(CURRENCIES.values()),
+        "fx": normalize_fx_config(cfg),
+        "rates_to_base": fx_rates_to_base(base_cur, cfg),
+    }
+
+
+def refresh_fx():
+    fetched = fetch_fx_rates(timeout=6)
+    with _data_write_lock(include_cfg=True):
+        cfg = load_json_with_example(CFG, default={})
+        data = load_json_with_example(DATA, default={})
+        fx = normalize_fx_config(cfg)
+        merged_rates = dict(fx["rates_to_cny"])
+        merged_rates.update(fetched["rates_to_cny"])
+        fx["rates_to_cny"] = merged_rates
+        fx["updated"] = fetched["updated"]
+        fx["fetched_on"] = fetched.get("fetched_on") or date.today().isoformat()
+        fx["source"] = fetched["source"]
+        cfg["fx"] = fx
+        _revalue_assets_for_fx(data, cfg)
+        _recompute_hero(data, cfg)
+        recompute_fi_derived(data, cfg)
+        atomic_write_json(CFG, cfg)
+        atomic_write_json(DATA, data)
+    try:
+        sync_cashflow_actual()
+    except Exception:
+        pass
+    return get_fx_state()
+
+
+def save_fx_overrides(req):
+    if not isinstance(req, dict):
+        raise ValueError("请求体必须为 JSON 对象")
+    with _data_write_lock(include_cfg=True):
+        cfg = load_json_with_example(CFG, default={})
+        data = load_json_with_example(DATA, default={})
+        base_cur = normalize_preferences(cfg)["currency"]
+        fx = normalize_fx_config(cfg)
+        if req.get("clear"):
+            fx["overrides"] = {}
+            fx["overrides_to_base"] = {}
+        else:
+            raw_ov = req.get("overrides") or {}
+            if not isinstance(raw_ov, dict):
+                raise ValueError("overrides 必须为对象")
+            ov_cny = dict(fx["overrides"])
+            ov_by_base = {k: dict(v) for k, v in (fx.get("overrides_to_base") or {}).items()}
+            for k, v in raw_ov.items():
+                ck = strict_currency(k)
+                if not ck:
+                    raise ValueError(f"不支持的币种代码：{k}")
+                if ck == base_cur:
+                    continue
+                if isinstance(v, bool):
+                    raise ValueError(f"{ck} 汇率必须为数字")
+                if v in (None, ""):
+                    if base_cur == "CNY":
+                        ov_cny.pop(ck, None)
+                    elif base_cur in ov_by_base:
+                        ov_by_base[base_cur].pop(ck, None)
+                        if not ov_by_base[base_cur]:
+                            ov_by_base.pop(base_cur, None)
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{ck} 汇率必须为数字")
+                if not math.isfinite(fv) or not (1e-6 < fv < 1e6):
+                    raise ValueError(f"{ck} 汇率超出有效范围")
+                if base_cur == "CNY":
+                    ov_cny[ck] = round(fv, 6)
+                else:
+                    ov_by_base.setdefault(base_cur, {})[ck] = round(fv, 6)
+            fx["overrides"] = ov_cny
+            fx["overrides_to_base"] = ov_by_base
+        cfg["fx"] = fx
+        _revalue_assets_for_fx(data, cfg)
+        _recompute_hero(data, cfg)
+        recompute_fi_derived(data, cfg)
+        atomic_write_json(CFG, cfg)
+        atomic_write_json(DATA, data)
+    try:
+        sync_cashflow_actual()
+    except Exception:
+        pass
+    return get_fx_state()
+
+
 def save_preferences(req):
     """保存开源可配偏好：目标模式、模块开关、5 类目标配比、定投/再平衡/推演/FIRE 参数与个人投资纪律。"""
     if not isinstance(req, dict):
         raise ValueError("请求体必须为 JSON 对象")
 
     def _num(raw, field, default=0.0, lo=0.0, hi=1e12):
+        if isinstance(raw, bool):
+            raise ValueError(f"字段 {field} 必须为数字")
         if raw is None or raw == "":
             return float(default)
         try:
@@ -1341,7 +1724,26 @@ def save_preferences(req):
         cfg = load_json_with_example(CFG, default={})
         data = load_json_with_example(DATA, default={})
 
-        cur_prefs = normalize_preferences(cfg)
+        cur_prefs = normalize_preferences(cfg, default_lang=_legacy_default_lang())
+        old_currency = cur_prefs["currency"]
+        currency_changed = False
+        if "currency" in req and req.get("currency") not in (None, ""):
+            new_cur = strict_currency(req.get("currency"))
+            if not new_cur:
+                raise ValueError("不支持的币种代码")
+            cur_prefs["currency"] = new_cur
+            currency_changed = (new_cur != old_currency)
+        if "language" in req and req.get("language") not in (None, ""):
+            new_lang = strict_language(req.get("language"))
+            if not new_lang:
+                raise ValueError("不支持的语言代码")
+            cur_prefs["language"] = new_lang
+        cfg["preferences"] = cur_prefs
+        # Revalue existing stored figures BEFORE applying explicitly co-submitted monetary inputs
+        if currency_changed:
+            _revalue_assets_for_fx(data, cfg, old_base=old_currency)
+            cur_prefs = normalize_preferences(cfg, default_lang=_legacy_default_lang())
+
         if "goal_mode" in req:
             gm = str(req.get("goal_mode") or "").strip().lower()
             if gm not in ("none", "custom", "fire"):
@@ -1438,28 +1840,45 @@ def save_preferences(req):
         recompute_fi_derived(data, cfg)
         atomic_write_json(CFG, cfg)
         atomic_write_json(DATA, data)
+    _REFRESH_LAST_OK["result"] = None
+    if currency_changed:
+        try:
+            sync_cashflow_actual()
+        except Exception:
+            pass
     return {"ok": True, "preferences": cur_prefs}
 
 
+def _legacy_default_lang():
+    """老版本 v1.0 用户（已有 config.json 或 data.json 但无 language 字段）保持简体中文；新安装默认英文。"""
+    return "zh-CN" if (CFG.exists() or DATA.exists()) else DEFAULT_PREFERENCES["language"]
+
+
 def build_dashboard_data():
-    data = load_json_with_example(DATA)
-    # 规则/参数从 config.json 合并（目标配比、阈值等），并实时重算 FI 派生字段
-    cfg = load_json_with_example(CFG, default={})
-    if cfg:
-        recompute_fi_derived(data, cfg)
-        data["rules"] = cfg
-    data.setdefault("rules", {})["preferences"] = normalize_preferences(cfg or {})
-    data["radar_catalog"] = [
-        {"id": k, "name": v["name"], "desc": v["desc"]}
-        for k, v in QDII_RADAR_PRESETS.items()
-    ]
-    data["app_info"] = {
-        "version": updater.APP_VERSION,
-        "repo": updater.GITHUB_REPO,
-        "frozen": FROZEN,
-    }
-    data["sidebar_badges"] = get_sidebar_badges(data=data)
-    return data
+    with _DATA_LOCK:
+        data = load_json_with_example(DATA)
+        # 规则/参数从 config.json 合并（目标配比、阈值等），并实时重算 FI 派生字段
+        cfg = load_json_with_example(CFG, default={})
+        if cfg:
+            recompute_fi_derived(data, cfg)
+            data["rules"] = cfg
+        prefs = normalize_preferences(cfg or {}, default_lang=_legacy_default_lang())
+        base_cur = prefs["currency"]
+        data.setdefault("rules", {})["preferences"] = prefs
+        data["currency"] = base_cur
+        data["currency_info"] = currency_meta(base_cur)
+        data["fx"] = normalize_fx_config(cfg or {})
+        data["radar_catalog"] = [
+            {"id": k, "name": v["name"], "desc": v["desc"]}
+            for k, v in QDII_RADAR_PRESETS.items()
+        ]
+        data["app_info"] = {
+            "version": updater.APP_VERSION,
+            "repo": updater.GITHUB_REPO,
+            "frozen": FROZEN,
+        }
+        data["sidebar_badges"] = get_sidebar_badges(data=data)
+        return data
 
 
 def _is_initialized():
@@ -1480,9 +1899,9 @@ def _is_initialized():
 def _current_prefs():
     try:
         cfg = load_json_with_example(CFG, default={})
-        return normalize_preferences(cfg)
+        return normalize_preferences(cfg, default_lang=_legacy_default_lang())
     except Exception:
-        return normalize_preferences({})
+        return normalize_preferences({}, default_lang=_legacy_default_lang())
 
 
 def _current_nav_order():
@@ -1497,9 +1916,11 @@ def _apply_html_prefs(html_str, prefs=None):
         attrs.append('data-nav-order="books-first"')
     if not pf.get("enable_invest", True):
         attrs.append('data-invest-off="1"')
-    if attrs:
-        return html_str.replace('<html lang="zh-CN">', f'<html lang="zh-CN" {" ".join(attrs)}>', 1)
-    return html_str
+    cur = normalize_currency(pf.get("currency") or "CNY")
+    attrs.append(f'data-currency="{cur}"')
+    lang = normalize_language(pf.get("language"), default=_legacy_default_lang())
+    attrs.append(f'data-lang="{lang}"')
+    return html_str.replace('<html lang="zh-CN">', f'<html lang="{lang}" {" ".join(attrs)}>', 1)
 
 
 def _apply_nav_order(html_str, nav_order=None):
@@ -1562,6 +1983,8 @@ def welcome_complete(req):
         raise ValueError("mode 必须为 skip / books_only / full")
 
     def _num(raw, field, default=0.0, lo=0.0, hi=1e12):
+        if isinstance(raw, bool):
+            raise ValueError(f"字段 {field} 必须为数字")
         if raw is None or raw == "":
             return float(default)
         try:
@@ -1579,8 +2002,34 @@ def welcome_complete(req):
         cfg = json.loads(json.dumps(load_json_with_example(CFG, default={})))
         cfg.setdefault("monthly", {})["base_equity"] = 0
         cfg["monthly"]["bond"] = 0
+        cfg["monthly"]["normal_bond"] = 0
         data = _build_blank_data(today_s, cfg)
-        prefs = normalize_preferences(cfg)
+        prefs = normalize_preferences(cfg, default_lang=_legacy_default_lang())
+        old_cfg_cur = prefs["currency"]
+        if req.get("currency") not in (None, ""):
+            wl_cur = strict_currency(req.get("currency"))
+            if not wl_cur:
+                raise ValueError("不支持的币种代码")
+            prefs["currency"] = wl_cur
+        if req.get("language") not in (None, ""):
+            wl_lang = strict_language(req.get("language"))
+            if not wl_lang:
+                raise ValueError("不支持的语言代码")
+            prefs["language"] = wl_lang
+        base_cur_wl = prefs["currency"]
+        cfg["preferences"] = prefs
+        # Scale template budgets/targets only when changing away from existing config currency
+        if base_cur_wl != old_cfg_cur:
+            wl_scale = fx_rate(old_cfg_cur, base_cur_wl, cfg)
+            fi_wl = cfg.setdefault("fi", {})
+            for fk in ("annual_income", "base_spend", "medical_annual", "repay_first_year"):
+                if fi_wl.get(fk) is not None:
+                    fi_wl[fk] = round(float(fi_wl[fk]) * wl_scale, 2)
+            params_wl = cfg.setdefault("params", {})
+            if params_wl.get("core_spend_alert_monthly") is not None:
+                params_wl["core_spend_alert_monthly"] = round(float(params_wl["core_spend_alert_monthly"]) * wl_scale, 2)
+            if prefs.get("custom_goal_amount") is not None:
+                prefs["custom_goal_amount"] = round(float(prefs["custom_goal_amount"]) * wl_scale, 2)
 
         if mode == "skip":
             prefs["enable_invest"] = True
@@ -1662,7 +2111,7 @@ def welcome_complete(req):
                 if not isinstance(row, dict):
                     continue
                 name = str(row.get("name") or "").strip()[:60]
-                code = str(row.get("fund_code") or "").strip()
+                code = normalize_asset_code(row.get("fund_code"))
                 if not name and not code:
                     continue
                 if not name:
@@ -1671,17 +2120,17 @@ def welcome_complete(req):
                     raise ValueError(f"持仓名称重复：{name}")
                 seen_names.add(name)
                 if code:
-                    if not re.fullmatch(r"\d{6}", code):
-                        raise ValueError(f"基金代码格式无效：{code}（需为 6 位数字）")
+                    if not is_valid_asset_code(code):
+                        raise ValueError(f"代码格式无效：{code}（需为 6 位基金代码或股票/ETF 代码）")
                     if code in seen_codes:
-                        raise ValueError(f"基金代码重复：{code}")
+                        raise ValueError(f"代码重复：{code}")
                     seen_codes.add(code)
                 cat = str(row.get("category") or "other").strip().lower()
                 if cat not in ("equity", "bond", "cash", "gold", "other"):
                     cat = "other"
                 val = round(_num(row.get("value"), f"{name}.value", 0.0), 2)
                 mdca = round(_num(row.get("monthly_dca"), f"{name}.monthly_dca", 0.0), 2)
-                base_k = f"fund_{code}" if code else f"asset_{i + 1}"
+                base_k = f"fund_{re.sub(r'[^A-Za-z0-9_]', '_', code)}" if code else f"asset_{i + 1}"
                 key = base_k
                 n_dup = 2
                 while key in seen_keys:
@@ -1693,24 +2142,41 @@ def welcome_complete(req):
                 else:
                     slot = slot_order[invest_slot_idx % len(slot_order)]
                     invest_slot_idx += 1
+                raw_rc_wl = row.get("currency")
+                if raw_rc_wl not in (None, ""):
+                    row_cur = strict_currency(raw_rc_wl)
+                    if not row_cur:
+                        raise ValueError(f"不支持的币种代码：{raw_rc_wl}")
+                else:
+                    row_cur = base_cur_wl
+                val_native = val
+                item_val = round(convert_amount(val_native, row_cur, base_cur_wl, cfg), 2) if row_cur != base_cur_wl else val_native
                 item = {
                     "name": name,
                     "key": key,
                     "category": cat,
                     "slot": slot,
-                    "value": val,
-                    "est_value": val,
+                    "value": item_val,
+                    "est_value": item_val,
                 }
+                if row_cur != base_cur_wl:
+                    item["currency"] = row_cur
+                    item["orig_value"] = val_native
+                elif row_cur != "CNY":
+                    item["currency"] = row_cur
                 if code:
                     item["fund_code"] = code
                 if cat != "cash":
-                    inferred_idx = infer_fund_meta(name).get("index")
+                    inferred_idx = infer_fund_meta(name).get("index") if (not code or is_cn_fund_code(code)) else infer_global_asset_index(code, name)
                     if inferred_idx:
                         item["index"] = inferred_idx
                     raw_cost = row.get("cost")
-                    cost_v = round(_num(raw_cost, f"{name}.cost", val), 2) if raw_cost not in (None, "") else val
+                    cost_native = round(_num(raw_cost, f"{name}.cost", val_native), 2) if raw_cost not in (None, "") else val_native
+                    cost_v = round(convert_amount(cost_native, row_cur, base_cur_wl, cfg), 2) if row_cur != base_cur_wl else cost_native
+                    if row_cur != base_cur_wl:
+                        item["orig_cost"] = cost_native
                     item["cost"] = cost_v
-                    item["hold_pnl"] = round(val - cost_v, 2) if cost_v > 0 else 0.0
+                    item["hold_pnl"] = round(item_val - cost_v, 2)
                     raw_fee = row.get("fee_rate")
                     if raw_fee not in (None, ""):
                         fr = _num(raw_fee, f"{name}.fee_rate", 0.0)
@@ -1721,16 +2187,20 @@ def welcome_complete(req):
                     item["hold_pnl"] = None
                 new_assets.append(item)
                 if mdca > 0:
-                    di = {"key": key, "name": name, "amount": mdca}
+                    mdca_base = round(convert_amount(mdca, row_cur, base_cur_wl, cfg), 2) if row_cur != base_cur_wl else mdca
+                    di = {"key": key, "name": name, "amount": mdca_base}
+                    if row_cur != base_cur_wl:
+                        di["currency"] = row_cur
+                        di["orig_amount"] = round(mdca, 2)
                     if code:
                         di["fund_code"] = code
                     if item.get("fee_rate") is not None:
                         di["fee_rate"] = item["fee_rate"]
                     dca_items.append(di)
                     if cat == "equity":
-                        eq_monthly += mdca
+                        eq_monthly += mdca_base
                     elif cat == "bond":
-                        bond_monthly += mdca
+                        bond_monthly += mdca_base
 
             if cash_v > 0 and not any(a.get("category") == "cash" for a in new_assets):
                 new_assets.append({
@@ -1791,7 +2261,9 @@ def _ensure_initialized_after_restore():
 
 def render_welcome():
     tpl = WELCOME.read_text(encoding="utf-8")
-    return _inject_session_token(tpl)
+    if CFG.exists():
+        return _apply_html_prefs(_inject_session_token(tpl))
+    return _inject_session_token(tpl.replace('<html lang="zh-CN">', '<html lang="en" data-currency="CNY" data-lang="en">', 1))
 
 
 def render():
@@ -1874,17 +2346,20 @@ class Handler(BaseHTTPRequestHandler):
         if host not in ("127.0.0.1", "localhost"):
             return False
         sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sfs and sfs not in ("same-origin", "same-site", "none"):
+        if sfs and sfs not in ("same-origin", "none"):
             return False
         for hdr in ("Origin", "Referer"):
             val = self.headers.get(hdr)
             if val:
                 if val.strip().lower() == "null":
                     return False
-                u = urlparse(val)
+                try:
+                    u = urlparse(val)
+                    u_port = u.port or (443 if u.scheme == "https" else (80 if u.scheme == "http" else None))
+                except ValueError:
+                    return False
                 if (u.hostname or "").lower() not in ("127.0.0.1", "localhost"):
                     return False
-                u_port = u.port or (443 if u.scheme == "https" else (80 if u.scheme == "http" else None))
                 if host_port and str(u_port or "") != host_port:
                     return False
         if require_token:
@@ -1953,6 +2428,7 @@ class Handler(BaseHTTPRequestHandler):
             is_initialized=_is_initialized,
             ledger=ledger,
             get_default_core_alert=lambda: ((load_json_with_example(CFG, default={}).get("params") or {}).get("core_spend_alert_monthly", 5000)),
+            get_fx_state=get_fx_state,
         ):
             return
         if routes_mail.handle_get(self, path, parsed, mail_sync):
@@ -1987,7 +2463,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if routes_mail.handle_post(self, path, body, mail_sync, sync_cashflow_actual):
             return
-        if routes_books.handle_post(self, path, body, ledger, sync_cashflow_actual, data_lock=_DATA_LOCK, mail_sync=mail_sync, ensure_initialized=_ensure_initialized_after_restore):
+        if routes_books.handle_post(self, path, body, ledger, sync_cashflow_actual, data_lock=_DATA_LOCK, mail_sync=mail_sync, ensure_initialized=_ensure_initialized_after_restore, data_path=DATA):
             return
         if routes_invest.handle_post(
             self, path, parsed, body,
@@ -1997,6 +2473,7 @@ class Handler(BaseHTTPRequestHandler):
             load_json_with_example=load_json_with_example, atomic_write_json=atomic_write_json,
             build_dashboard_data=build_dashboard_data, save_preferences=save_preferences,
             welcome_complete=welcome_complete, dismiss_reconcile=dismiss_reconcile,
+            refresh_fx=refresh_fx, save_fx_overrides=save_fx_overrides,
         ):
             return
         self.send_error(404)

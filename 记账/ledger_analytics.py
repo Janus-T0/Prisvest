@@ -2,6 +2,7 @@
 """记账统计、现金流折算、投资对账、渠道覆盖率与周期支出雷达子模块（从 ledger.py 拆分）。"""
 import statistics
 from collections import Counter
+from datetime import datetime
 
 from importers import PLATFORM_BANK, is_bank_platform
 from ledger_classify import _is_masked_merchant, clean_merchant
@@ -33,6 +34,10 @@ def rolling_cashflow(months=12):
     import ledger as _L
 
     rules = _L._load_rules_cached()
+    base_cur, fx_cfg = _L._fx_context()
+    sym = _L._cur_sym(base_cur)
+    cny_scale = _L._cny_scale(base_cur, fx_cfg)
+    large_thr = LARGE_NON_CORE_THRESHOLD * cny_scale
     keys = _L.all_months()[-months:]
     all_data = {m: _L._load_month_cached(m) for m in keys}
     salary_income = other_income = reimb_total = reimb_allow_total = repay_offset_total = expense = core_expense = non_core_expense = inv_buy = inv_sell = 0.0
@@ -42,14 +47,14 @@ def rolling_cashflow(months=12):
         t for mk in keys for t in all_data[mk]["transactions"]
         if not t.get("dup_of")
         and t["type"] == "expense"
-        and ((t.get("cat") or "其他") not in ("住房",) and float(t["amount"]) >= LARGE_NON_CORE_THRESHOLD
+        and ((t.get("cat") or "其他") not in ("住房",) and _L._txn_amt(t, base_cur, fx_cfg) >= large_thr
              or (t.get("cat") or "其他") in NON_CORE_CATS)
     ]
     for m in keys:
         m_raw_reimb = 0.0
         txns = [t for t in all_data[m]["transactions"] if not t.get("dup_of")]
         for t in txns:
-            typ, amt = t["type"], float(t["amount"])
+            typ, amt = t["type"], _L._txn_amt(t, base_cur, fx_cfg)
             if typ == "income":
                 cat = t.get("cat") or "其他收入"
                 if cat == "差旅报销":
@@ -64,7 +69,7 @@ def rolling_cashflow(months=12):
                 expense += amt
                 cat = t.get("cat") or "其他"
                 cats[cat] = cats.get(cat, 0.0) + amt
-                if cat in NON_CORE_CATS or (cat != "住房" and amt >= LARGE_NON_CORE_THRESHOLD):
+                if cat in NON_CORE_CATS or (cat != "住房" and amt >= large_thr):
                     non_core_expense += amt
                 else:
                     core_expense += amt
@@ -73,14 +78,34 @@ def rolling_cashflow(months=12):
                 cat = t.get("cat") or "其他"
                 cats[cat] = cats.get(cat, 0.0) - amt
                 merch = (t.get("merchant") or "").strip()
-                inherits_non_core = any(
-                    (e.get("cat") or "其他") == cat
-                    and float(e["amount"]) + 0.005 >= amt
-                    and ((merch and (e.get("merchant") or "").strip() == merch)
-                         or _is_masked_merchant(merch) or _is_masked_merchant(e.get("merchant")))
-                    for e in non_core_exps
-                )
-                if cat in NON_CORE_CATS or (cat != "住房" and amt >= LARGE_NON_CORE_THRESHOLD) or inherits_non_core:
+                t_dt = None
+                try:
+                    t_dt = datetime.strptime(str(t.get("date") or "")[:10], "%Y-%m-%d")
+                except ValueError:
+                    t_dt = None
+
+                def _match_non_core_exp(e):
+                    if (e.get("cat") or "其他") != cat:
+                        return False
+                    if _L._txn_amt(e, base_cur, fx_cfg) + 0.005 < amt:
+                        return False
+                    em = (e.get("merchant") or "").strip()
+                    exact_m = bool(merch and em == merch)
+                    masked_m = _is_masked_merchant(merch) or _is_masked_merchant(em)
+                    if not (exact_m or masked_m):
+                        return False
+                    if t_dt is not None:
+                        try:
+                            e_dt = datetime.strptime(str(e.get("date") or "")[:10], "%Y-%m-%d")
+                        except ValueError:
+                            return False
+                        diff_days = (t_dt - e_dt).days
+                        if diff_days < 0 or diff_days > (45 if exact_m else 15):
+                            return False
+                    return True
+
+                inherits_non_core = any(_match_non_core_exp(e) for e in non_core_exps)
+                if cat in NON_CORE_CATS or (cat != "住房" and amt >= large_thr) or inherits_non_core:
                     non_core_expense -= amt
                 else:
                     core_expense -= amt
@@ -126,7 +151,7 @@ def rolling_cashflow(months=12):
     core_avg = round(core_expense_net / n, 2)
     thresh = _L._core_spend_threshold()
     core_alert = bool(n >= 3 and thresh > 0 and core_avg > thresh)
-    core_note = (f"近 {n} 个月核心消费月均 ¥{core_avg:,.0f} > ¥{thresh:,.0f}，建议重算 FI 支出基线"
+    core_note = (f"近 {n} 个月核心消费月均 {sym}{core_avg:,.0f} > {sym}{thresh:,.0f}，建议重算 FI 支出基线"
                  if core_alert else "")
     return {
         "as_of": keys[-1],
@@ -166,13 +191,15 @@ def investment_reconcile(dca_plan, month=None):
     ms = _L.all_months()
     if not ms:
         return {"alert": False, "status": "no_data", "month": None}
+    base_cur, fx_cfg = _L._fx_context()
+    sym = _L._cur_sym(base_cur)
     m = month if (month and month in ms) else ms[-1]
     txns = [t for t in _L._load_month_cached(m).get("transactions", [])
             if not t.get("dup_of") and t.get("type") == "investment"]
     buy = sell = 0.0
     for t in txns:
         kind = _L._inv_kind(t)
-        amt = float(t.get("amount") or 0)
+        amt = _L._txn_amt(t, base_cur, fx_cfg)
         if kind == "buy":
             buy += amt
         elif kind == "sell":
@@ -191,15 +218,16 @@ def investment_reconcile(dca_plan, month=None):
             "message": "",
         }
     diff = round(buy - expected, 2)
-    alert = bool(abs(diff) > 50.0 or sell > 0.0)
+    tol = 50.0 * _L._cny_scale(base_cur, fx_cfg)
+    alert = bool(abs(diff) > tol or sell > 0.0)
     act_parts = []
-    if abs(diff) > 50.0 or buy > 0.0:
-        act_parts.append(f"投资买入 ¥{buy:,.0f}")
+    if abs(diff) > tol or buy > 0.0:
+        act_parts.append(f"投资买入 {sym}{buy:,.0f}")
     if sell > 0.0:
-        act_parts.append(f"赎回 ¥{sell:,.0f}")
+        act_parts.append(f"赎回 {sym}{sell:,.0f}")
     clauses = ["、".join(act_parts)] if act_parts else []
-    if abs(diff) > 50.0:
-        clauses.append(f"与定投计划 ¥{expected:,.0f} 相差 {diff:+,.0f}")
+    if abs(diff) > tol:
+        clauses.append(f"与定投计划 {sym}{expected:,.0f} 相差 {diff:+,.0f}")
     msg = f"{m} " + "，".join(clauses) + "，请去投资页「校准」核对份额" if alert else ""
     return {
         "alert": alert,
@@ -292,12 +320,14 @@ def detect_recurring(months=12):
         return {"items": [], "monthly_total": 0.0, "annual_total": 0.0, "dismissed_count": len(dismissed)}
 
     by_merch = {}
+    base_cur, fx_cfg = _L._fx_context()
+    min_recur = 5.0 * _L._cny_scale(base_cur, fx_cfg)
     for m in keys:
         for t in _L._load_month_cached(m).get("transactions", []):
             if t.get("dup_of") or t.get("type") != "expense":
                 continue
-            amt = float(t.get("amount") or 0)
-            if amt < 5.0:
+            amt = _L._txn_amt(t, base_cur, fx_cfg)
+            if amt < min_recur:
                 continue
             raw_m = (t.get("merchant") or "").strip()
             if _is_masked_merchant(raw_m):

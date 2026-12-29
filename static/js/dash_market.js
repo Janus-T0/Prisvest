@@ -77,6 +77,14 @@ function renderHoldingsMarket(){
 
   const inferAssetIndex = a => {
     if (a.index) return a.index;
+    const c = String(a.fund_code || '').trim().toUpperCase();
+    if (/^(VOO|SPY|IVV|SPLG|VUSA\.L|VUAA\.L|CSPX\.L|SPYL\.DE|VFV\.TO|0?3140\.HK|1655\.T)$/.test(c)) return 'usINX';
+    if (/^(QQQ|QQQM|ONEQ|CNDX\.L|EQQQ\.L|XQQ\.TO|0?3086\.HK|1545\.T)$/.test(c)) return 'usIXIC';
+    if (/^(0?2800\.HK|0?2833\.HK)$/.test(c)) return 'hkHSI';
+    if (/^(510300\.SS|510330\.SS|159919\.SZ|0?3188\.HK|ASHR)$/.test(c)) return 'sh000300';
+    if (/^(515080\.SS|515180\.SS|159545\.SZ)$/.test(c)) return 'sh000922';
+    if (/^(510500\.SS|510510\.SS|159922\.SZ)$/.test(c)) return 'sh000905';
+    if (/^(510050\.SS|510710\.SS)$/.test(c)) return 'sh000016';
     const n = String(a.name || '');
     const s = n.toUpperCase();
     if (n.includes('沪深300') || (n.includes('300') && n.includes('沪深'))) return 'sh000300';
@@ -85,7 +93,7 @@ function renderHoldingsMarket(){
     if (n.includes('上证50')) return 'sh000016';
     if (s.includes('纳斯达克') || s.includes('纳指') || s.includes('NASDAQ')) return 'usIXIC';
     if (s.includes('标普500') || s.includes('标普') || s.includes('S&P')) return 'usINX';
-    if (s.includes('恒生') || s.includes('港股') || s.includes('HSI')) return 'hkHSI';
+    if (!s.includes('TECH') && !n.includes('科技') && (s.includes('恒生') || s.includes('港股') || s.includes('HSI'))) return 'hkHSI';
     if ((n.includes('债') || n.includes('存单')) && !n.includes('可转债')) return 'H11001';
     return null;
   };
@@ -94,9 +102,10 @@ function renderHoldingsMarket(){
     const idxCode = inferAssetIndex(a);
     const mkt = idxCode ? ALL.find(r=>r.code===idxCode) : null;
     let meta='—';
-    if(mkt && mkt.pe!=null){ meta=`PE ${mkt.pe}`; if(mkt.div!=null) meta+=` · ${mkt.div}%`; }
+    if(mkt && mkt.pe!=null && Number.isFinite(Number(mkt.pe))){ meta=`PE ${Number(mkt.pe)}`; if(mkt.div!=null && Number.isFinite(Number(mkt.div))) meta+=` · ${Number(mkt.div)}%`; }
     const isDiv = mkt && mkt.div_pct !== undefined;
-    const pv = mkt ? (isDiv?mkt.div_pct:mkt.pct) : null;
+    const rawPv = mkt ? (isDiv?mkt.div_pct:mkt.pct) : null;
+    const pv = (rawPv!=null && Number.isFinite(Number(rawPv))) ? Math.max(0, Math.min(100, Number(rawPv))) : null;
     const zone = pv==null?'':(isDiv ? (pv>80?'cheap':(pv<20?'exp':'')) : (pv<20?'cheap':(pv>80?'exp':'')));
     const bar = pv==null ? `<span class="hold-pct"><span class="hold-no">—</span></span>` :
       `<span class="hold-pct"><span class="pct-num ${zone}">${pv}%</span>
@@ -108,8 +117,12 @@ function renderHoldingsMarket(){
     const r = (cost>0 && hp!=null) ? hp/cost*100 : null;
     const hpCls = hp==null?'':(hp>=0?'up':'down');
     const rTxt = r==null?'':`<small>(${r>=0?'+':''}${r.toFixed(2)}%)</small>`;
-    const dc = (mkt && /^(sh|sz|hk|us)/i.test(mkt.code)) ? ` data-code="${mkt.code}"` : '';
-    const dv = ` data-shares="${a.shares||0}" data-nav="${a.nav||0}" data-nav-idx="${a.nav_index||0}" data-pending="${a.pending||0}"`;
+    const safeCode = (mkt && /^(?:sh|sz|hk|us)[A-Za-z0-9._-]+$/i.test(String(mkt.code||''))) ? String(mkt.code) : '';
+    const dc = safeCode ? ` data-code="${esc(safeCode)}"` : '';
+    const isFxRow = !!(a.currency && a.currency !== _cc());
+    const fxRatio = (isFxRow && a.orig_value > 0) ? (Number(a.value || 0) / Number(a.orig_value)) : 1;
+    const origPendRow = isFxRow ? (a.orig_pending != null ? Number(a.orig_pending) : 0) : Number(a.pending || 0);
+    const dv = ` data-shares="${Number(a.shares)||0}" data-nav="${Number(a.nav)||0}" data-nav-idx="${Number(a.nav_index)||0}" data-pending="${Number(a.pending)||0}" data-fx="${Number.isFinite(fxRatio)?fxRatio:1}" data-orig-pend="${Number.isFinite(origPendRow)?origPendRow:0}"`;
     const idx = mkt
       ? `<span class="hold-idx">
           <span class="mkt-v">${mkt.close!=null?fmt2(mkt.close):'—'}</span>
@@ -117,10 +130,12 @@ function renderHoldingsMarket(){
         </span>`
       : `<span class="hold-idx"><span class="mkt-v">—</span></span>`;
     const hasEst = a.est_value!=null && a.shares>0 && a.nav>0 && a.nav_index>0 && mkt && /^(sh|sz|hk|us)/i.test(mkt.code||'');
-    const estHtml = hasEst ? `<small class="est-sub on">估 ${fmt2(a.est_value)}</small>` : '<small class="est-sub"></small>';
+    const estLbl = (typeof isEn === 'function' && isEn()) ? 'Est. ' : '估 ';
+    const estHtml = hasEst ? `<small class="est-sub on">${estLbl}${fmt2(a.est_value)}</small>` : '<small class="est-sub"></small>';
+    const origSub = (a.currency && a.currency !== _cc() && a.orig_value != null) ? `<small class="orig-cur-sub">${esc(_f2(a.orig_value, a.currency))}</small>` : '';
     return `<div class="hold-row"${dc}${dv} data-fund="${esc(a.fund_code||'')}" title="点击快捷校准 ${esc(a.name)}">
       <span class="hold-name"><b class="hn-t" title="${esc(a.name)}">${esc(a.name)}</b><small>${esc(a.fund_code||'')}</small></span>${idx}
-      <span class="hold-val" title="${a.nav_date?`净值基准 ${esc(a.nav_date)}`:''}"><span class="val-num">${fmt2(a.value)}</span>${estHtml}</span>
+      <span class="hold-val" title="${a.nav_date?`净值基准 ${esc(a.nav_date)}`:''}"><span class="val-num">${fmt2(a.value)}</span>${origSub}${estHtml}</span>
       <span class="hold-meta">${meta}</span>${bar}
       <span class="hold-yest ${ycls}" title="${a.nav_date?`净值日 ${esc(a.nav_date)}`:''}"><span class="y-num">${num(a.yesterday_pnl)}</span><small class="y-date ${a.nav_date&&newestNav&&a.nav_date!==newestNav?'stale':''}">${a.nav_date?esc(newestNav&&String(a.nav_date).slice(0,4)!==String(newestNav).slice(0,4)?String(a.nav_date).slice(2):String(a.nav_date).slice(5)):''}</small></span>
       <span class="hold-ret ${hpCls}">${num(hp)}${rTxt}</span></div>`;
@@ -158,9 +173,9 @@ function renderHistoryPills(){
   const xirrTxt = hh.xirr != null ? `${hh.xirr >= 0 ? '+' : ''}${hh.xirr.toFixed(2)}%` : '积累中';
   const xirrCls = hh.xirr == null ? '' : (hh.xirr >= 0 ? 'up' : 'down');
   pillsEl.innerHTML = [
-    ['累计投入本金', '¥'+fmt2(totalCost), ''],
-    ['当前投资市值', '¥'+fmt2(fiBaseLive), ''],
-    ['累计持有盈亏', `${pnl>=0?'+':'-'}¥${fmt2(Math.abs(pnl))} (${pnlPct>=0?'+':''}${pnlPct.toFixed(2)}%)`, pnlCls],
+    ['累计投入本金', _f2(totalCost), ''],
+    ['当前投资市值', _f2(fiBaseLive), ''],
+    ['累计持有盈亏', `${pnl>=0?'+':'-'}${_f2(Math.abs(pnl))} (${pnlPct>=0?'+':''}${pnlPct.toFixed(2)}%)`, pnlCls],
     ['实盘年化 XIRR（估算）', xirrTxt, xirrCls],
   ].map(([k,v,c]) => `<div class="hp"><span>${k}</span><b class="${c}">${v}</b></div>`).join('');
 }
@@ -189,7 +204,7 @@ function renderHistoryPills(){
   const maxY = Math.max(10000, ...vals) * 1.1;
   const x = i => hist.length <= 1 ? L + PW/2 : L + i / (hist.length - 1) * PW;
   const y = v => T + (1 - v / maxY) * PH;
-  const gy = [0, maxY/2, maxY].map(v => `<line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="var(--grid)"/><text class="pv-svg" x="${L-6}" y="${y(v)+3}" text-anchor="end" font-size="10" fill="var(--ink2)">${(v/1e4).toFixed(1)}万</text>`).join('');
+  const gy = [0, maxY/2, maxY].map(v => `<line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="var(--grid)"/><text class="pv-svg" x="${L-6}" y="${y(v)+3}" text-anchor="end" font-size="10" fill="var(--ink2)">${_fc(v)}</text>`).join('');
   const pathOf = key => hist.map((p,i)=>`${i?'L':'M'}${x(i).toFixed(1)},${y(p[key]||0).toFixed(1)}`).join(' ');
   const xTicks = hist.map((p,i) => (i===0 || i===hist.length-1 || i%Math.max(1,Math.floor(hist.length/5))===0)
     ? `<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="10" fill="var(--ink2)">${esc(String(p.month || '').slice(2))}</text>` : '').join('');
@@ -215,10 +230,11 @@ function loadLiveQuotes(manual){
         const v=row.querySelector('.mkt-v'), c=row.querySelector('.mkt-c');
         if(v&&price) v.textContent=fmt2(price);
         const sub=row.querySelector('.hold-val .est-sub');
-        const sh=+row.dataset.shares, nav=+row.dataset.nav, ni=+row.dataset.navIdx, pend=+(row.dataset.pending||0);
+        const sh=+row.dataset.shares, nav=+row.dataset.nav, ni=+row.dataset.navIdx, fx=+(row.dataset.fx||1), op=+(row.dataset.origPend||0);
         if(sub && price && sh>0 && nav>0 && ni>0){
-          const est=sh*nav*price/ni+pend;
-          sub.textContent='估 '+fmt2(est);
+          const est=(sh*nav*price/ni+op)*fx;
+          const estLbl=(typeof isEn === 'function' && isEn()) ? 'Est. ' : '估 ';
+          sub.textContent=estLbl+fmt2(est);
           sub.classList.add('on');
         }
         if(c&&!isNaN(chgPct)){
@@ -317,7 +333,7 @@ function renderSignalsAndRadars(){
   }
   let todo, tone='';
   if(!showRebal){
-    todo = `当前总资产 ¥${fmt(_assetTotal)}，按既定计划记录与复盘`;
+    todo = `当前总资产 ${_f0(_assetTotal)}，按既定计划记录与复盘`;
     tone = '';
   } else if(_assetTotal <= 0 || equityPct == null){
     todo = '尚未配置持仓，添加持仓后将按目标配比给出操作建议';
@@ -403,8 +419,8 @@ function renderSignalsAndRadars(){
       return matched && assetCat(matched) === 'bond';
     });
   const dcaDesc = dcaItems.length
-    ? dcaItems.map(i => `${esc(i.name)} ¥${fmt(i.amount)}`).join(' · ') + (pauseBondHint ? '（已配置计划，可按上方建议暂缓债券）' : '')
-    : `权益 ¥${fmt(mCfg.base_equity || 0)} · 债券 ¥${fmt(mCfg.bond || 0)}`;
+    ? dcaItems.map(i => `${esc(i.name)} ${_f0(i.amount)}`).join(' · ') + (pauseBondHint ? '（已配置计划，可按上方建议暂缓债券）' : '')
+    : `权益 ${_f0(mCfg.base_equity || 0)} · 债券 ${_f0(mCfg.bond || 0)}`;
   const dcaDay = (DATA.dca && DATA.dca.day) || 1;
   const valParts = [];
   if(showValRef){
@@ -425,7 +441,7 @@ function renderSignalsAndRadars(){
   }
   document.getElementById('signals').innerHTML=
     allocSigHtml +
-    `<div class="sig is-dca"><span class="sig-k">${pauseBondHint ? '已配定投' : `每月 ${dcaDay} 日`}</span><span class="sig-v">${dcaDesc}</span><span class="sig-a">¥${fmt(dcaTotal)}/月</span></div>` +
+    `<div class="sig is-dca"><span class="sig-k">${pauseBondHint ? '已配定投' : `每月 ${dcaDay} 日`}</span><span class="sig-v">${dcaDesc}</span><span class="sig-a">${_f0(dcaTotal)}/月</span></div>` +
     (valParts.length ? `<div class="sig"><span class="sig-k">大盘估值参考</span><span class="sig-v">${valParts.join(' · ')}</span><span class="sig-a">仅供参考</span></div>` : '');
 
   const noticesEl = document.getElementById('sigNotices');
@@ -492,6 +508,7 @@ function renderSignalsAndRadars(){
   const enabledRadars = Array.isArray(ovCfg.radars) ? ovCfg.radars : (ovCfg.enable_sp500_radar ? ['sp500'] : []);
   const radarCfgBtn = document.getElementById('radarCfgBtn');
   if(radarCfgBtn){
+    radarCfgBtn.dataset.active = enabledRadars.length ? '1' : '0';
     radarCfgBtn.textContent = enabledRadars.length ? `QDII 雷达 (${enabledRadars.length})` : 'QDII 雷达';
   }
   let radarList = Array.isArray(DATA.qdii_radars) ? DATA.qdii_radars.filter(r => r && enabledRadars.includes(r.id)) : [];
@@ -561,10 +578,10 @@ renderSignalsAndRadars();
     const ratio=refAfter>0 ? (eqAfter/refAfter*100) : 0;
     const buy=Math.max(0, refAfter*targetPct/100 - eqAfter);
     const rows=[
-      ['浮亏', `¥${fmt(loss)}`],
-      ['剩余可投资金', `¥${fmt(after)}（−${acct.toFixed(1)}%）`],
+      ['浮亏', `${_f0(loss)}`],
+      ['剩余可投资金', `${_f0(after)}（−${acct.toFixed(1)}%）`],
       ['权益占比', `${ratioBefore.toFixed(1)}% → ${ratio.toFixed(1)}%`],
-      ['回补到目标', buy>0 ? `需买入权益 ¥${fmt(buy)}` : '无需回补'],
+      ['回补到目标', buy>0 ? `需买入权益 ${_f0(buy)}` : '无需回补'],
     ];
     document.getElementById('sRows').innerHTML=rows.map(([k,v])=>
       `<div class="sig"><span class="sig-k">${k}</span><span class="sig-v">${v}</span></div>`).join('');

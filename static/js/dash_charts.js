@@ -44,26 +44,26 @@
       catEntries.forEach(e=>{ (e.value<threshold?small:big).push(e); });
       if(small.length){
         const sName=small.length<=3?small.map(x=>x.name).join('/'):small.slice(0,2).map(x=>x.name).join('/')+`等${small.length}项`;
-        big.push({name:sName,value:small.reduce((s,x)=>s+x.value,0),detail:small.map(x=>`${x.name} ¥${fmt(x.value)}`).join(' / ')});
+        big.push({name:sName,value:small.reduce((s,x)=>s+x.value,0),detail:small.map(x=>`${x.name} ${_f0(x.value)}`).join(' / ')});
       }
 
       const offLabel = (reimb>0 && repayOff>0) ? '报销与回款' : (repayOff>0 ? '代付回款' : '差旅报销');
       const offDetail = (reimb>0 && repayOff>0)
-        ? `差旅报销 ¥${fmt(reimb)} + 代付回款 ¥${fmt(repayOff)}，与账面垫付对冲`
+        ? `差旅报销 ${_f0(reimb)} + 代付回款 ${_f0(repayOff)}，与账面垫付对冲`
         : (repayOff>0 ? '个人代付/AA 回款，与账面支出对冲' : '公司报销入账，与账面差旅垫付对冲');
       if(deficit===0){
         const reimbShown=Math.min(offsetAll, grossSpend);
         rootVal=income+reimbShown;
         const col0=reimbShown>0?[
           {name:offLabel,value:reimbShown,color:'var(--ink3)',detail:offDetail},
-          {name:'个人收入',value:income,color:'var(--ink2)',detail:`工资奖金 ¥${fmt((ca.salary_income_total||0)-(ca.reimb_allowance_total||0))}${ca.reimb_allowance_total>0?` + 通讯补贴 ¥${fmt(ca.reimb_allowance_total)}`:''} + 其他收入 ¥${fmt(ca.other_income_total||0)}`}
+          {name:'个人收入',value:income,color:'var(--ink2)',detail:`工资奖金 ${_f0((ca.salary_income_total||0)-(ca.reimb_allowance_total||0))}${ca.reimb_allowance_total>0?` + 通讯补贴 ${_f0(ca.reimb_allowance_total)}`:''} + 其他收入 ${_f0(ca.other_income_total||0)}`}
         ]:[
           {name:`近 ${ca.months} 月收入`,value:income,color:'var(--ink2)'}
         ];
         const spendLabel=reimbShown>0?'账面支出':'消费';
         const col1=[{
           name:spendLabel,value:grossSpend,color:'var(--sk-consume)',
-          subText:reimbShown>0?`¥${fmt(grossSpend)} · 个人净 ¥${fmt(netSpend)}`:null,
+          subText:reimbShown>0?`${_f0(grossSpend)} · 个人净 ${_f0(netSpend)}`:null,
           pctBase:income
         }];
         if(save>0) col1.push({name:'净结余',value:save,color:'var(--s1)',pctBase:income});
@@ -73,8 +73,8 @@
           const cashLeft=Math.max(0, save-invShown);
           if(invShown>0){
             const invDetail=invPos>save
-              ? `基金/债券买入 ¥${fmt(invBuy)} − 卖出 ¥${fmt(invSell)} = 净买入 ¥${fmt(invPos)}（其中动用前期留存 ¥${fmt(invPos-save)}）`
-              : `基金/债券买入 ¥${fmt(invBuy)} − 卖出 ¥${fmt(invSell)}`;
+              ? `基金/债券买入 ${_f0(invBuy)} − 卖出 ${_f0(invSell)} = 净买入 ${_f0(invPos)}（其中动用前期留存 ${_f0(invPos-save)}）`
+              : `基金/债券买入 ${_f0(invBuy)} − 卖出 ${_f0(invSell)}`;
             dest.push({name:'投资净买入',value:invShown,color:'var(--s1)',detail:invDetail,pctBase:save});
           }
           if(cashLeft>0){
@@ -105,7 +105,7 @@
         col0.push({name:'动用存量',value:deficit,color:'var(--sk-consume)'});
         cols=[
           col0,
-          [{name:spendLabel,value:grossSpend,color:'var(--sk-consume)',subText:offsetAll>0?`¥${fmt(grossSpend)} · 个人净 ¥${fmt(netSpend)}`:null,pctBase:grossSpend}],
+          [{name:spendLabel,value:grossSpend,color:'var(--sk-consume)',subText:offsetAll>0?`${_f0(grossSpend)} · 个人净 ${_f0(netSpend)}`:null,pctBase:grossSpend}],
           big.map(n=>({...n,color:'var(--sk-consume)',pctBase:grossSpend}))
         ];
         cols[0].forEach(n=>flowSpecs.push({src:n,tgt:cols[1][0],value:n.value,color:n.color,parent:n.name,parentVal:n.value}));
@@ -125,7 +125,7 @@
       budgetExps.forEach(e=>{ (e.value<threshold?small:big).push(e); });
       if(small.length){
         const sName=small.length<=3?small.map(x=>x.name).join('/'):small.slice(0,2).map(x=>x.name).join('/')+`等${small.length}项`;
-        big.push({name:sName,value:small.reduce((s,x)=>s+x.value,0),detail:small.map(x=>`${x.name} ¥${fmt(x.value)}`).join(' / ')});
+        big.push({name:sName,value:small.reduce((s,x)=>s+x.value,0),detail:small.map(x=>`${x.name} ${_f0(x.value)}`).join(' / ')});
       }
       const monthly=RULES.monthly||{};
       baseEq=monthly.base_equity!=null?monthly.base_equity:0;
@@ -210,13 +210,13 @@
       parts.push(`<path class="sk-hit" data-i="${i}" d="${d}" fill="transparent" stroke="transparent" stroke-width="${f.h < 14 ? 14 : 0}" style="pointer-events:all;cursor:pointer"/>`);
     });
     cols.forEach((col,ci)=>col.forEach(n=>{
-      const titleTxt=n.detail?`${n.name} ¥${fmt(n.value)}（${n.detail}）`:`${n.name} ¥${fmt(n.value)}`;
+      const titleTxt=n.detail?`${n.name} ${_f0(n.value)}（${n.detail}）`:`${n.name} ${_f0(n.value)}`;
       parts.push(`<rect x="${n.x}" y="${n.y.toFixed(1)}" width="${NW}" height="${Math.max(2,n.h).toFixed(1)}" rx="3" fill="${n.color}" data-tip="${esc(titleTxt)}"></rect>`);
       if(ci===0 && col.length===1){
-        parts.push(`<text x="${n.x}" y="${Math.max(12,n.y-9)}" font-size="11" font-weight="600" fill="var(--ink)" style="pointer-events:none">${esc(n.name)} <tspan class="pv-svg">¥${fmt(n.value)}</tspan></text>`);
+        parts.push(`<text x="${n.x}" y="${Math.max(12,n.y-9)}" font-size="11" font-weight="600" fill="var(--ink)" style="pointer-events:none">${esc(n.name)} <tspan class="pv-svg">${_f0(n.value)}</tspan></text>`);
       }else if(ci===0){
         const y=Math.max(11,Math.min(H-4,n.y+n.h/2+4));
-        parts.push(`<text x="${n.x+NW+8}" y="${y.toFixed(1)}" font-size="11" font-weight="600" fill="var(--ink)" style="paint-order:stroke;pointer-events:none" stroke="var(--surface)" stroke-width="3" stroke-linejoin="round">${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)" font-weight="400">¥${fmt(n.value)}</tspan></text>`);
+        parts.push(`<text x="${n.x+NW+8}" y="${y.toFixed(1)}" font-size="11" font-weight="600" fill="var(--ink)" style="paint-order:stroke;pointer-events:none" stroke="var(--surface)" stroke-width="3" stroke-linejoin="round">${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)" font-weight="400">${_f0(n.value)}</tspan></text>`);
       }else{
         const y=Math.max(11,Math.min(H-4,n.y+n.h/2+4));
         let lblBody;
@@ -225,7 +225,7 @@
         }else{
           const pBase=n.pctBase||rootVal;
           const pct=pBase?n.value/pBase*100:0;
-          lblBody=`${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)">¥${fmt(n.value)} · ${pct.toFixed(1)}%</tspan>`;
+          lblBody=`${esc(n.name)} <tspan class="pv-svg" fill="var(--ink2)">${_f0(n.value)} · ${pct.toFixed(1)}%</tspan>`;
         }
         parts.push(`<text x="${n.x+NW+8}" y="${y.toFixed(1)}" font-size="11" fill="var(--ink)" style="paint-order:stroke;pointer-events:none" stroke="var(--surface)" stroke-width="3" stroke-linejoin="round">${lblBody}</text>`);
       }
@@ -261,7 +261,7 @@
           activeIdx=i;
           const extra=f.tgt.detail?`<br><span style="color:var(--ink2)">${esc(f.tgt.detail)}</span>`:'';
           const head=esc(f.flowTitle||`${f.src.name} → ${f.tgt.name}`);
-          tt.innerHTML=`${head}<br>¥${fmt(f.value)} · 占${esc(f.parent)} ${pct.toFixed(1)}%${extra}`;
+          tt.innerHTML=`${head}<br>${_f0(f.value)} · 占${esc(f.parent)} ${pct.toFixed(1)}%${extra}`;
           tt.classList.add('on');
           bands.forEach((b,bi)=>{ b.style.fillOpacity = bi===i ? '.62' : '.18'; });
         }
@@ -281,19 +281,19 @@
       if(hintEl) hintEl.textContent=`近 ${ca.months} 个月记账实际 · ${rangeTxt}`;
       if(snEl){
         const avgSave=(income-netSpend)/ca.months;
-        const tail=avgSave>=0?`月均储蓄 ¥${fmt(avgSave)}`:`月均超支 ¥${fmt(Math.abs(avgSave))}`;
-        const reimbTxt=[reimb>0?`已对冲差旅报销 ¥${fmt(reimb)}`:'', repayOff>0?`代付回款 ¥${fmt(repayOff)}`:''].filter(Boolean).join(' + ');
+        const tail=avgSave>=0?`月均储蓄 ${_f0(avgSave)}`:`月均超支 ${_f0(Math.abs(avgSave))}`;
+        const reimbTxt=[reimb>0?`已对冲差旅报销 ${_f0(reimb)}`:'', repayOff>0?`代付回款 ${_f0(repayOff)}`:''].filter(Boolean).join(' + ');
         const offPrefix=reimbTxt?`，${reimbTxt}`:'';
         let invTxt='';
         if(invBuy>0 || invSell>0){
           if(invNet>=0){
-            const extra=invNet>save && save>0?`，其中动用前期留存 ¥${fmt(invNet-save)}`:'';
-            invTxt=`；期间投资净买入 ¥${fmt(invNet)}（买入 ¥${fmt(invBuy)} − 卖出 ¥${fmt(invSell)}${extra}）`;
+            const extra=invNet>save && save>0?`，其中动用前期留存 ${_f0(invNet-save)}`:'';
+            invTxt=`；期间投资净买入 ${_f0(invNet)}（买入 ${_f0(invBuy)} − 卖出 ${_f0(invSell)}${extra}）`;
           }else{
-            invTxt=`；期间投资净赎回 ¥${fmt(Math.abs(invNet))}（买入 ¥${fmt(invBuy)} − 卖出 ¥${fmt(invSell)}）`;
+            invTxt=`；期间投资净赎回 ${_f0(Math.abs(invNet))}（买入 ${_f0(invBuy)} − 卖出 ${_f0(invSell)}）`;
           }
         }
-        snEl.textContent=`统计窗口 ${rangeTxt}：个人净消费 ¥${fmt(netSpend)}（核心 ¥${fmt(ca.core_expense_total||0)} + 非核心/大额 ¥${fmt(ca.non_core_expense_total||0)}${offPrefix}）；${tail}${invTxt}。`;
+        snEl.textContent=`统计窗口 ${rangeTxt}：个人净消费 ${_f0(netSpend)}（核心 ${_f0(ca.core_expense_total||0)} + 非核心/大额 ${_f0(ca.non_core_expense_total||0)}${offPrefix}）；${tail}${invTxt}。`;
       }
     }else{
       if(hintEl) hintEl.textContent='年度预算口径 · 收入 → 消费/储蓄 → 去向';
@@ -307,7 +307,7 @@
             ];
         const planAnnual=dcaItems.length?dcaItems.reduce((s,i)=>s+Number(i.amount)*12,0):(baseEq+baseBond)*12;
         const scaledNote=planAnnual>save && save>0?'（按可储蓄额等比缩减）':'';
-        snEl.textContent=`收入按当前口径 ¥${fmt(income)}，支出按年预算 ¥${fmt(spend)}；定投按当前月计划 × 12（${partsTxt.join(' + ')||'暂停'}）${scaledNote}；剩余为现金留存。`;
+        snEl.textContent=`收入按当前口径 ${_f0(income)}，支出按年预算 ${_f0(spend)}；定投按当前月计划 × 12（${partsTxt.join(' + ')||'暂停'}）${scaledNote}；剩余为现金留存。`;
       }
     }
   }
@@ -329,17 +329,18 @@
   const cashMonths=(CASH&&cf.spend)?cashNet/(cf.spend/12):0;
   const rate=cf.income?cf.save/cf.income*100:0;
   const dca=DATA.dca||{};
-  const start=dca.start?new Date(dca.start+'T00:00:00'):null;
+  const rawStart = dca.start ? new Date(String(dca.start)+'T00:00:00') : null;
+  const start = (rawStart && !isNaN(rawStart.getTime())) ? rawStart : null;
   const now=new Date();
   let months=0;
   if(start&&now>=start) months=Math.min(12,(now.getFullYear()-start.getFullYear())*12+(now.getMonth()-start.getMonth())+1);
   const defs=[
     {label:'应急金 ≥2 个月（扣负债）',sub:`${cashMonths.toFixed(1)} / 2 个月`,cur:cashMonths,target:2,done:cashMonths>=2},
     {label:'储蓄率 ≥40%',sub:`${rate.toFixed(1)}% / 40%`,cur:rate,target:40,done:rate>=40},
-    {label:'可投资金破 5 万',sub:`¥${fmt(FI_BASE)} / ¥50,000`,cur:FI_BASE,target:50000,done:FI_BASE>=50000},
-    {label:'被动收益覆盖水电',sub:`¥${fmt(passive)} / ¥${fmt(util)}（${+(wr*100).toFixed(1)}%）`,cur:passive,target:util,done:util>0&&passive>=util},
-    {label:'可投资金破 10 万',sub:`¥${fmt(FI_BASE)} / ¥100,000`,cur:FI_BASE,target:100000,done:FI_BASE>=100000},
-    {label:'定投满 12 个月',sub:start?(months?`${months} / 12 个月`:`${dca.start.slice(5)} 启动`):'未设置',cur:months,target:12,done:months>=12},
+    {label:`可投资金破 ${_fc(50000)}`,sub:`${_f0(FI_BASE)} / ${_f0(50000)}`,cur:FI_BASE,target:50000,done:FI_BASE>=50000},
+    {label:'被动收益覆盖水电',sub:`${_f0(passive)} / ${_f0(util)}（${+(wr*100).toFixed(1)}%）`,cur:passive,target:util,done:util>0&&passive>=util},
+    {label:`可投资金破 ${_fc(100000)}`,sub:`${_f0(FI_BASE)} / ${_f0(100000)}`,cur:FI_BASE,target:100000,done:FI_BASE>=100000},
+    {label:'定投满 12 个月',sub:start?(months?`${months} / 12 个月`:`${esc(String(dca.start).slice(5))} 启动`):'未设置',cur:months,target:12,done:months>=12},
   ];
   el.innerHTML=defs.map(b=>{
     const p=b.done?100:Math.min(100,b.target?b.cur/b.target*100:0);
@@ -363,7 +364,7 @@ if(stripEl){
     const p = m.target > 0 ? (FI_BASE / m.target * 100) : 0;
     const age = fiAge(m.target);
     const short = String(m.name || '').split(' · ')[0];
-    return `<div class="ms" title="${esc(m.name)} · 目标 ¥${fmt(m.target)}">
+    return `<div class="ms" title="${esc(m.name)} · 目标 ${_f0(m.target)}">
       <b><i style="background:var(--s${i+1})"></i>${esc(short)}</b>
       <span>${p.toFixed(1)}%${age ? ` · ${age}岁` : ''}</span></div>`;
   }).join('');
@@ -388,7 +389,7 @@ function drawProjectionChart(annualSave, rate){
   const chartTarget = goalMode === 'fire' ? (h.fi_target || 0) : (goalMode === 'custom' ? (PREFS.custom_goal_amount || 0) : 0);
   const targetLabel = goalMode === 'fire' ? 'FI 主目标' : (PREFS.custom_goal_name || '目标');
   const mc = goalMode === 'fire' ? DATA.fi_mc : null;
-  document.getElementById('chartHint').textContent = `实际年化 ${(rate*100).toFixed(1)}% · 年存 ${(annualSave/1e4).toFixed(2)} 万`;
+  document.getElementById('chartHint').textContent = `实际年化 ${(rate*100).toFixed(1)}% · 年存 ${_fc(annualSave)}`;
   const chartNoteEl = document.getElementById('chartNote');
   if (chartNoteEl) {
     if (mc && (mc.age_p50 != null || mc.age_p25 != null)) {
@@ -416,7 +417,7 @@ function drawProjectionChart(annualSave, rate){
   const gridVals=[]; for(let v=0; v<=maxY+1e-6; v+=gridStep) gridVals.push(v);
   const grid = gridVals.map(v=>`
     <line x1="${L}" y1="${y(v)}" x2="${W-R}" y2="${y(v)}" stroke="var(--grid)" stroke-width="1"/>
-    <text class="pv-svg" x="${L-8}" y="${y(v)+4}" text-anchor="end" font-size="10.5" fill="var(--ink2)">${+(v/1e4).toFixed(1)}万</text>`).join('');
+    <text class="pv-svg" x="${L-8}" y="${y(v)+4}" text-anchor="end" font-size="10.5" fill="var(--ink2)">${_fc(v)}</text>`).join('');
 
   const xTicks=[];
   for(let i=0;i<5;i++){
@@ -454,7 +455,7 @@ function drawProjectionChart(annualSave, rate){
     </defs>
     ${grid}${xTicksHtml}
     ${chartTarget > 0 ? `<line x1="${L}" y1="${targetY}" x2="${W-R}" y2="${targetY}" stroke="var(--axis)" stroke-width="1"/>
-    <text class="pv-svg" x="${L+6}" y="${targetY-7}" font-size="10.5" fill="var(--ink2)">${esc(targetLabel)} ${(chartTarget/1e4).toFixed(1)}万</text>` : ''}
+    <text class="pv-svg" x="${L+6}" y="${targetY-7}" font-size="10.5" fill="var(--ink2)">${esc(targetLabel)} ${_fc(chartTarget)}</text>` : ''}
     ${mcBand}
     <path d="${area}" fill="url(#ag)"/>
     <path d="${line}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
@@ -478,7 +479,7 @@ function drawProjectionChart(annualSave, rate){
     const cxp=x(best.age), cyp=y(best.value);
     xh.setAttribute('x1', cxp); xh.setAttribute('x2', cxp); xh.setAttribute('opacity', 1);
     xd1.setAttribute('cx', cxp); xd1.setAttribute('cy', cyp); xd1.setAttribute('opacity', 1);
-    tt.innerHTML=`<b>${best.age} 岁</b><br>预期资产 ¥${fmt(best.value)}`;
+    tt.innerHTML=`<b>${best.age} 岁</b><br>预期资产 ${_f0(best.value)}`;
     tt.style.left=(cxp/W*100)+'%';
     tt.style.top=(cyp/H*100)+'%';
     tt.classList.add('on');
@@ -492,7 +493,7 @@ function drawProjectionChart(annualSave, rate){
 const wiSave=document.getElementById('wiSave'), wiRate=document.getElementById('wiRate');
 function syncWhatIf(){
   const mSave=+wiSave.value, rPct=+wiRate.value;
-  document.getElementById('wiSaveVal').textContent='¥'+fmt(mSave)+'/月';
+  document.getElementById('wiSaveVal').textContent=_f0(mSave)+'/月';
   document.getElementById('wiRateVal').textContent=rPct.toFixed(1)+'%';
   drawProjectionChart(mSave*12, rPct/100);
 }
@@ -506,7 +507,7 @@ function resetWhatIf(){
   const rMax = (wiRate.max !== undefined && wiRate.max !== '') ? Number(wiRate.max) : 12;
   if(rExact > rMax) wiRate.max = String(Math.ceil(rExact + 2));
   wiRate.value = Math.max(Number.isFinite(rMin) ? rMin : 0, rExact);
-  document.getElementById('wiSaveVal').textContent='¥'+fmt(mExact)+'/月';
+  document.getElementById('wiSaveVal').textContent=_f0(mExact)+'/月';
   document.getElementById('wiRateVal').textContent=(+wiRate.value).toFixed(1)+'%';
   drawProjectionChart(prj.annual_save, prj.rate);
 }
@@ -543,7 +544,7 @@ resetWhatIf();
     mRows.push(v);
   }
   const baseSim=rows[baseRateIdx];
-  const fmtM=m=>m>=10000?`¥${(m/10000).toFixed(1)}w`:`¥${(m/1000).toFixed(1)}k`;
+  const fmtM=m=>((typeof isEn==='function'&&isEn())||_cc()!=='CNY')?`${_cs()}${_fc(m)}`:(m>=10000?`${_cs()}${(m/10000).toFixed(1)}w`:`${_cs()}${(m/1000).toFixed(1)}k`);
   const matrixHtml=`
     <div class="fi-matrix-wrap">
       <div class="fm-head"><b>储蓄 × 收益 敏感度（岁）</b><span>悬停看复利 · 点击联动曲线</span></div>
@@ -580,7 +581,7 @@ resetWhatIf();
     const roLegR=document.getElementById('fmRoLegR');
     if(!roMain) return;
     if(!hit){
-      roMain.innerHTML=`月存 ¥${fmt(m)} × ${(r*100).toFixed(1)}% · <b>${maxAge} 岁前未达 FI</b>`;
+      roMain.innerHTML=`月存 ${_f0(m)} × ${(r*100).toFixed(1)}% · <b>${maxAge} 岁前未达 FI</b>`;
     }else{
       let deltaHtml='<span class="fm-ro-delta flat">当前基准</span>';
       if(baseSim && baseSim.hit){
@@ -589,7 +590,7 @@ resetWhatIf();
         else if(d>0) deltaHtml=`<span class="fm-ro-delta slow">延后 ${d} 年</span>`;
         else if(m!==baseM || Math.abs(r-rates[baseRateIdx])>1e-6) deltaHtml='<span class="fm-ro-delta flat">同基准</span>';
       }
-      roMain.innerHTML=`月存 ¥${fmt(m)} × ${(r*100).toFixed(1)}% · <b>${hit} 岁 FI</b>${deltaHtml}`;
+      roMain.innerHTML=`月存 ${_f0(m)} × ${(r*100).toFixed(1)}% · <b>${hit} 岁 FI</b>${deltaHtml}`;
     }
     if(roComp) roComp.textContent=`复利占比 ${comp}%`;
     if(roPrin) roPrin.style.width=`${100-comp}%`;
@@ -607,7 +608,7 @@ resetWhatIf();
       if(el.style && el.style.setProperty) el.style.setProperty('--val-pct', ((v-mn)/(mx-mn)*100).toFixed(1)+'%');
     });
     if(typeof syncWhatIf==='function') syncWhatIf();
-    if(typeof toast==='function') toast(`已联动 FI 增长曲线：月存 ¥${fmt(m)} · 年化 ${(r*100).toFixed(1)}%`);
+    if(typeof toast==='function') toast(`已联动 FI 增长曲线：月存 ${_f0(m)} · 年化 ${(r*100).toFixed(1)}%`);
   }
   if(scenEl && scenEl.querySelectorAll){
     const cells=scenEl.querySelectorAll('.fm-cell');
@@ -642,7 +643,7 @@ resetWhatIf();
   const earlyPct=+(PF.early_rate*100).toFixed(1), latePct=+(PF.late_rate*100).toFixed(1);
   const ph=document.getElementById('postHint');
   const med = Number(h.medical_annual) || 0;
-  if(ph) ph.textContent=START+' 岁起 · 今日购买力'+(med>0?'（含医保 ¥'+fmt(med)+'/年）':'');
+  if(ph) ph.textContent=START+' 岁起 · 今日购买力'+(med>0?'（含医保 '+_f0(med)+'/年）':'');
   const pl=document.getElementById('postLeg');
   if(pl) pl.innerHTML=`<span><i style="background:var(--s1)"></i>固定 ${earlyPct}% 提款</span><span><i class="dash"></i>${SWITCH} 岁后按 ${latePct}% 提款</span>`;
   const W=520,H=200,L=46,Rr=16,T=12,B=26, PW=W-L-Rr, PH=H-T-B;
@@ -671,7 +672,7 @@ resetWhatIf();
   }
   const ticks=tickAges.map(a=>`<text x="${x(a)}" y="${H-10}" text-anchor="middle" font-size="10" fill="var(--ink2)">${a}岁</text>`).join('');
   const gy=[0,maxY/2,maxY].map(v=>`<line x1="${L}" y1="${y(v)}" x2="${W-Rr}" y2="${y(v)}" stroke="var(--grid)"/>
-    <text class="pv-svg" x="${L-6}" y="${y(v)+3}" text-anchor="end" font-size="9.5" fill="var(--ink2)">${Math.round(v/1e4)}万</text>`).join('');
+    <text class="pv-svg" x="${L-6}" y="${y(v)+3}" text-anchor="end" font-size="9.5" fill="var(--ink2)">${_fc(v)}</text>`).join('');
 
   el.innerHTML=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">
     ${gy}${ticks}
@@ -699,7 +700,7 @@ resetWhatIf();
     pxd1.setAttribute('cx', cxp); pxd1.setAttribute('cy', cy1); pxd1.setAttribute('opacity', 1);
     pxd2.setAttribute('cx', cxp); pxd2.setAttribute('cy', cy2); pxd2.setAttribute('opacity', 1);
     const diff=k.value-b.value;
-    tt.innerHTML=`<b>${age} 岁</b><br>${earlyPct}% 提款 ¥${fmt(k.value)}<br>${SWITCH} 岁后 ${latePct}% ¥${fmt(b.value)}${diff>1?`（少 ¥${fmt(diff)}）`:''}`;
+    tt.innerHTML=`<b>${age} 岁</b><br>${earlyPct}% 提款 ${_f0(k.value)}<br>${SWITCH} 岁后 ${latePct}% ${_f0(b.value)}${diff>1?`（少 ${_f0(diff)}）`:''}`;
     tt.style.left=(cxp/W*100)+'%';
     tt.style.top=(Math.min(cy1,cy2)/H*100)+'%';
     tt.classList.add('on');
@@ -720,14 +721,14 @@ resetWhatIf();
       : ` ｜ ${END}岁历史存活率（2009+/全历史）：3.5% ${esc(mcPost.survival_35)}%/${esc((mcPost.full&&mcPost.full.survival_35)||'—')}%；4%动态 ${esc(mcPost.survival_40_dyn)}%/${esc((mcPost.full&&mcPost.full.survival_40_dyn)||'—')}%`;
   }
   document.getElementById('postNote').innerHTML =
-    `<span style="color:var(--s1)">■</span> 固定支出 ¥${fmt(SPEND)}/年：${END} 岁 ¥${fmt(k90)}　` +
-    `<span style="color:var(--s2)">■</span> ${SWITCH} 岁后 ${latePct}%：${END} 岁 ¥${fmt(b90)}${survTxt}`;
+    `<span style="color:var(--s1)">■</span> 固定支出 ${_f0(SPEND)}/年：${END} 岁 ${_f0(k90)}　` +
+    `<span style="color:var(--s2)">■</span> ${SWITCH} 岁后 ${latePct}%：${END} 岁 ${_f0(b90)}${survTxt}`;
 })();
 
 /* ---- tables ---- */
 function buildTables(){
   const curTotal = (DATA.assets || []).reduce((s, a) => s + (Number(a.value) || 0), 0);
-  const rowsA = DATA.assets.map(a=>`<tr><td>${esc(a.name)}</td><td class="num">${fmt(a.value)}</td><td class="num">${pct(a.value,curTotal).toFixed(1)}%</td></tr>`).join('');
+  const rowsA = DATA.assets.map(a=>`<tr><td${assetCat(a) !== 'cash' ? ' data-no-i18n' : ''}>${esc(a.name)}</td><td class="num">${fmt(a.value)}</td><td class="num">${pct(a.value,curTotal).toFixed(1)}%</td></tr>`).join('');
   const rowsE = expList.map(e=>`<tr><td>${esc(e.name)}</td><td class="num">${fmt(e.value)}</td><td class="num">${pct(e.value,expSum).toFixed(1)}%</td></tr>`).join('');
   const rowsP = pts.filter((p,i)=>i%2===0||i===pts.length-1).map(p=>`<tr><td>${p.age} 岁</td><td class="num">${fmt(p.value)}</td></tr>`).join('');
   document.getElementById('tables').innerHTML = `

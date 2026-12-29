@@ -43,7 +43,8 @@ function renderCategoryBars(d) {
   const budgets = (!isRangeMode() && d.budgets) || {};
   const anomalies = (!isRangeMode() && d.compare && d.compare.cat_anomalies) || {};
   const hasBudget = Object.values(budgets).some(v => v > 0);
-  const labelW = 76, valueW = hasBudget ? 176 : 138, rowH = 27, barH = 18, top = 6;
+  const isEnMode = typeof isEn === 'function' && isEn();
+  const labelW = isEnMode ? 96 : 76, valueW = hasBudget ? 176 : 138, rowH = 27, barH = 18, top = 6;
   const max = Math.max(...items.map(x => x.amount));
   const totalCat = items.reduce((s, x) => s + x.amount, 0) || 1;
   const plotW = Math.max(60, W - labelW - valueW);
@@ -69,7 +70,9 @@ function renderCategoryBars(d) {
       else if (it.amount >= cap * 0.9) valFill = 'var(--warn)';
     }
     if (anom) valTxt += ' 异常';
-    const shortName = it.name.length > 6 ? it.name.slice(0, 6) + '…' : it.name;
+    const dispCat = (isEnMode && typeof tr === 'function') ? tr(it.name) : it.name;
+    const maxCatLen = isEnMode ? 14 : 6;
+    const shortName = dispCat.length > maxCatLen ? dispCat.slice(0, maxCatLen) + '…' : dispCat;
     svg.appendChild(svgEl('text', {
       x: labelW - 8, y: y + barH / 2 + 4, 'text-anchor': 'end', fill: 'var(--ink2)', 'font-size': '12'
     })).textContent = shortName;
@@ -110,7 +113,7 @@ function renderMerchants(d) {
     const y = top + i * rowH;
     const bw = Math.max(2, plotW * (it.amount / max));
     const name = it.name.length > 10 ? it.name.slice(0, 10) + '…' : it.name;
-    const t = svgEl('text', {x: labelW - 8, y: y + barH / 2 + 4, 'text-anchor': 'end', fill: 'var(--ink2)', 'font-size': '12'});
+    const t = svgEl('text', {x: labelW - 8, y: y + barH / 2 + 4, 'text-anchor': 'end', fill: 'var(--ink2)', 'font-size': '12', 'data-no-i18n': '1'});
     t.textContent = name;
     svg.appendChild(t);
     svg.appendChild(svgEl('path', {d: barPath(labelW, y, bw, barH, 3), fill: barColor(i)}));
@@ -319,8 +322,9 @@ function renderTrend(d) {
       }</tbody></table>`;
   if (!data.length) { el.innerHTML = '<p class="note">暂无数据</p>'; return; }
 
+  const isEnT = typeof isEn === 'function' && isEn();
   const W = Math.max(320, el.clientWidth), H = 200;
-  const l = 44, r = 54, t = 14, b = 26;
+  const l = 54, r = isEnT ? 94 : 68, t = 14, b = 26;
   const plotW = W - l - r, plotH = H - t - b;
   const maxV = Math.max(100, ...data.flatMap(x => [x.income, x.expense]));
   const step = niceStep(maxV);
@@ -329,9 +333,10 @@ function renderTrend(d) {
   const y = v => t + plotH - (v / yMax) * plotH;
 
   const svg = svgEl('svg', {width: W, height: H, role: 'img', 'aria-label': '近十二个月收入支出折线图'});
+  const numLoc = isEnT ? 'en-US' : 'zh-CN';
   for (let v = 0; v <= yMax; v += step) {
     svg.appendChild(svgEl('line', {x1: l, x2: l + plotW, y1: y(v), y2: y(v), stroke: 'var(--grid)', 'stroke-width': 1}));
-    svg.appendChild(svgEl('text', {class: 'pv-svg', x: l - 8, y: y(v) + 4, 'text-anchor': 'end', fill: 'var(--ink3)', 'font-size': '11', 'font-variant-numeric': 'tabular-nums'})).textContent = Math.round(v).toLocaleString('zh-CN');
+    svg.appendChild(svgEl('text', {class: 'pv-svg', x: l - 8, y: y(v) + 4, 'text-anchor': 'end', fill: 'var(--ink3)', 'font-size': '11', 'font-variant-numeric': 'tabular-nums'})).textContent = Math.round(v).toLocaleString(numLoc);
   }
   data.forEach((m, i) => {
     if (data.length === 1 || i === 0 || i === data.length - 1 || i === Math.floor((data.length - 1) / 2)) {

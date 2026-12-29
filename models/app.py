@@ -46,6 +46,7 @@ if FRESH_SANDBOX:
     ROOT = _SANDBOX_BASE / "root"
     os.environ["FINANCE_ROOT"] = str(ROOT)
     LOCAL = _SANDBOX_BASE / "local"
+    os.environ["PRISVEST_MAIL_DIR"] = str(LOCAL / "mail")
     APP_TITLE = "Prisvest [新用户沙盒]"
     _MUTEX_NAME = "Local\\FinanceBoardAppSandbox"
 else:
@@ -924,7 +925,7 @@ class Api:
             except Exception:
                 pass
             zip_bytes = _rb.build_sanitized_backup_zip(
-                self._srv.DATA.parent, self._ledger, mail_cfg_path=mail_cfg_p
+                self._srv.DATA.parent, self._ledger, mail_cfg_path=mail_cfg_p, data_lock=self._srv._DATA_LOCK
             )
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(zip_bytes)
@@ -971,6 +972,7 @@ def _reset_sandbox():
     wv_dir = LOCAL / "webview"
     shutil.rmtree(wv_dir, ignore_errors=True)
     wv_dir.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(LOCAL / "mail", ignore_errors=True)
 
 
 def main():

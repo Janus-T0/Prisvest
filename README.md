@@ -1,93 +1,109 @@
 # Prisvest
 
-**本地优先的个人财务与定投估值看板（Windows 桌面端）**
+[![Latest Release](https://img.shields.io/github/v/release/Janus-T0/Prisvest)](https://github.com/Janus-T0/Prisvest/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 
-> 账单、持仓金额与份额仅保存在本地，不上传云端；刷新行情时会向东方财富、腾讯发送基金或指数代码以拉取公开行情；检查更新时会请求 GitHub Releases API（`Janus-T0/Prisvest`）。
+**English** | [简体中文](README.zh-CN.md)
+
+**Local-first personal finance, ledger, and investment dashboard for Windows**
+
+> All bills, holdings, shares, and credentials stay on your machine — nothing is uploaded to any cloud server. IMAP tokens and encrypted-bill passwords are protected with Windows DPAPI.
+> Network requests are strictly limited to:
+> - Public fund/index/ETF quotes (Eastmoney / Tencent / Yahoo Finance `query1.finance.yahoo.com`) when you refresh market data
+> - Public FX rates (jsDelivr `currency-api`, with `open.er-api.com` fallback) when updating exchange rates
+> - GitHub Releases API (`Janus-T0/Prisvest`) when checking for updates
+> - User-configured IMAP servers when running optional mail sync
 >
-> **免责声明与适用边界**：本项目是通用的本地财务记录与资产配置工具，**不构成任何投资建议**。
-> - 默认采用 5 类资产参考配比（权益 60% / 债券 20% / 黄金 10% / 现金 10% / 其他 0%），不含任何个人持仓或地域社保/医保假设。
-> - `params.enable_l4`（A 股宽基估值止盈）仅用于命令行脚本 `models/valuation.py`，默认关闭：实证仅适用于高波动均值回归的 A 股宽基，不适合美股宽基（如标普500）。
-> - 有高息负债或 1–3 年内有大额刚性支出者，优先还债与留足现金。
+> **Disclaimer**: Prisvest is a general-purpose local personal finance and asset allocation tool and **does not constitute investment advice**.
+> - Default target allocation is a generic 5-class template (Equity 60% / Bond 20% / Gold 10% / Cash 10% / Other 0%) with no personal holdings or region-specific social-security assumptions.
+> - `params.enable_l4` (A-share broad-index valuation take-profit) is CLI-only in `models/valuation.py` and disabled by default; it is suited only for high-volatility mean-reverting A-share indices, not US broad indices such as the S&P 500.
+> - Prioritize paying down high-interest debt and keeping an emergency cash buffer for near-term obligations.
 
-## 界面预览
+## Screenshots
 
-| 投资总览与持仓行情 | 记账收支、预算与固定支出 |
+> Note: Prisvest supports a **bilingual English / Simplified Chinese UI** (defaulting to English for new installs; existing v1.0 configs without a `language` key stay in Simplified Chinese), multi-currency display, FX conversion, and Chinese/English bank CSV/XLSX import.
+
+| Investment Overview & Holdings | Ledger, Budgets & Recurring Expenses |
 | :---: | :---: |
-| ![投资总览](docs/screenshots/invest.png) | ![记账看板](docs/screenshots/books.png) |
+| ![Investment Overview](docs/screenshots/invest.png) | ![Ledger Dashboard](docs/screenshots/books.png) |
 
 <details>
-<summary>首次冷启动欢迎页与分步引导</summary>
+<summary>First-Run Welcome Page & Setup Wizard</summary>
 
-![欢迎页](docs/screenshots/welcome.png)
+![Welcome Page](docs/screenshots/welcome.png)
 
 </details>
 
-## 功能
+## Features
 
-- **桌面体验与首次引导**：
-  - 基于 `pywebview` + Edge WebView2 的无边框圆角窗口，支持任务栏最小化/还原、DWM 动画与高 DPI 自适应。
-  - 首次启动进入独立欢迎页与分步配置向导，支持初始化个人配置、从备份 ZIP 恢复或跳过直接进入。
-  - 支持在「设置」中切换「仅记账 / 投资 + 记账」使用模式、调整侧边栏导航顺序、暗/亮双主题（`D`）及隐私防肩窥模糊（`P`）。
-- **记账与对账（`记账/`）**：
-  - 支持拖拽或选择导入微信账单（XLSX/CSV）、支付宝账单（CSV/ZIP）、银行卡活期流水（主流银行 CSV/XLSX 及建行/招行等 PDF/ZIP）；加密压缩包与 PDF 支持弹窗输入密码重试。
-  - **邮箱自动同步账单（`记账/mail_sync.py`）**：支持 QQ / 163 / 126 / Gmail 等多账号 IMAP 自动拉取账单附件，邮箱授权码与发件人加密账单密码均使用 Windows DPAPI 本机加密保存。
-  - 自动去重、银行与平台流水交叉核对、退款冲减、差旅报销与代付回款对冲，以及周期固定支出识别。
-  - 自定义消费分类与月度预算上限、商家分类规则与内部划转关键词管理（支持可选批量回溯历史账单）、批量改分类与当前筛选 CSV 导出。
-  - **本地数据一键备份与恢复**：支持导出脱敏备份 ZIP（自动排除邮箱授权码与账单密码）及一键恢复备份（覆盖前自动备份现有文件到 `backups/`，保留本机邮箱凭据）。
-- **投资估值与目标规划（`models/`）**：
-  - 支持 5 类资产目标配比（权益 / 债券 / 黄金 / 现金 / 其他）与再平衡偏离提醒。
-  - 基金行情刷新、持仓盈亏追踪与月度定投记录。
-  - 统一两栏「投资设置」弹窗，支持目标模式切换（无目标 / 储蓄目标 / FI 测算）与首页模块按需开关。
-  - 自选海外 QDII 限购与溢价雷达（标普500 / 纳指100 / 日经225 / 德国DAX，默认全部关闭）。
-  - 命令行估值与组合回测脚本（`models/valuation.py`、`models/backtest*.py`），提供沪深300 PE 分位、中证红利股息率、Bootstrap 退休存活率模拟与可选 L4 / CAPE 护栏信号。
+- **Desktop Experience & Onboarding**:
+  - Frameless rounded desktop window powered by `pywebview` + Edge WebView2, with native taskbar minimize/restore, DWM animations, and high-DPI scaling.
+  - Isolated first-run welcome page and step-by-step setup wizard: initialize your profile, restore from a backup ZIP, or skip directly into a clean blank workspace.
+  - Toggle between **Ledger-only** and **Invest + Ledger** modes in Settings, customize sidebar navigation order, switch light/dark themes (`D`), and enable shoulder-surfing privacy blur (`P`).
+  - **10 built-in display currencies** (`CNY, USD, HKD, EUR, GBP, JPY, SGD, AUD, CAD, TWD`) with auto-fetched public FX rates, offline fallback cache, and manual rate overrides.
+- **Ledger & Reconciliation (`记账/`)**:
+  - Drag-and-drop import for **WeChat Pay** (XLSX/CSV), **Alipay** (CSV/ZIP), **Chinese & English/overseas bank statements** (CSV/XLSX and bank PDFs/ZIPs), with interactive password prompts and retry for encrypted archives and PDFs.
+  - **Automatic currency detection & isolation**: Detects currencies from dedicated columns, amount symbols (`$`, `€`, `£`, `HK$`, `NT$`, `S$`, `CA$`, `円`, etc.), column headers, and statement preambles; handles overseas date formats (`MM/DD/YYYY`, `DD/MM/YYYY`, ISO `T...Z`, named months). Bank-vs-platform deduplication matches currencies so `$100` never collides with `¥100`.
+  - **Optional read-only IMAP mail sync (`记账/mail_sync.py`)**: Pulls bill attachments from Gmail, Outlook/Hotmail, iCloud Mail, QQ, 163, 126, or custom IMAP servers in read-only mode; credentials are encrypted locally with Windows DPAPI.
+  - Automatic deduplication, bank-vs-platform cross-matching, refund netting, reimbursement/repayment offsetting, and recurring-expense detection.
+  - Custom spending categories, monthly budget caps, merchant classification rules, internal transfer keywords (with optional historical backfill), bulk recategorization, and filtered CSV export.
+  - **One-click sanitized backup & restore**: Export a backup ZIP that strips IMAP tokens and bill passwords, and restore safely with automatic pre-restore backups to `%LOCALAPPDATA%\FinanceModel\backups\pre_restore_*` while preserving local mail credentials.
+- **Portfolio, Valuation & Planning (`models/`)**:
+  - 5-class target allocation (Equity / Bond / Gold / Cash / Other) with rebalancing drift alerts.
+  - Mixed-currency holdings with lossless base-currency revaluation (original currencies and cost basis are preserved).
+  - Global stock/ETF (`VOO`, `QQQ`, `2800.HK`, `CSPX.L`, etc.) and China mutual fund quote/NAV tracking, P&L breakdown, and scheduled monthly DCA logging.
+  - Unified two-column **Investment Settings** modal supporting goal modes (None / Savings Goal / FIRE projection) and per-module visibility toggles.
+  - Optional QDII subscription-quota & premium radar (S&P 500 / Nasdaq-100 / Nikkei 225 / DAX, all off by default).
+  - CLI valuation and Monte Carlo backtest scripts (`models/valuation.py`, `models/backtest*.py`) with CSI 300 PE percentile, CSI Dividend yield, bootstrap retirement survival simulations, and optional L4 / CAPE guardrails.
 
-## 运行环境
+## Requirements
 
-- Windows 10 / 11（需 Edge WebView2 Runtime）
-- Python 3.10+（仅源码运行需要）
+- Windows 10 / 11 (with Edge WebView2 Runtime)
+- Python 3.10+ (only required when running from source)
 
-## 快速开始
+## Quick Start
 
-### 方式一：免安装版（推荐，无需安装 Python）
+### Option 1: Portable Release (Recommended, no Python required)
 
-1. 前往 GitHub Releases 下载 `Prisvest-win64.zip` 并解压到任意目录。
-2. 直接双击 `Prisvest.exe` 启动，首次运行会进入欢迎页与分步配置向导（可新建配置、从备份 ZIP 恢复或跳过配置直接进入并生成空白初始档，不含演示假持仓）。
-3. **应用内更新（v1.0.0 起）**：侧边栏左下角点击版本号即可检查 GitHub Releases 新版；独立 exe 模式支持自动下载、校验 SHA256 并原地覆盖重启（保留全部个人数据）。
+1. Download `Prisvest-win64.zip` from [GitHub Releases](https://github.com/Janus-T0/Prisvest/releases/latest) and extract it to any folder.
+2. Double-click `Prisvest.exe`. On first launch, the welcome wizard lets you configure your setup, restore a backup ZIP, or skip into a clean empty profile (no sample holdings).
+3. **In-app updater (v1.0.0+)**: Click the version number in the bottom-left sidebar to check for new GitHub Releases. Standalone builds download, verify SHA256, update in place, and restart while keeping all personal data.
 
-### 方式二：源码运行（需 Python 3.10+）
+### Option 2: Run from Source (Python 3.10+)
 
-1. 克隆或下载仓库后，直接双击根目录 `start.bat`（首次会自动创建 `%LOCALAPPDATA%\FinanceModel\venv`、安装依赖并启动；国内网络可先设置环境变量 `PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`）。
-2. （可选）按需复制并修改以下本地文件（已加入 `.gitignore`，不会被提交）：
-   - `data.example.json` → `data.json`（仓位与目标）
-   - `models/config.example.json` → `models/config.json`（配置规则参数）
-   - `记账/rules.example.json` → `记账/rules.json`（配置自动分类与报销公司关键词 `reimb_merchants`）
-3. （可选）打包 exe：
-   - 完整免 venv 版：`models\build_exe.bat --standalone`（输出到 `dist\Prisvest\Prisvest.exe`；推送 `v*` 标签也会由 GitHub Actions 自动打包发布到 Releases）。
-   - 轻量本地版：`models\build_exe.bat`（输出到 `app\Prisvest\Prisvest.exe`，依赖本机 venv 跨天刷新）。
-   - 重新生成图标需额外安装 `Pillow`（`pip install pillow` 后运行 `python icon_gen.py`）。
+1. Clone or download the repository, then double-click `start.bat` at the repo root (first run creates `%LOCALAPPDATA%\FinanceModel\venv`, installs dependencies, and launches the app).
+2. *(Optional)* Copy and customize the gitignored local config files:
+   - `data.example.json` → `data.json` (holdings and targets)
+   - `models/config.example.json` → `models/config.json` (rules and preferences)
+   - `记账/rules.example.json` → `记账/rules.json` (auto-classification and `reimb_merchants` keywords)
+3. *(Optional)* Build executables:
+   - Standalone (no venv required): `models\build_exe.bat --standalone` (outputs `dist\Prisvest\Prisvest.exe`; pushing a `v*` tag triggers GitHub Actions to build and publish a release).
+   - Lightweight local build: `models\build_exe.bat` (outputs `app\Prisvest\Prisvest.exe`, uses the local venv for daily refreshes).
+   - Regenerating icons requires `Pillow` (`pip install pillow`, then `python icon_gen.py`).
 
-## 目录结构
+## Project Structure
 
-- `models/`：桌面入口 `app.py`、本地服务 `serve_dashboard.py`、路由模块（`routes_invest.py` / `routes_books.py` / `routes_mail.py`）、并发文件锁 `safeio.py`、自检脚本 `health_check.py`、行情更新与回测脚本
-- `记账/`：账单解析器 `importers.py`、账本核心 `ledger.py`（分类引擎 `ledger_classify.py`、统计分析 `ledger_analytics.py`）、邮箱同步 `mail_sync.py` 与分类规则
-- `static/`：公共与页面样式（`css/common.css`、`css/dash.css`、`css/books.css`、`css/welcome.css`）及前端脚本（`js/common.js`、`js/dash_*.js`、`js/books_*.js`、`js/welcome.js`）
-- `dashboard.template.html` / `books.template.html` / `welcome.template.html`：投资页、记账页与首次启动欢迎页模板
-- `icon_gen.py` / `icon.ico`：应用图标生成脚本与图标文件
+- `models/`: Desktop launcher `app.py`, local HTTP server `serve_dashboard.py`, route modules (`routes_invest.py`, `routes_books.py`, `routes_mail.py`), atomic I/O & FX helpers `safeio.py`, self-check `health_check.py`, market refresh and backtest scripts
+- `记账/`: Statement parser `importers.py`, ledger core `ledger.py` (`ledger_classify.py`, `ledger_analytics.py`), IMAP sync `mail_sync.py`, and classification rules
+- `static/`: Shared and page stylesheets (`css/common.css`, `css/dash.css`, `css/books.css`, `css/welcome.css`) and frontend scripts (`js/i18n.js`, `js/common.js`, `js/dash_*.js`, `js/books_*.js`, `js/mail_sync.js`, `js/welcome.js`)
+- `dashboard.template.html` / `books.template.html` / `welcome.template.html`: HTML templates for the Investment, Ledger, and Welcome views
+- `icon_gen.py` / `icon.ico`: App icon generator and icon asset
 
-## 测试
+## Testing
 
 ```powershell
-# 一键静态不变量检查 + 全部单元测试（推荐）
+# Static invariant checks + full unit test suite (recommended)
 python models\health_check.py
 
-# 或分别运行单元测试
+# Or run unit test suites individually
 & "$env:LOCALAPPDATA\FinanceModel\venv\Scripts\python.exe" -m unittest discover -s models/tests
 & "$env:LOCALAPPDATA\FinanceModel\venv\Scripts\python.exe" -m unittest discover -s 记账/tests
 ```
 
-## 维护说明
+## Maintenance
 
-个人项目开源共享，PR/Issue 随缘处理。`akshare` 与各平台账单格式变动可能导致解析失效，欢迎提交修复。
+This is a personal open-source project; PRs and issues are reviewed on a best-effort basis. Changes to `akshare` or bank/platform statement formats may break parsers — fixes are welcome.
 
 ## License
 

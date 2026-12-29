@@ -63,12 +63,18 @@
           </div>
         </div>
 
-        <div class="wl-field-block">
-          <div class="wl-label">外观主题</div>
-          <div class="wl-seg" id="wlThemeSeg">
-            <button type="button" data-theme-opt="system">跟随系统</button>
-            <button type="button" data-theme-opt="light">浅色</button>
-            <button type="button" data-theme-opt="dark">深色</button>
+        <div class="wl-field-block wl-grid2">
+          <div>
+            <div class="wl-label">外观主题</div>
+            <div class="wl-seg" id="wlThemeSeg">
+              <button type="button" data-theme-opt="system">跟随系统</button>
+              <button type="button" data-theme-opt="light">浅色</button>
+              <button type="button" data-theme-opt="dark">深色</button>
+            </div>
+          </div>
+          <div>
+            <div class="wl-label">主显示币种</div>
+            <select id="wlCurrency" class="wl-select" aria-label="主显示币种"></select>
           </div>
         </div>
 
@@ -85,11 +91,11 @@
             <div class="wl-label">基础资金 <small>可选，留空默认 0</small></div>
             <div class="wl-grid2">
               <label class="wl-input-lbl">
-                <span>当前现金 / 应急金（元）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="活期存款、余额宝、货币基金等随时可取的备用资金；计入净资产，但不计入投资仓/FIRE 基数。留空默认 0。">?</span></span>
+                <span>当前现金 / 应急金（<span class="cur-unit">元</span>）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="活期存款、余额宝、货币基金等随时可取的备用资金；计入净资产，但不计入投资仓/FIRE 基数。留空默认 0。">?</span></span>
                 <input type="number" id="wlCash" min="0" step="100" placeholder="0">
               </label>
               <label class="wl-input-lbl">
-                <span>当前负债（元）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="信用卡未还账单、消费贷等需要偿还的负债；净资产 = 全部资产 − 负债。留空默认 0。">?</span></span>
+                <span>当前负债（<span class="cur-unit">元</span>）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="信用卡未还账单、消费贷等需要偿还的负债；净资产 = 全部资产 − 负债。留空默认 0。">?</span></span>
                 <input type="number" id="wlDebt" min="0" step="100" placeholder="0">
               </label>
             </div>
@@ -106,7 +112,7 @@
 
         <div class="wl-grid2">
           <label class="wl-input-lbl">
-            <span>月度核心消费预警线（元/月，0 关闭）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="剔除偶发大额后的日常开支警戒线；单月超出该金额时记账页会标黄提醒。填 0 表示关闭预警。">?</span></span>
+            <span>月度核心消费预警线（<span class="cur-unit">元</span>/月，0 关闭）<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="剔除偶发大额后的日常开支警戒线；单月超出该金额时记账页会标黄提醒。填 0 表示关闭预警。">?</span></span>
             <input type="number" id="wlCoreAlert" min="0" step="100" placeholder="5000">
           </label>
           <label class="wl-input-lbl">
@@ -159,7 +165,7 @@
             <input type="text" id="wlGoalName" maxlength="40" placeholder="如：买房首付 / 储蓄目标">
           </label>
           <label class="wl-input-lbl">
-            <span>目标金额（元）</span>
+            <span>目标金额（<span class="cur-unit">元</span>）</span>
             <input type="number" id="wlGoalAmt" min="0" step="1000" value="500000">
           </label>
         </div>
@@ -170,11 +176,11 @@
             <input type="number" id="wlStartAge" min="18" max="80" step="1" value="25">
           </label>
           <label class="wl-input-lbl">
-            <span>年税后收入（元）</span>
+            <span>年税后收入（<span class="cur-unit">元</span>）</span>
             <input type="number" id="wlAnnualInc" min="0" step="1000" value="120000">
           </label>
           <label class="wl-input-lbl">
-            <span>年生活支出（元）</span>
+            <span>年生活支出（<span class="cur-unit">元</span>）</span>
             <input type="number" id="wlBaseSpend" min="1" step="1000" value="60000">
           </label>
         </div>
@@ -187,12 +193,13 @@
           <div class="wl-hold-wrap">
             <div class="wl-hold-grid wl-hold-head">
               <span></span>
-              <span>基金代码<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="填 6 位场外基金代码可自动识别名称与类别，后续自动拉取净值与涨跌幅；非基金资产可留空。">?</span></span>
+              <span>代码/Ticker<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="填 6 位国内基金代码或美/港股 ETF 代码（如 000311、VOO、2800.HK）可自动识别名称、类别与币种；非行情资产可留空。">?</span></span>
               <span>名称</span>
               <span>类别</span>
-              <span class="r">当前金额(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="该资产当前的最新总市值，用于计算净资产、持仓占比与资产配比偏离。">?</span></span>
-              <span class="r">原始成本(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="累计投入该资产的真实本金，用于计算持有收益与收益率；不填则默认等于当前金额（持有收益从 0 起算）。">?</span></span>
-              <span class="r">月定投(元)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="计划每月自动投入该标的的金额；每月定投日后刷新行情时按计划记入份额，填 0 表示不定投。">?</span></span>
+              <span>币种</span>
+              <span class="r">当前金额<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="该资产当前的最新总市值，用于计算净资产、持仓占比与资产配比偏离。">?</span></span>
+              <span class="r">原始成本<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="累计投入该资产的真实本金，用于计算持有收益与收益率；不填则默认等于当前金额（持有收益从 0 起算）。">?</span></span>
+              <span class="r">月定投<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="计划每月自动投入该标的的金额；每月定投日后刷新行情时按计划记入份额，填 0 表示不定投。">?</span></span>
               <span class="r">申购费率(%)<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="输入 6 位代码自动带出主流平台 1 折申购费率（C 类为 0%），可按实际购买渠道手改；留空默认 0.10%。">?</span></span>
             </div>
             <div id="wlHoldRows"></div>
@@ -203,18 +210,18 @@
       <!-- 第 4 步：目标配比与汇总确认 -->
       <div class="wl-step" id="wlStep4" hidden>
         <h2 class="wl-step-title">目标配比与汇总确认</h2>
-        <p class="wl-step-sub">核对初始配置；若跳过配比，将使用默认权益 60% / 债券 40%。</p>
+        <p class="wl-step-sub">核对初始配置；若跳过配比，将使用默认 60/20/10/10/0。</p>
 
         <div class="wl-field-block">
           <div class="wl-sec-head">
             <div class="wl-label" style="margin:0">5 类目标配比<span class="help-q" tabindex="0" role="note" aria-label="说明" data-tip="设定权益、债券、黄金、现金、其他五类资产的理想占比（合计须为 100%），用于判断超配/低配并给出再平衡提示。">?</span> <small id="wlAllocSum">合计 100%</small></div>
-            <button type="button" class="wl-add-btn" id="wlAllocDefaultBtn">恢复默认 60/40</button>
+            <button type="button" class="wl-add-btn" id="wlAllocDefaultBtn">恢复默认 60/20/10/10</button>
           </div>
           <div class="wl-grid5">
             <label class="wl-input-lbl"><span>权益 (%)</span><input type="number" id="wlAllocEq" min="0" max="100" step="1" value="60"></label>
-            <label class="wl-input-lbl"><span>债券 (%)</span><input type="number" id="wlAllocBond" min="0" max="100" step="1" value="40"></label>
-            <label class="wl-input-lbl"><span>黄金 (%)</span><input type="number" id="wlAllocGold" min="0" max="100" step="1" value="0"></label>
-            <label class="wl-input-lbl"><span>现金 (%)</span><input type="number" id="wlAllocCash" min="0" max="100" step="1" value="0"></label>
+            <label class="wl-input-lbl"><span>债券 (%)</span><input type="number" id="wlAllocBond" min="0" max="100" step="1" value="20"></label>
+            <label class="wl-input-lbl"><span>黄金 (%)</span><input type="number" id="wlAllocGold" min="0" max="100" step="1" value="10"></label>
+            <label class="wl-input-lbl"><span>现金 (%)</span><input type="number" id="wlAllocCash" min="0" max="100" step="1" value="10"></label>
             <label class="wl-input-lbl"><span>其他 (%)</span><input type="number" id="wlAllocOther" min="0" max="100" step="1" value="0"></label>
           </div>
         </div>
@@ -241,11 +248,32 @@
       </div>
     </div>
   </section>
+
+  <div class="wl-lang-wrap" id="wlLangWrap" data-no-i18n>
+    <div class="wl-lang-menu" id="wlLangMenu" role="menu" hidden>
+      <button type="button" class="wl-lang-opt" role="menuitemradio" data-lang-opt="en" aria-checked="true">
+        <span>English</span><span class="wl-lang-chk" aria-hidden="true">✓</span>
+      </button>
+      <button type="button" class="wl-lang-opt" role="menuitemradio" data-lang-opt="zh-CN" aria-checked="false">
+        <span>简体中文</span><span class="wl-lang-chk" aria-hidden="true">✓</span>
+      </button>
+    </div>
+    <button type="button" class="wl-lang-btn" id="wlLangBtn" aria-haspopup="menu" aria-expanded="false" aria-label="Language">
+      <svg class="wl-lang-ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5"/>
+        <path d="M2.5 12h19"/>
+        <path d="M12 2.5a14.5 14.5 0 0 1 0 19"/>
+        <path d="M12 2.5a14.5 14.5 0 0 0 0 19"/>
+      </svg>
+      <span id="wlLangLbl">Language</span>
+    </button>
+  </div>
 </main>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="ui-tip" id="uiTip" role="tooltip"></div>
 
+<script src="/static/js/i18n.js"></script>
 <script src="/static/js/common.js"></script>
 <script src="/static/js/welcome.js"></script>
 </body>

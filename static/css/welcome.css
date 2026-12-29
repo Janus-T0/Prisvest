@@ -14,8 +14,90 @@ html.is-desktop body{
   display:flex;
   align-items:center;
   justify-content:center;
-  padding:48px 24px 40px;
+  position:relative;
+  padding:48px 24px 64px;
 }
+.wl-lang-wrap{
+  position:fixed;
+  right:24px;
+  bottom:20px;
+  z-index:40;
+  -webkit-app-region:no-drag;
+}
+.wl-lang-btn{
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  height:36px;
+  padding:0 8px;
+  font-size:14px;
+  font-weight:500;
+  letter-spacing:.01em;
+  border:none;
+  border-radius:var(--r-sm);
+  background:transparent;
+  box-shadow:none;
+  color:var(--ink2);
+  cursor:pointer;
+}
+.wl-lang-btn:hover,
+.wl-lang-btn[aria-expanded="true"]{
+  color:var(--ink);
+  background:transparent;
+  border-color:transparent;
+}
+.wl-lang-ico{
+  width:18px;
+  height:18px;
+  flex:none;
+  opacity:.88;
+}
+.wl-lang-menu{
+  position:absolute;
+  right:0;
+  bottom:calc(100% + 8px);
+  min-width:156px;
+  padding:6px;
+  background:var(--surface);
+  border:1px solid var(--border-strong);
+  border-radius:var(--r-sm);
+  box-shadow:0 8px 24px rgba(0,0,0,.28);
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+}
+.wl-lang-menu[hidden]{display:none}
+.wl-lang-opt{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  width:100%;
+  height:34px;
+  padding:0 12px;
+  border:none;
+  border-radius:2px;
+  background:transparent;
+  color:var(--ink2);
+  font-size:13.5px;
+  font-weight:500;
+  text-align:left;
+  cursor:pointer;
+}
+.wl-lang-opt:hover{
+  background:var(--surface-hover);
+  border-color:transparent;
+  color:var(--ink);
+}
+.wl-lang-opt.on{
+  color:var(--ink);
+  font-weight:600;
+}
+.wl-lang-chk{
+  opacity:0;
+  font-size:13px;
+}
+.wl-lang-opt.on .wl-lang-chk{opacity:1}
 
 /* ---- 画面 0：居中启动欢迎页 ---- */
 .wl-hero{
@@ -233,11 +315,20 @@ html.is-desktop body{
 
 .wl-seg{
   display:inline-flex;
+  align-items:center;
+  height:38px;
   gap:3px;
   padding:3px;
   border-radius:var(--r-ctrl);
   background:var(--surface2);
   border:1px solid var(--border);
+}
+.wl-grid2 > div > .wl-seg{
+  display:flex;
+  width:100%;
+}
+.wl-grid2 > div > .wl-seg button{
+  flex:1;
 }
 .wl-seg button{
   padding:6px 14px;
@@ -269,6 +360,8 @@ html.is-desktop body{
 }
 .wl-input-lbl small{color:var(--ink3);font-size:11.5px}
 .wl-input-lbl input,
+.wl-input-lbl select,
+.wl-select,
 .wl-hold-grid input,
 .wl-hold-grid select,
 .wl-pw-row input{
@@ -284,7 +377,14 @@ html.is-desktop body{
   outline:none;
   transition:border-color .15s var(--ease-out),background-color .15s var(--ease-out);
 }
+.wl-select{
+  height:38px;
+  padding:0 10px;
+  cursor:pointer;
+}
 .wl-input-lbl input:focus,
+.wl-input-lbl select:focus,
+.wl-select:focus,
 .wl-hold-grid input:focus,
 .wl-hold-grid select:focus,
 .wl-pw-row input:focus{
@@ -368,10 +468,10 @@ html.is-desktop body{
 }
 .wl-hold-grid{
   display:grid;
-  grid-template-columns:26px 84px minmax(110px,1.25fr) 70px 98px 98px 88px 96px;
+  grid-template-columns:26px 80px minmax(110px,1.25fr) 68px 66px 96px 96px 86px 92px;
   gap:6px;
   align-items:center;
-  min-width:720px;
+  min-width:780px;
 }
 .wl-hold-head{
   font-size:11.5px;
@@ -447,10 +547,13 @@ html.is-desktop body{
 }
 
 @media (max-width:720px){
-  .wl-shell{padding:44px 14px 28px}
+  .wl-shell{padding:44px 14px 56px}
+  .wl-lang-wrap{right:14px;bottom:12px}
   .wl-card{padding:20px 16px 18px}
   .wl-choice-grid,.wl-choice-3,.wl-grid2,.wl-grid3,.wl-summary{grid-template-columns:1fr}
   .wl-grid5{grid-template-columns:repeat(2,minmax(0,1fr))}
   .wl-pw-row{flex-direction:column;align-items:stretch}
   .wl-pw-row .wl-pw-name{flex:none}
 }
+
+html[data-lang="en"] .wl-hold-grid{grid-template-columns:26px 88px minmax(110px,1.2fr) 78px 68px 104px 118px 118px 82px;min-width:856px}

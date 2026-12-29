@@ -1,5 +1,22 @@
-const fmt = n => Math.round(n).toLocaleString('zh-CN');
-const fmt2 = n => (Math.round(n*100)/100).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+const _dataCur = (DATA && (DATA.currency || (DATA.rules && DATA.rules.preferences && DATA.rules.preferences.currency))) || 'CNY';
+if (document.documentElement && document.documentElement.setAttribute) {
+  document.documentElement.setAttribute('data-currency', _dataCur);
+}
+if (typeof applyCurrencyUnits === 'function') applyCurrencyUnits();
+const _cs = () => (typeof curSym === 'function' ? curSym() : '¥');
+const _cu = () => (typeof curUnit === 'function' ? curUnit() : '元');
+const _cc = () => (typeof curCode === 'function' ? curCode() : 'CNY');
+const _f0 = (n, code) => (typeof fmtMoney0 === 'function' ? fmtMoney0(n, code) : ('¥' + Math.round(Number(n) || 0).toLocaleString('zh-CN')));
+const _f2 = (n, code) => (typeof fmtMoney2 === 'function' ? fmtMoney2(n, code) : ('¥' + (Math.round((Number(n) || 0) * 100) / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })));
+const _fc = n => (typeof fmtMoneyCompact === 'function' ? fmtMoneyCompact(n) : ((Number(n) || 0) / 1e4).toFixed(1) + '万');
+const _curLoc = () => (typeof isEn === 'function' && isEn() ? 'en-US' : 'zh-CN');
+const _curDec = () => (typeof curMeta === 'function' ? curMeta().decimals : 2);
+const fmt = n => Math.round(Number(n) || 0).toLocaleString(_curLoc());
+const fmt2 = n => {
+  const d = _curDec();
+  const f = Math.pow(10, d);
+  return (Math.round((Number(n) || 0) * f) / f).toLocaleString(_curLoc(), { minimumFractionDigits: d, maximumFractionDigits: d });
+};
 const pct = (a,b) => (b > 0 && Number.isFinite(a / b)) ? (a / b * 100) : 0;
 
 function openKbdModal(){
@@ -124,7 +141,7 @@ function renderHeaderMeta(){
   const metaEl = document.getElementById('meta');
   if(!metaEl) return;
   const _meta = DATA.meta || {};
-  metaEl.textContent = `数据截至 ${_meta.as_of || '—'} · ${_meta.version || '本地模式'} · 金额单位：元`;
+  metaEl.textContent = `数据截至 ${_meta.as_of || '—'} · ${_meta.version || '本地模式'} · 金额单位：${_cu()}`;
   const s = DATA.market && DATA.market.updated;
   if(!s) return;
   const t = new Date(s.replace(' ', 'T'));
@@ -193,23 +210,23 @@ const pill = document.getElementById('pnlPill');
 if(pill && h.daily_pnl != null && h.daily_pnl_date){
   const sign = h.daily_pnl >= 0 ? '+' : '-';
   const pend = (h.daily_pnl_pending || []).map(x => `${x.name}(${(x.nav_date||'').slice(5)})`).join('、');
-  pill.textContent = `昨日 ${sign}¥${fmt2(Math.abs(h.daily_pnl))} (${h.daily_pnl_date.slice(5)})`;
+  pill.textContent = `昨日 ${sign}${_f2(Math.abs(h.daily_pnl))} (${h.daily_pnl_date.slice(5)})`;
   pill.className = 'pnl-pill ' + (h.daily_pnl >= 0 ? 'up' : 'down');
   if(pend) pill.title = '未出净值：' + pend;
   pill.hidden = false;
 }
 document.getElementById('heroSub').textContent =
-  `目标 ¥${fmt(h.fi_target)}（今日购买力${h.fi_target_nominal?`，名义约 ¥${fmt(h.fi_target_nominal)}`:''}）`;
+  `目标 ${_f0(h.fi_target)}（今日购买力${h.fi_target_nominal?`，名义约 ${_f0(h.fi_target_nominal)}`:''}）`;
 const fiBase = FI_BASE;
 const fiRatio = h.fi_target > 0 ? fiBase / h.fi_target : 0;
 document.getElementById('fiFill').style.width = Math.min(100, fiRatio*100).toFixed(1) + '%';
 document.getElementById('fiPct').textContent = `FI 进度 ${(fiRatio*100).toFixed(1)}%`;
-document.getElementById('fiTarget').textContent = `目标 ¥${fmt(h.fi_target)}`;
+document.getElementById('fiTarget').textContent = `目标 ${_f0(h.fi_target)}`;
 const _m1 = (DATA.milestones || [])[0];
 if(_m1 && h.fi_target > 0){
   const mt = document.getElementById('mt1');
   mt.style.left = Math.min(100, _m1.target / h.fi_target * 100).toFixed(1) + '%';
-  mt.title = `${_m1.name} · ¥${fmt(_m1.target)}`;
+  mt.title = `${_m1.name} · ${_f0(_m1.target)}`;
 }
 
 /* 按当前 FI 基数与投影收益率算到达年龄 */
@@ -244,12 +261,12 @@ if(PREFS.strategy_memo && PREFS.strategy_memo.trim()){
   if(rulesBoxEl) rulesBoxEl.hidden = false;
 }
 document.getElementById('ruleGoal').textContent = PREFS.goal_mode === 'fire'
-  ? (`${((RULES.fi && RULES.fi.primary_wr || 0.035)*100).toFixed(1)}% 主目标 ${(h.fi_target/1e4).toFixed(1)} 万 / ${age35||'—'} 岁` +
-     (h.medical_annual ? `（含预留医疗 ¥${fmt(h.medical_annual)}/年，今日购买力）` : '（今日购买力）') +
-     (h.fi_target_40 ? `；${((RULES.fi && RULES.fi.dynamic_wr || 0.04)*100).toFixed(1)}% 动态提款（坏年削减 ${cutPct}%）${(h.fi_target_40/1e4).toFixed(1)} 万 / ${age40||'—'} 岁` : '') +
-     (nomTargetDyn ? `；名义等值约 ${(nomTargetDyn/1e4).toFixed(1)} 万` : ''))
+  ? (`${((RULES.fi && RULES.fi.primary_wr || 0.035)*100).toFixed(1)}% 主目标 ${_cs()}${_fc(h.fi_target)} / ${age35||'—'} 岁` +
+     (h.medical_annual ? `（含预留医疗 ${_f0(h.medical_annual)}/年，今日购买力）` : '（今日购买力）') +
+     (h.fi_target_40 ? `；${((RULES.fi && RULES.fi.dynamic_wr || 0.04)*100).toFixed(1)}% 动态提款（坏年削减 ${cutPct}%）${_cs()}${_fc(h.fi_target_40)} / ${age40||'—'} 岁` : '') +
+     (nomTargetDyn ? `；名义等值约 ${_cs()}${_fc(nomTargetDyn)}` : ''))
   : (PREFS.goal_mode === 'custom'
-     ? `${PREFS.custom_goal_name}：¥${fmt(PREFS.custom_goal_amount)}`
+     ? `${PREFS.custom_goal_name}：${_f0(PREFS.custom_goal_amount)}`
      : '未设定财务目标（可在「投资设置」切换为自定义目标或 FIRE 模式）');
 if(TGT.allocation && typeof TGT.allocation === 'object'){
   const al = TGT.allocation;
@@ -264,7 +281,7 @@ if(TGT.allocation && typeof TGT.allocation === 'object'){
 const _baseEqM = (RULES.monthly && RULES.monthly.base_equity != null) ? RULES.monthly.base_equity : 0;
 const _dcaDay = (DATA.dca && DATA.dca.day) || 1;
 document.getElementById('ruleBuy').textContent =
-  (_baseEqM > 0 ? `每月 ${_dcaDay} 日固定定投权益 ¥${fmt(_baseEqM)}` : `每月定投日：${_dcaDay} 日（可在「投资设置」维护金额）`) + `；额外收入约 ${ratPct}% 用于追加投资`;
+  (_baseEqM > 0 ? `每月 ${_dcaDay} 日固定定投权益 ${_f0(_baseEqM)}` : `每月定投日：${_dcaDay} 日（可在「投资设置」维护金额）`) + `；额外收入约 ${ratPct}% 用于追加投资`;
 document.getElementById('ruleSell').textContent =
   '可在上方「投资纪律」文本框写下你的止盈/退出规则（默认不启用自动择时）';
 if(PAR.rebalance_band_pp != null){
@@ -295,21 +312,21 @@ if(cfHintEl) cfHintEl.textContent = cf.label || '预算基线 · 年度';
 const isActualCf = cf.source === 'actual_12m';
 const incSubs = [];
 if(isActualCf && DATA.cashflow_actual && DATA.cashflow_actual.reimb_allowance_total > 0){
-  incSubs.push(`含补贴 ¥${fmt(DATA.cashflow_actual.reimb_allowance_total)}`);
+  incSubs.push(`含补贴 ${_f0(DATA.cashflow_actual.reimb_allowance_total)}`);
 }
 if(isActualCf && cf.reimbursement > 0){
   incSubs.push('不含报销');
 }
 const kpis = [
   [isActualCf ? '年收入（实记）' : '年收入（到手）', cf.income, incSubs.join('，')],
-  ['年个人消费', cf.spend, isActualCf ? [cf.reimbursement ? `报销 ¥${fmt(cf.reimbursement)}` : '', cf.repay_offset ? `回款 ¥${fmt(cf.repay_offset)}` : ''].filter(Boolean).join(' + ').replace(/^(.+)$/, '已对冲$1') : ''],
+  ['年个人消费', cf.spend, isActualCf ? [cf.reimbursement ? `报销 ${_f0(cf.reimbursement)}` : '', cf.repay_offset ? `回款 ${_f0(cf.repay_offset)}` : ''].filter(Boolean).join(' + ').replace(/^(.+)$/, '已对冲$1') : ''],
   ['年储蓄', cf.save, ''],
   ['储蓄率', null, (cf.income ? (cf.save/cf.income*100).toFixed(1) : '0.0') + '%']
 ];
 document.getElementById('kpis').innerHTML = kpis.map(([l,v,s]) => `
   <div class="kpi">
     <div class="label">${l}</div>
-    <div class="v">${v===null ? s : '¥'+fmt(v)}</div>
+    <div class="v">${v===null ? s : _f0(v)}</div>
     <div class="s">${v===null ? '占收入' : s}</div>
   </div>`).join('');
 
@@ -355,18 +372,18 @@ function donutSVG(items, size=150){
       if(a1 - a0 >= Math.PI * 2 - 0.0005){
         const d = `M${cx.toFixed(2)},${(cy - R).toFixed(2)} A${R},${R} 0 1 1 ${cx.toFixed(2)},${(cy + R).toFixed(2)} A${R},${R} 0 1 1 ${cx.toFixed(2)},${(cy - R).toFixed(2)} Z ` +
                   `M${cx.toFixed(2)},${(cy - r).toFixed(2)} A${r},${r} 0 1 0 ${cx.toFixed(2)},${(cy + r).toFixed(2)} A${r},${r} 0 1 0 ${cx.toFixed(2)},${(cy - r).toFixed(2)} Z`;
-        return `<path class="donut-slice" data-idx="${idx}" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（100.0%）" d="${d}" fill="var(--s${sIdx})" fill-rule="evenodd" stroke="none"></path>`;
+        return `<path class="donut-slice" data-idx="${idx}" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${_f0(v)}（100.0%）" d="${d}" fill="var(--s${sIdx})" fill-rule="evenodd" stroke="none"></path>`;
       }
       const large=(a1-a0)>Math.PI?1:0;
       const pt=(rad,a)=>[cx+rad*Math.cos(a),cy+rad*Math.sin(a)];
       const [x1,y1]=pt(R,a0),[x2,y2]=pt(R,a1),[x3,y3]=pt(r,a1),[x4,y4]=pt(r,a0);
-      return `<path class="donut-slice" data-idx="${idx}" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${fmt(v)} 元（${(v/rawSum*100).toFixed(1)}%）" d="M${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L${x3.toFixed(2)},${y3.toFixed(2)} A${r},${r} 0 ${large} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z" fill="var(--s${sIdx})" stroke="var(--surface)" stroke-width="2"></path>`;
+      return `<path class="donut-slice" data-idx="${idx}" data-a0="${a0}" data-a1="${a1}" data-cx="${cx}" data-cy="${cy}" data-r-out="${R}" data-r-in="${r}" data-tip="${esc(it.name)} ${_f0(v)}（${(v/rawSum*100).toFixed(1)}%）" d="M${x1.toFixed(2)},${y1.toFixed(2)} A${R},${R} 0 ${large} 1 ${x2.toFixed(2)},${y2.toFixed(2)} L${x3.toFixed(2)},${y3.toFixed(2)} A${r},${r} 0 ${large} 0 ${x4.toFixed(2)},${y4.toFixed(2)} Z" fill="var(--s${sIdx})" stroke="var(--surface)" stroke-width="2"></path>`;
     }).join('');
   }else{
     paths=`<circle cx="${cx}" cy="${cy}" r="${((R+r)/2).toFixed(2)}" fill="none" stroke="var(--track)" stroke-width="${(R-r).toFixed(2)}"/>`;
   }
   const center = `<text x="${cx}" y="${cy-3}" text-anchor="middle" font-size="10.5" fill="var(--ink2)">投资仓</text>
-<text class="donut-val" x="${cx}" y="${cy+14}" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--ink)">¥${fmt(rawSum)}</text>`;
+<text class="donut-val" x="${cx}" y="${cy+14}" text-anchor="middle" font-size="13.5" font-weight="600" fill="var(--ink)">${_f0(rawSum)}</text>`;
   return `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" style="flex:none">${paths}${center}</svg>`;
 }
 function renderHeroLive(){
@@ -387,7 +404,7 @@ function renderHeroLive(){
     if(hh.daily_pnl != null && hh.daily_pnl_date){
       const sign = hh.daily_pnl >= 0 ? '+' : '-';
       const pend = (hh.daily_pnl_pending || []).map(x => `${x.name}(${(x.nav_date||'').slice(5)})`).join('、');
-      pEl.textContent = `昨日 ${sign}¥${fmt2(Math.abs(hh.daily_pnl))} (${hh.daily_pnl_date.slice(5)})`;
+      pEl.textContent = `昨日 ${sign}${_f2(Math.abs(hh.daily_pnl))} (${hh.daily_pnl_date.slice(5)})`;
       pEl.className = 'pnl-pill ' + (hh.daily_pnl >= 0 ? 'up' : 'down');
       if(pend) pEl.title = '未出净值：' + pend;
       else pEl.removeAttribute('title');
@@ -417,8 +434,8 @@ function renderHeroLive(){
     if(hsEl){
       hsEl.hidden = false;
       hsEl.textContent = gMode === 'fire'
-        ? `目标 ¥${fmt(gTarget)}（今日购买力${hh.fi_target_nominal?`，名义约 ¥${fmt(hh.fi_target_nominal)}`:''}）`
-        : `${PREFS.custom_goal_name}：¥${fmt(gTarget)}`;
+        ? `目标 ${_f0(gTarget)}（今日购买力${hh.fi_target_nominal?`，名义约 ${_f0(hh.fi_target_nominal)}`:''}）`
+        : `${PREFS.custom_goal_name}：${_f0(gTarget)}`;
     }
     if(gpWrap) gpWrap.hidden = false;
     const ff = document.getElementById('fiFill');
@@ -426,13 +443,13 @@ function renderHeroLive(){
     const fp = document.getElementById('fiPct');
     if(fp) fp.textContent = (gMode === 'fire' ? 'FI 进度 ' : `${PREFS.custom_goal_name} `) + `${rawPct.toFixed(1)}%`;
     const ft = document.getElementById('fiTarget');
-    if(ft) ft.textContent = `目标 ¥${fmt(gTarget)}`;
+    if(ft) ft.textContent = `目标 ${_f0(gTarget)}`;
     if(mt) mt.hidden = gMode !== 'fire';
     if(ms) ms.hidden = gMode !== 'fire';
     const m1 = (DATA.milestones || [])[0];
     if(gMode === 'fire' && m1 && gTarget > 0 && mt){
       mt.style.left = Math.min(100, m1.target / gTarget * 100).toFixed(1) + '%';
-      mt.title = `${m1.name} · ¥${fmt(m1.target)}`;
+      mt.title = `${m1.name} · ${_f0(m1.target)}`;
     }
   }
   const ab = document.getElementById('allocBar');
@@ -440,17 +457,19 @@ function renderHeroLive(){
   const al = document.getElementById('allocLegend');
   if(al) al.innerHTML = INVEST.map((a, idx) => {
     const tag = a.pending ? `<span class="pending-tag">在途 ${fmt(a.pending)}</span>` : '';
+    const origTag = (a.currency && a.currency !== _cc() && a.orig_value != null) ? `<span class="orig-cur-tag">${esc(_f0(a.orig_value, a.currency))}</span>` : '';
     const sIdx = getSlotIdx(a);
     const share = investTotal > 0 ? pct(a.value,investTotal).toFixed(1) : '0.0';
     return `<div class="item" data-idx="${idx}"><span class="sw" style="background:var(--s${sIdx})"></span>
-    <span class="nm">${esc(a.name)}${tag}</span><span class="val">¥${fmt2(a.value)} · ${share}%</span></div>`;
+    <span class="nm"><span data-no-i18n>${esc(a.name)}</span>${tag}${origTag}</span><span class="val">${_f2(a.value)} · ${share}%</span></div>`;
   }).join('') + (CASH ? (() => {
     const cashNet = Math.max(0, CASH.value - (hh.debt || 0));
     const months = (DATA.cashflow && DATA.cashflow.spend/12) ? cashNet/(DATA.cashflow.spend/12) : 0;
     const covTxt = (hh.debt || 0) > 0 ? `扣负债净覆盖 ${months.toFixed(1)} 月` : `覆盖 ${months.toFixed(1)} 个月`;
+    const cashOrig = (CASH.currency && CASH.currency !== _cc() && CASH.orig_value != null) ? `<span class="orig-cur-tag">${esc(_f0(CASH.orig_value, CASH.currency))}</span>` : '';
     return `<div class="item cash-item"><span class="sw" style="background:var(--s${cashSlotIdx});opacity:.45"></span>
-    <span class="nm">${esc(CASH.name)}<span class="pending-tag">应急金</span></span>
-    <span class="val">¥${fmt(CASH.value)} · ${covTxt}</span></div>`;
+    <span class="nm">${esc(CASH.name)}<span class="pending-tag">应急金</span>${cashOrig}</span>
+    <span class="val">${_f0(CASH.value)} · ${covTxt}</span></div>`;
   })() : '');
   const hm = document.getElementById('heroMetrics');
   if(hm){
@@ -458,9 +477,9 @@ function renderHeroLive(){
     const cashM = (DATA.cashflow && DATA.cashflow.spend/12) ? cashNet/(DATA.cashflow.spend/12) : 0;
     const editIco = '<svg class="hm-edit-ico" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>';
     hm.innerHTML = [
-      [PREFS.goal_mode === 'fire' ? 'FI 基数' : '投资仓', '¥'+fmt2(investTotal), '', ''],
-      ['净应急金', `${fmt(cashNet)} (${cashM.toFixed(1)}月)`, 'emergency', '点击修改应急金'],
-      ['负债', '¥'+fmt(hh.debt||0), 'debt', '点击修改负债'],
+      [PREFS.goal_mode === 'fire' ? 'FI 基数' : '投资仓', _f2(investTotal), '', ''],
+      ['净应急金', `${_f0(cashNet)} (${cashM.toFixed(1)}月)`, 'emergency', '点击修改应急金'],
+      ['负债', _f0(hh.debt||0), 'debt', '点击修改负债'],
     ].map(([k,v,act,tip]) => act
       ? `<div class="hm hm-click" data-hm="${act}" role="button" tabindex="0" title="${tip}"><span>${k}${editIco}</span><b>${v}</b></div>`
       : `<div class="hm"><span>${k}</span><b>${v}</b></div>`
@@ -480,16 +499,16 @@ document.getElementById('flowBar').innerHTML = flow.map(f => {
 }).join('');
 document.getElementById('flowLegend').innerHTML = flow.map(f => `
   <div class="item"><span class="sw" style="background:var(--s${f.slot})"></span>
-  <span class="nm">${f.name}</span><span class="val">¥${fmt(f.value)} · ${pct(f.value,cf.income).toFixed(1)}%</span></div>`).join('');
+  <span class="nm">${f.name}</span><span class="val">${_f0(f.value)} · ${pct(f.value,cf.income).toFixed(1)}%</span></div>`).join('');
 {
-  let note = `口径：月均收入 ¥${fmt(cf.income/12)}；月均个人消费 ¥${fmt(cf.spend/12)}；月均储蓄 ¥${fmt(cf.save/12)}。`;
+  let note = `口径：月均收入 ${_f0(cf.income/12)}；月均个人消费 ${_f0(cf.spend/12)}；月均储蓄 ${_f0(cf.save/12)}。`;
   const ca = DATA.cashflow_actual;
   if(ca){
     const reimb = ca.reimbursement_total || 0;
     const repayOff = ca.repay_offset_total || 0;
-    const offParts = [reimb > 0 ? `报销 ¥${fmt(reimb)}` : '', repayOff > 0 ? `代付回款 ¥${fmt(repayOff)}` : ''].filter(Boolean);
+    const offParts = [reimb > 0 ? `报销 ${_f0(reimb)}` : '', repayOff > 0 ? `代付回款 ${_f0(repayOff)}` : ''].filter(Boolean);
     const offTxt = offParts.length ? `，${offParts.join('、')}（已与账面垫付对冲）` : '';
-    note += ` 近 ${ca.months} 个月记账：总收入 ¥${fmt(ca.gross_income_total||ca.income_total)}${offTxt}，净消费 ¥${fmt(ca.expense_total)}。`;
+    note += ` 近 ${ca.months} 个月记账：总收入 ${_f0(ca.gross_income_total||ca.income_total)}${offTxt}，净消费 ${_f0(ca.expense_total)}。`;
   }
   const cashAsset = (DATA.assets||[]).find(a=>assetCat(a)==='cash');
   const moSpend = cf.spend > 0 ? cf.spend / 12 : 0;
@@ -513,18 +532,18 @@ document.getElementById('expenseBars').innerHTML = expList.map(e => `
   <div class="row">
     <div class="nm">${esc(e.name)}</div>
     <div class="track"><div class="fill" style="width:${(e.value/maxExp*100).toFixed(1)}%"></div></div>
-    <div class="val">¥${fmt(e.value)}</div>
+    <div class="val">${_f0(e.value)}</div>
   </div>`).join('');
 const expSum = expList.reduce((a,b)=>a+b.value,0);
 {
-  let note = `分类合计 ¥${fmt(expSum)}/年（月均 ¥${fmt(expSum/12)}）。`;
+  let note = `分类合计 ${_f0(expSum)}/年（月均 ${_f0(expSum/12)}）。`;
   if(isActualCf && caExp && hasExpOffset){
     const reimb = caExp.reimbursement_total || 0;
     const repayOff = caExp.repay_offset_total || 0;
-    const offParts = [reimb > 0 ? `报销 ¥${fmt(reimb)}` : '', repayOff > 0 ? `代付回款 ¥${fmt(repayOff)}` : ''].filter(Boolean);
-    note += ` 减去已确认${offParts.join(' − ')} → 净消费 ¥${fmt(caExp.expense_total)}/年（月均 ¥${fmt(caExp.expense_month_avg)}）。`;
+    const offParts = [reimb > 0 ? `报销 ${_f0(reimb)}` : '', repayOff > 0 ? `代付回款 ${_f0(repayOff)}` : ''].filter(Boolean);
+    note += ` 减去已确认${offParts.join(' − ')} → 净消费 ${_f0(caExp.expense_total)}/年（月均 ${_f0(caExp.expense_month_avg)}）。`;
   } else if(!isActualCf && caExp){
-    note += ` 记账实际年化：` + caExp.expenses.map(e=>`${e.name} ¥${fmt(e.value)}`).join(' / ') + '。';
+    note += ` 记账实际年化：` + caExp.expenses.map(e=>`${e.name} ${_f0(e.value)}`).join(' / ') + '。';
   }
   document.getElementById('expenseNote').textContent = note;
 }
