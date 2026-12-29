@@ -339,6 +339,16 @@ html.privacy-mode .ui-tip.has-money{filter:blur(6px)}
 .upd-notes li{margin:2px 0}
 .upd-notes strong{color:var(--ink);font-weight:600}
 .upd-notes code{font-family:var(--font-mono);font-size:11.5px;padding:1px 5px;border-radius:3px;background:var(--surface);border:1px solid var(--border);color:var(--ink)}
+.upd-prog{margin:10px 0 6px;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-ctrl);background:var(--surface2)}
+.upd-prog[hidden]{display:none}
+.upd-prog-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12.5px;margin-bottom:8px}
+.upd-prog-stage{color:var(--ink);font-weight:500;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.upd-prog-pct{color:var(--ink);font-family:var(--font-mono);font-size:12px;font-weight:600;flex:none}
+.upd-prog-track{position:relative;height:6px;border-radius:999px;background:var(--track);overflow:hidden}
+.upd-prog-fill{height:100%;width:0%;border-radius:999px;background:var(--ink);transition:width .22s var(--ease-out)}
+.upd-prog-fill.is-indeterminate{width:38%;animation:updSlide 1.2s ease-in-out infinite}
+@keyframes updSlide{0%{transform:translateX(-110%)}100%{transform:translateX(270%)}}
+.upd-prog-detail{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:7px;font-family:var(--font-mono);font-size:11.5px;color:var(--ink3);min-height:16px}
 
 /* ---- 全局应用设置弹窗 ---- */
 .as-list{display:flex;flex-direction:column;gap:10px;margin-top:4px}

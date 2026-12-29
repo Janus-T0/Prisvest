@@ -979,6 +979,14 @@ def main():
     _enable_high_dpi()
     if not single_instance():
         return
+    if FROZEN and not FRESH_SANDBOX:
+        def _bg_cleanup_updates():
+            try:
+                import updater as _upd
+                _upd.cleanup_old_updates()
+            except Exception:
+                pass
+        threading.Thread(target=_bg_cleanup_updates, daemon=True).start()
     if FRESH_SANDBOX:
         _reset_sandbox()
         log(f"fresh sandbox reset root={ROOT} local={LOCAL}")
@@ -1145,8 +1153,38 @@ def main():
         except Exception:
             pass
 
+    def _request_quit():
+        def _force_exit():
+            try:
+                _clear_instance()
+                _cleanup_before_exit(srv)
+            except Exception:
+                pass
+            if _MUTEX and os.name == "nt":
+                try:
+                    k32 = ctypes.windll.kernel32
+                    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                    k32.CloseHandle.restype = ctypes.c_int
+                    k32.CloseHandle(ctypes.c_void_p(_MUTEX))
+                except Exception:
+                    pass
+            os._exit(0)
+
+        t = threading.Timer(2.5, _force_exit)
+        t.daemon = True
+        t.start()
+        try:
+            form = getattr(window, "native", None)
+            if form is not None:
+                import System.Windows.Forms as WinForms
+                form.BeginInvoke(WinForms.MethodInvoker(form.Close))
+                return
+            window.destroy()
+        except Exception:
+            _force_exit()
+
     srv.ON_WAKE = lambda: _recover_webview("wake", allow_reload=(time.monotonic() - last_active_ts[0] > 60))
-    srv.ON_QUIT = lambda: window.destroy()
+    srv.ON_QUIT = _request_quit
 
     def _on_loaded(*_):
         if not loaded_ev.is_set():
@@ -1284,7 +1322,60 @@ def _run_embedded_update_market():
     update_market.main()
 
 
+def _run_apply_update_cli(argv):
+    """无终端原地更新入口：由暂存目录的 Prisvest.exe --apply-update 调用。"""
+    import updater as _upd
+
+    def _arg_val(flag, default=None):
+        try:
+            idx = argv.index(flag)
+            return argv[idx + 1] if idx + 1 < len(argv) else default
+        except ValueError:
+            return default
+
+    stage = _arg_val("--stage")
+    target = _arg_val("--target")
+    pid_raw = _arg_val("--pid")
+    no_launch = "--no-launch" in argv
+    if not stage or not target:
+        raise ValueError("缺少 --stage 或 --target 参数")
+    wait_pid = int(pid_raw) if pid_raw and pid_raw.isdigit() else None
+    try:
+        _upd.apply_staged_update(stage, target, wait_pid=wait_pid, launch=not no_launch)
+    except Exception as e:
+        log("apply-update failed:\n" + traceback.format_exc())
+        if os.name == "nt" and not no_launch:
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"自动更新失败：{str(e)[:260]}\n\n请前往 GitHub Release 手动下载最新安装包。",
+                    "Prisvest 更新失败",
+                    0x10,
+                )
+            except Exception:
+                pass
+            try:
+                old_exe = Path(target) / "Prisvest.exe"
+                if old_exe.exists():
+                    subprocess.Popen(
+                        [str(old_exe)],
+                        cwd=str(Path(target)),
+                        env=_upd._clean_pyinstaller_env(),
+                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        close_fds=True,
+                    )
+            except Exception:
+                pass
+        sys.exit(1)
+
+
 if __name__ == "__main__":
+    if "--apply-update" in sys.argv:
+        _run_apply_update_cli(sys.argv[1:])
+        sys.exit(0)
     if "--selftest" in sys.argv:
         selftest()
         sys.exit(0)

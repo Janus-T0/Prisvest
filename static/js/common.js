@@ -285,6 +285,13 @@ function renderReleaseNotes(md) {
   return out.join('');
 }
 
+function formatBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function initUpdateModal(defaultVersion = '1.1.0') {
   const btn = document.getElementById('updateBtn');
   const modal = document.getElementById('updateModal');
@@ -293,33 +300,184 @@ function initUpdateModal(defaultVersion = '1.1.0') {
   const dot = document.getElementById('updDot');
   const metaEl = document.getElementById('updMeta');
   const notesEl = document.getElementById('updNotes');
+  const progEl = document.getElementById('updProg');
+  const progStage = document.getElementById('updProgStage');
+  const progPct = document.getElementById('updProgPct');
+  const progTrack = document.getElementById('updProgTrack');
+  const progFill = document.getElementById('updProgFill');
+  const progBytes = document.getElementById('updProgBytes');
+  const progSpeed = document.getElementById('updProgSpeed');
   const recheckBtn = document.getElementById('updRecheck');
   const linkEl = document.getElementById('updReleaseLink');
+  const cancelBtn = document.getElementById('updCancel');
   const applyBtn = document.getElementById('updApply');
   const closeBtn = document.getElementById('updClose');
   const closeX = document.getElementById('updCloseX');
   const CACHE_KEY = 'prisvest-upd-check';
   const SEEN_KEY = 'prisvest-upd-seen';
+  const ACTIVE_KEY = 'prisvest-upd-active';
   let lastInfo = null;
   let isChecking = false;
   let isApplying = false;
+  let isRestarting = false;
+  let pollTimer = null;
   if (lbl) lbl.textContent = `v${defaultVersion}`;
+
+  const stopPolling = () => {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const restoreLbl = () => {
+    if (!lbl) return;
+    if (lastInfo && lastInfo.has_update && lastInfo.latest) lbl.textContent = `新版 v${lastInfo.latest}`;
+    else lbl.textContent = `v${(lastInfo && lastInfo.current) || defaultVersion}`;
+  };
 
   const markSeen = () => {
     if (lastInfo && lastInfo.has_update && lastInfo.latest) {
       try { localStorage.setItem(SEEN_KEY, String(lastInfo.latest)); } catch (e) {}
     }
   };
+
   const closeUpdateModal = () => {
+    if (isRestarting) return;
     modal.hidden = true;
     markSeen();
+  };
+
+  const renderProgressUI = (st) => {
+    const state = (st && st.state) || 'idle';
+    const pct = Math.max(0, Math.min(100, Math.round(Number(st && st.percent) || 0)));
+    const downloaded = Math.max(0, Number(st && st.downloaded) || 0);
+    const total = Math.max(0, Number(st && st.total) || 0);
+    const speed = Math.max(0, Number(st && st.speed) || 0);
+    const ver = (st && st.version) || (lastInfo && lastInfo.latest) || '';
+
+    if (progEl) progEl.hidden = false;
+    if (progStage) progStage.textContent = (st && st.message) || '准备更新…';
+    if (progPct) progPct.textContent = `${pct}%`;
+    if (progTrack) progTrack.setAttribute('aria-valuenow', String(pct));
+    if (progFill) {
+      const indeterminate = (state === 'checking') || (state === 'downloading' && total <= 0);
+      progFill.classList.toggle('is-indeterminate', indeterminate);
+      progFill.style.width = indeterminate ? '' : `${pct}%`;
+    }
+    if (progBytes) {
+      if (state === 'downloading') {
+        progBytes.textContent = total > 0 ? `${formatBytes(downloaded)} / ${formatBytes(total)}` : formatBytes(downloaded);
+      } else if (state === 'verifying' || state === 'extracting') {
+        progBytes.textContent = '校验通过后自动安装';
+      } else if (state === 'restarting') {
+        progBytes.textContent = '请稍候，无需任何操作';
+      } else {
+        progBytes.textContent = '';
+      }
+    }
+    if (progSpeed) {
+      if (state === 'downloading' && speed > 0) progSpeed.textContent = `${formatBytes(speed)}/s`;
+      else if (state === 'downloading' && !modal.hidden) progSpeed.textContent = '';
+      else progSpeed.textContent = '';
+    }
+    if (lbl) lbl.textContent = `更新中 ${pct}%`;
+    if (state === 'restarting') {
+      isRestarting = true;
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (closeBtn) closeBtn.disabled = true;
+      if (closeX) closeX.disabled = true;
+      if (recheckBtn) recheckBtn.disabled = true;
+      if (applyBtn) {
+        applyBtn.hidden = false;
+        applyBtn.disabled = true;
+        applyBtn.textContent = '正在重启…';
+      }
+      metaEl.innerHTML = `更新已就绪，正在自动重启并应用 <b>v${esc(ver)}</b>…`;
+    } else {
+      if (cancelBtn) {
+        cancelBtn.hidden = false;
+        if (st && st.message === '正在取消更新…') {
+          cancelBtn.disabled = true;
+          cancelBtn.textContent = '正在取消…';
+        }
+      }
+      if (recheckBtn) recheckBtn.disabled = true;
+      if (applyBtn) {
+        applyBtn.hidden = false;
+        applyBtn.disabled = true;
+        applyBtn.textContent = `更新中 ${pct}%`;
+      }
+    }
+  };
+
+  const resetActiveUI = () => {
+    isApplying = false;
+    isRestarting = false;
+    stopPolling();
+    try { sessionStorage.removeItem(ACTIVE_KEY); } catch (e) {}
+    if (progEl) progEl.hidden = true;
+    if (cancelBtn) {
+      cancelBtn.hidden = true;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = '取消更新';
+    }
+    if (closeBtn) closeBtn.disabled = false;
+    if (closeX) closeX.disabled = false;
+    if (recheckBtn) recheckBtn.disabled = false;
+    restoreLbl();
+  };
+
+  const pollProgress = async () => {
+    stopPolling();
+    try {
+      const res = await fetch('/api/update/progress');
+      const st = await res.json();
+      const state = (st && st.state) || 'idle';
+      if (state === 'restarting') {
+        try { sessionStorage.removeItem(ACTIVE_KEY); } catch (e) {}
+        renderProgressUI(st);
+        return;
+      }
+      if (state === 'canceled') {
+        resetActiveUI();
+        if (lastInfo) renderInfo(lastInfo);
+        if (applyBtn) {
+          applyBtn.disabled = false;
+          applyBtn.textContent = '立即更新并重启';
+        }
+        if (typeof toast === 'function') toast('已取消更新');
+        return;
+      }
+      if (state === 'error') {
+        resetActiveUI();
+        metaEl.innerHTML = `更新失败：${esc((st && st.err) || '网络异常')}`;
+        if (applyBtn && (!lastInfo || (lastInfo.frozen && lastInfo.download_url && lastInfo.sha_url))) {
+          applyBtn.hidden = false;
+          applyBtn.disabled = false;
+          applyBtn.textContent = '重试更新';
+        }
+        return;
+      }
+      if (st && st.active) {
+        isApplying = true;
+        renderProgressUI(st);
+        pollTimer = setTimeout(pollProgress, 350);
+      } else {
+        resetActiveUI();
+        if (lastInfo) renderInfo(lastInfo);
+      }
+    } catch (err) {
+      if (isApplying && !isRestarting) {
+        pollTimer = setTimeout(pollProgress, 800);
+      }
+    }
   };
 
   const renderInfo = (info, { allowAutoOpen = false } = {}) => {
     lastInfo = info;
     if (dot) dot.hidden = !(info && info.has_update);
-    if (lbl && info && info.has_update) lbl.textContent = `新版 v${info.latest}`;
-    else if (lbl) lbl.textContent = `v${(info && info.current) || defaultVersion}`;
+    if (!isApplying) restoreLbl();
     if (!info) return;
     if (linkEl && info.release_url && /^https:\/\//i.test(String(info.release_url))) linkEl.href = info.release_url;
     else if (linkEl) linkEl.href = 'https://github.com/Janus-T0/Prisvest/releases';
@@ -341,10 +499,12 @@ function initUpdateModal(defaultVersion = '1.1.0') {
       notesEl.innerHTML = renderReleaseNotes(info.notes);
       notesEl.hidden = false;
       applyBtn.hidden = !(info.frozen && info.download_url && info.sha_url);
-      applyBtn.disabled = false;
-      applyBtn.textContent = '立即更新并重启';
+      if (!isApplying) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = '立即更新并重启';
+      }
       closeBtn.textContent = '暂不更新';
-      if (allowAutoOpen && info.latest && modal.hidden) {
+      if (allowAutoOpen && info.latest && modal.hidden && !isApplying) {
         let seen = '';
         try { seen = localStorage.getItem(SEEN_KEY) || ''; } catch (e) {}
         const anyOpen = document.querySelectorAll && [...document.querySelectorAll('.modal')].some(m => !m.hidden);
@@ -384,43 +544,74 @@ function initUpdateModal(defaultVersion = '1.1.0') {
 
   btn.addEventListener('click', () => {
     modal.hidden = false;
-    if (isApplying) return;
+    if (isApplying) {
+      pollProgress();
+      return;
+    }
     if (lastInfo) renderInfo(lastInfo);
     else runCheck(false);
   });
   recheckBtn.addEventListener('click', () => runCheck(true));
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', async () => {
+      if (!isApplying || isRestarting) return;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = '正在取消…';
+      try {
+        await fetch('/api/update/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      } catch (e) {
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = '取消更新';
+      }
+    });
+  }
   closeBtn.addEventListener('click', closeUpdateModal);
   if (closeX) closeX.addEventListener('click', closeUpdateModal);
   registerEscHandler(() => {
-    if (!modal.hidden) { closeUpdateModal(); return true; }
+    if (!modal.hidden) {
+      if (isRestarting) return true;
+      closeUpdateModal();
+      return true;
+    }
     return false;
   }, 45);
 
   applyBtn.addEventListener('click', async () => {
     if (isApplying) return;
     isApplying = true;
-    applyBtn.disabled = true;
-    if (recheckBtn) recheckBtn.disabled = true;
-    applyBtn.textContent = '下载并校验中…';
+    isRestarting = false;
+    try { sessionStorage.setItem(ACTIVE_KEY, '1'); } catch (e) {}
+    if (cancelBtn) {
+      cancelBtn.hidden = false;
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = '取消更新';
+    }
+    renderProgressUI({
+      state: 'checking',
+      percent: 2,
+      message: '正在获取版本与校验信息…',
+      version: (lastInfo && lastInfo.latest) || '',
+    });
     try {
       const res = await fetch('/api/update/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const out = await res.json();
       if (!res.ok || !out.ok) throw new Error(out.err || '更新失败');
-      metaEl.innerHTML = `校验通过，正在重启并应用 <b>v${esc(out.version || '')}</b>…`;
-      applyBtn.textContent = '正在重启…';
+      if (out.status) renderProgressUI(out.status);
+      pollTimer = setTimeout(pollProgress, 200);
     } catch (err) {
-      isApplying = false;
+      resetActiveUI();
       metaEl.innerHTML = `更新失败：${esc(err.message || err)}`;
       applyBtn.disabled = false;
-      if (recheckBtn) recheckBtn.disabled = false;
-      applyBtn.textContent = '立即更新并重启';
+      applyBtn.textContent = '重试更新';
     }
   });
 
   try {
+    const wasActive = sessionStorage.getItem(ACTIVE_KEY) === '1';
     const cached = sessionStorage.getItem(CACHE_KEY);
-    if (cached) renderInfo(JSON.parse(cached), { allowAutoOpen: true });
-    else setTimeout(() => runCheck(false), 2500);
+    if (cached) renderInfo(JSON.parse(cached), { allowAutoOpen: !wasActive });
+    else if (!wasActive) setTimeout(() => runCheck(false), 2500);
+    if (wasActive) pollProgress();
   } catch (e) {
     setTimeout(() => runCheck(false), 2500);
   }

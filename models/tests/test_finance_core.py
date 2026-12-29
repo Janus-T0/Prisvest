@@ -2312,8 +2312,7 @@ class FinanceCoreTest(unittest.TestCase):
 
             with mock.patch.object(sys, "frozen", True, create=True), \
                  mock.patch.object(sys, "executable", str(fake_exe)), \
-                 mock.patch.object(routes_invest.threading, "Timer", _FakeTimer), \
-                 mock.patch.object(updater, "download_and_apply", return_value={"ok": True, "restarting": True}) as mock_apply:
+                 mock.patch.object(updater, "start_update_job", return_value={"ok": True, "started": True}) as mock_start:
                 handled = routes_invest.handle_post(
                     _FakeHandler(), "/api/update/apply", mock.MagicMock(query=""), b"{}",
                     updater=updater, root=data_root, data_path=data_root / "data.json",
@@ -2323,8 +2322,8 @@ class FinanceCoreTest(unittest.TestCase):
                     setup_init=lambda _r: {}, calibrate=lambda _r: {}, save_radars=lambda _r: {},
                 )
                 self.assertTrue(handled)
-                self.assertEqual(Path(mock_apply.call_args[0][0]).resolve(), fake_exe.parent.resolve())
-                self.assertNotEqual(Path(mock_apply.call_args[0][0]).resolve(), data_root.resolve())
+                self.assertEqual(Path(mock_start.call_args[0][0]).resolve(), fake_exe.parent.resolve())
+                self.assertNotEqual(Path(mock_start.call_args[0][0]).resolve(), data_root.resolve())
 
             with mock.patch.object(sys, "frozen", True, create=True), \
                  mock.patch.object(updater, "check_update", return_value={
@@ -2335,6 +2334,166 @@ class FinanceCoreTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     updater.download_and_apply(fake_exe.parent)
                 self.assertFalse(updater._APPLY_ACTIVE)
+
+    def test_updater_progress_cancel_and_native_apply(self):
+        import io
+        import os
+        import tempfile
+        import threading
+        import time
+        from unittest import mock
+        import routes_invest
+        import updater
+
+        # Ensure zero terminal script/flags remain in updater.py
+        src = Path(updater.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("DETACHED_PROCESS", src)
+        self.assertNotIn("cmd.exe", src)
+
+        # Clean PyInstaller env sanitizer
+        dirty = {
+            "PATH": "C:\\Windows",
+            "_MEIPASS": "C:\\old",
+            "_MEIPASS2": "C:\\old2",
+            "_PYI_APPLICATION_HOME_DIR": "C:\\old3",
+            "PYTHONHOME": "C:\\py",
+            "PYTHONPATH": "C:\\pp",
+            "LOCALAPPDATA": "C:\\local",
+        }
+        cleaned = updater._clean_pyinstaller_env(dirty)
+        self.assertIn("PATH", cleaned)
+        self.assertIn("LOCALAPPDATA", cleaned)
+        for bad_k in ("_MEIPASS", "_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "PYTHONHOME", "PYTHONPATH"):
+            self.assertNotIn(bad_k, cleaned)
+
+        # Routes: GET /api/update/progress & POST /api/update/cancel
+        captured = {}
+
+        class _FakeHandler:
+            def _json(self, obj, status=200):
+                captured["resp"] = (status, obj)
+
+        handled_get = routes_invest.handle_get(
+            _FakeHandler(), "/api/update/progress", mock.MagicMock(query=""),
+            updater=updater, fetch_fund_info=None, fetch_tencent_quotes=lambda *_a, **_kw: {},
+            frozen=True,
+        )
+        self.assertTrue(handled_get)
+        self.assertEqual(captured["resp"][0], 200)
+        self.assertTrue(captured["resp"][1]["ok"])
+        self.assertIn("state", captured["resp"][1])
+        self.assertIn("percent", captured["resp"][1])
+
+        handled_cancel = routes_invest.handle_post(
+            _FakeHandler(), "/api/update/cancel", mock.MagicMock(query=""), b"{}",
+            updater=updater, root=Path("."), data_path=Path("data.json"),
+            data_lock=mock.MagicMock(), run_refresh=lambda **kw: (True, None, False),
+            on_wake=lambda: None, on_quit=lambda: None,
+            load_json_with_example=lambda *_a, **_kw: {}, atomic_write_json=lambda *_a, **_kw: None,
+            setup_init=lambda _r: {}, calibrate=lambda _r: {}, save_radars=lambda _r: {},
+        )
+        self.assertTrue(handled_cancel)
+        self.assertTrue(captured["resp"][1]["ok"])
+
+        # Download progress + mid-stream cancel removes .part file
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            dest = td_p / "pkg.zip"
+            chunks = [b"a" * 65536, b"b" * 65536, b"c" * 65536, b""]
+
+            class _FakeResp:
+                def __init__(self, payload_chunks, cancel_ev=None):
+                    self._chunks = list(payload_chunks)
+                    self._idx = 0
+                    self._cancel_ev = cancel_ev
+                    self.headers = {"Content-Length": str(65536 * 3)}
+
+                def geturl(self):
+                    return "https://objects.githubusercontent.com/test/pkg.zip"
+
+                def read(self, _n):
+                    c = self._chunks[self._idx]
+                    self._idx += 1
+                    if self._cancel_ev is not None and self._idx == 2:
+                        self._cancel_ev.set()
+                    return c
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            seen = []
+            with mock.patch.object(updater.urllib.request, "build_opener") as mock_bo:
+                mock_bo.return_value.open.return_value = _FakeResp(chunks)
+                updater._download_to(
+                    "https://github.com/Janus-T0/Prisvest/releases/download/v1.1.0/Prisvest-win64.zip",
+                    dest, expected_size=65536 * 3,
+                    progress_cb=lambda got, total, spd: seen.append((got, total, spd)),
+                )
+            self.assertTrue(dest.exists())
+            self.assertEqual(dest.stat().st_size, 65536 * 3)
+            self.assertGreaterEqual(seen[-1][0], 65536 * 3)
+
+            dest2 = td_p / "pkg2.zip"
+            cev = threading.Event()
+            with mock.patch.object(updater.urllib.request, "build_opener") as mock_bo:
+                mock_bo.return_value.open.return_value = _FakeResp(chunks, cancel_ev=cev)
+                with self.assertRaises(updater.UpdateCanceledError):
+                    updater._download_to(
+                        "https://github.com/Janus-T0/Prisvest/releases/download/v1.1.0/Prisvest-win64.zip",
+                        dest2, expected_size=65536 * 3, cancel_event=cev,
+                    )
+            self.assertFalse(dest2.exists())
+            self.assertFalse(dest2.with_name(dest2.name + ".part").exists())
+
+            # Native apply_staged_update: updates changed, skips identical, removes obsolete, preserves user data
+            stage = td_p / "stage"
+            target = td_p / "target"
+            (stage / "_internal").mkdir(parents=True)
+            (target / "_internal").mkdir(parents=True)
+            (target / "models").mkdir(parents=True)
+            (target / "记账" / "data").mkdir(parents=True)
+            (target / "backups").mkdir(parents=True)
+
+            (stage / "Prisvest.exe").write_bytes(b"NEW_EXE")
+            (target / "Prisvest.exe").write_bytes(b"OLD_EXE")
+
+            (stage / "_internal" / "mod.py").write_bytes(b"new_mod")
+            (target / "_internal" / "mod.py").write_bytes(b"old_mod")
+
+            same_stage = stage / "_internal" / "same.dll"
+            same_target = target / "_internal" / "same.dll"
+            same_stage.write_bytes(b"IDENTICAL_BYTES")
+            same_target.write_bytes(b"IDENTICAL_BYTES")
+            old_ts = time.time() - 600
+            os.utime(same_target, (old_ts, old_ts))
+            old_mtime = same_target.stat().st_mtime
+
+            junk = target / "_internal" / "old_junk.dll"
+            junk.write_bytes(b"remove_me")
+
+            (target / "data.json").write_text('{"keep":true}', encoding="utf-8")
+            (target / "models" / "config.json").write_text('{"cfg":true}', encoding="utf-8")
+            (target / "记账" / "rules.json").write_text('{"rules":true}', encoding="utf-8")
+            (target / "记账" / "data" / "2026-12.json").write_text('{"tx":1}', encoding="utf-8")
+            (target / "backups" / "b.zip").write_bytes(b"zip")
+
+            # Attempt to sneak protected file inside stage (must still be skipped)
+            (stage / "data.json").write_text('{"evil":true}', encoding="utf-8")
+
+            updater.apply_staged_update(stage, target, wait_pid=None, launch=False)
+
+            self.assertEqual((target / "Prisvest.exe").read_bytes(), b"NEW_EXE")
+            self.assertEqual((target / "_internal" / "mod.py").read_bytes(), b"new_mod")
+            self.assertEqual(same_target.stat().st_mtime, old_mtime)
+            self.assertFalse(junk.exists())
+            self.assertEqual((target / "data.json").read_text(encoding="utf-8"), '{"keep":true}')
+            self.assertEqual((target / "models" / "config.json").read_text(encoding="utf-8"), '{"cfg":true}')
+            self.assertEqual((target / "记账" / "rules.json").read_text(encoding="utf-8"), '{"rules":true}')
+            self.assertEqual((target / "记账" / "data" / "2026-12.json").read_text(encoding="utf-8"), '{"tx":1}')
+            self.assertEqual((target / "backups" / "b.zip").read_bytes(), b"zip")
 
     def test_safeio_recompute_fi_zero_wr_and_old_start_age(self):
         import safeio

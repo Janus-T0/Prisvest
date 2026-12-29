@@ -73,6 +73,10 @@ def handle_get(handler, path, parsed, *, updater, frozen, fetch_tencent_quotes, 
         handler._json(res)
         return True
 
+    if path == "/api/update/progress":
+        handler._json({"ok": True, **updater.get_update_status()})
+        return True
+
     if path == "/api/quotes":
         q = parse_qs(parsed.query)
         raw_codes = (q.get("codes") or [""])[0]
@@ -205,7 +209,6 @@ def handle_post(
     if path == "/api/update/apply":
         try:
             app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else root
-            out = updater.download_and_apply(app_dir, pid=os.getpid())
 
             def _quit_soon():
                 try:
@@ -216,10 +219,17 @@ def handle_post(
                 except Exception:
                     os._exit(0)
 
-            threading.Timer(0.6, _quit_soon).start()
+            out = updater.start_update_job(app_dir, pid=os.getpid(), on_ready_quit=_quit_soon)
             handler._json(out)
         except ValueError as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 400)
+        except Exception as e:
+            handler._json({"ok": False, "err": str(e)[:300]}, 500)
+        return True
+
+    if path == "/api/update/cancel":
+        try:
+            handler._json(updater.cancel_update())
         except Exception as e:
             handler._json({"ok": False, "err": str(e)[:300]}, 500)
         return True
