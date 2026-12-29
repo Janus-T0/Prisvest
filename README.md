@@ -26,7 +26,7 @@
 
 | Investment Overview & Holdings | Ledger, Budgets & Recurring Expenses |
 | :---: | :---: |
-| ![Investment Overview](docs/screenshots/invest.png) | ![Ledger Dashboard](docs/screenshots/books.png) |
+| ![Investment Overview](docs/screenshots/invest-en.png) | ![Ledger Dashboard](docs/screenshots/books-en.png) |
 
 <details>
 <summary>First-Run Welcome Page & Setup Wizard</summary>
